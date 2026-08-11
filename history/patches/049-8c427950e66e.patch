@@ -1,0 +1,677 @@
+From 8c427950e66ea264f84ed76a21739fdc062a2274 Mon Sep 17 00:00:00 2001
+From: tresfour707 <businessqq34@outlook.com>
+Date: Mon, 10 Aug 2026 03:08:23 +0300
+Subject: [PATCH] feat(items): expose search visibility API
+
+
+diff --git a/docs/swagger/docs.go b/docs/swagger/docs.go
+index 866999c..2073817 100644
+--- a/docs/swagger/docs.go
++++ b/docs/swagger/docs.go
+@@ -2426,6 +2426,144 @@ const docTemplate = `{
+                 }
+             }
+         },
++        "/items/{id}/search": {
++            "put": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Переводит своё снятое объявление из ` + "`" + `withdrawn` + "`" + ` в ` + "`" + `available` + "`" + ` и запускает\nновый автоматический подбор. Повторный вызов безопасен и возвращает ту же карточку.",
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "items"
++                ],
++                "summary": "Вернуть объявление в поиск",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID объявления",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "Объявление снова участвует в поиске",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ItemResponse"
++                        }
++                    },
++                    "400": {
++                        "description": "ID не является UUID",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ItemError"
++                        }
++                    },
++                    "401": {
++                        "description": "Нет или истекла cookie access_token",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ItemError"
++                        }
++                    },
++                    "403": {
++                        "description": "Объявление принадлежит другому пользователю",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ItemError"
++                        }
++                    },
++                    "404": {
++                        "description": "Объявление не найдено",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ItemError"
++                        }
++                    },
++                    "409": {
++                        "description": "Статус объявления не позволяет вернуть его в поиск",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ItemError"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ItemError"
++                        }
++                    }
++                }
++            },
++            "delete": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Переводит своё объявление из ` + "`" + `available` + "`" + ` в ` + "`" + `withdrawn` + "`" + `. Все ещё не подтверждённые\nпредложения с этой вещью отменяются, а подтверждённый обмен блокирует операцию.\nПовторный вызов безопасен и возвращает ту же карточку.",
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "items"
++                ],
++                "summary": "Снять объявление с поиска",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID объявления",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "Объявление больше не участвует в поиске",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ItemResponse"
++                        }
++                    },
++                    "400": {
++                        "description": "ID не является UUID",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ItemError"
++                        }
++                    },
++                    "401": {
++                        "description": "Нет или истекла cookie access_token",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ItemError"
++                        }
++                    },
++                    "403": {
++                        "description": "Объявление принадлежит другому пользователю",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ItemError"
++                        }
++                    },
++                    "404": {
++                        "description": "Объявление не найдено",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ItemError"
++                        }
++                    },
++                    "409": {
++                        "description": "Объявление занято в подтверждённом обмене или уже обменяно",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ItemError"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ItemError"
++                        }
++                    }
++                }
++            }
++        },
+         "/pickup-points": {
+             "get": {
+                 "security": [
+@@ -3448,7 +3586,8 @@ const docTemplate = `{
+                         "exchange_delivering",
+                         "exchange_delivered",
+                         "exchange_completed",
+-                        "exchange_superseded"
++                        "exchange_superseded",
++                        "exchange_item_withdrawn"
+                     ]
+                 }
+             }
+diff --git a/docs/swagger/swagger.json b/docs/swagger/swagger.json
+index d033f19..b4153d0 100644
+--- a/docs/swagger/swagger.json
++++ b/docs/swagger/swagger.json
+@@ -2419,6 +2419,144 @@
+                 }
+             }
+         },
++        "/items/{id}/search": {
++            "put": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Переводит своё снятое объявление из `withdrawn` в `available` и запускает\nновый автоматический подбор. Повторный вызов безопасен и возвращает ту же карточку.",
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "items"
++                ],
++                "summary": "Вернуть объявление в поиск",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID объявления",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "Объявление снова участвует в поиске",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ItemResponse"
++                        }
++                    },
++                    "400": {
++                        "description": "ID не является UUID",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ItemError"
++                        }
++                    },
++                    "401": {
++                        "description": "Нет или истекла cookie access_token",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ItemError"
++                        }
++                    },
++                    "403": {
++                        "description": "Объявление принадлежит другому пользователю",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ItemError"
++                        }
++                    },
++                    "404": {
++                        "description": "Объявление не найдено",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ItemError"
++                        }
++                    },
++                    "409": {
++                        "description": "Статус объявления не позволяет вернуть его в поиск",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ItemError"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ItemError"
++                        }
++                    }
++                }
++            },
++            "delete": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Переводит своё объявление из `available` в `withdrawn`. Все ещё не подтверждённые\nпредложения с этой вещью отменяются, а подтверждённый обмен блокирует операцию.\nПовторный вызов безопасен и возвращает ту же карточку.",
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "items"
++                ],
++                "summary": "Снять объявление с поиска",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID объявления",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "Объявление больше не участвует в поиске",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ItemResponse"
++                        }
++                    },
++                    "400": {
++                        "description": "ID не является UUID",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ItemError"
++                        }
++                    },
++                    "401": {
++                        "description": "Нет или истекла cookie access_token",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ItemError"
++                        }
++                    },
++                    "403": {
++                        "description": "Объявление принадлежит другому пользователю",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ItemError"
++                        }
++                    },
++                    "404": {
++                        "description": "Объявление не найдено",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ItemError"
++                        }
++                    },
++                    "409": {
++                        "description": "Объявление занято в подтверждённом обмене или уже обменяно",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ItemError"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ItemError"
++                        }
++                    }
++                }
++            }
++        },
+         "/pickup-points": {
+             "get": {
+                 "security": [
+@@ -3441,7 +3579,8 @@
+                         "exchange_delivering",
+                         "exchange_delivered",
+                         "exchange_completed",
+-                        "exchange_superseded"
++                        "exchange_superseded",
++                        "exchange_item_withdrawn"
+                     ]
+                 }
+             }
+diff --git a/docs/swagger/swagger.yaml b/docs/swagger/swagger.yaml
+index 87111ec..2b17bc3 100644
+--- a/docs/swagger/swagger.yaml
++++ b/docs/swagger/swagger.yaml
+@@ -344,6 +344,7 @@ definitions:
+         - exchange_delivered
+         - exchange_completed
+         - exchange_superseded
++        - exchange_item_withdrawn
+         type: string
+     type: object
+   dto.PageResponse:
+@@ -2259,6 +2260,100 @@ paths:
+       summary: Отнести вещь в пункт выдачи
+       tags:
+       - items
++  /items/{id}/search:
++    delete:
++      description: |-
++        Переводит своё объявление из `available` в `withdrawn`. Все ещё не подтверждённые
++        предложения с этой вещью отменяются, а подтверждённый обмен блокирует операцию.
++        Повторный вызов безопасен и возвращает ту же карточку.
++      parameters:
++      - description: UUID объявления
++        in: path
++        name: id
++        required: true
++        type: string
++      produces:
++      - application/json
++      responses:
++        "200":
++          description: Объявление больше не участвует в поиске
++          schema:
++            $ref: '#/definitions/dto.ItemResponse'
++        "400":
++          description: ID не является UUID
++          schema:
++            $ref: '#/definitions/dto.ItemError'
++        "401":
++          description: Нет или истекла cookie access_token
++          schema:
++            $ref: '#/definitions/dto.ItemError'
++        "403":
++          description: Объявление принадлежит другому пользователю
++          schema:
++            $ref: '#/definitions/dto.ItemError'
++        "404":
++          description: Объявление не найдено
++          schema:
++            $ref: '#/definitions/dto.ItemError'
++        "409":
++          description: Объявление занято в подтверждённом обмене или уже обменяно
++          schema:
++            $ref: '#/definitions/dto.ItemError'
++        "500":
++          description: Внутренняя ошибка
++          schema:
++            $ref: '#/definitions/dto.ItemError'
++      security:
++      - CookieAuth: []
++      summary: Снять объявление с поиска
++      tags:
++      - items
++    put:
++      description: |-
++        Переводит своё снятое объявление из `withdrawn` в `available` и запускает
++        новый автоматический подбор. Повторный вызов безопасен и возвращает ту же карточку.
++      parameters:
++      - description: UUID объявления
++        in: path
++        name: id
++        required: true
++        type: string
++      produces:
++      - application/json
++      responses:
++        "200":
++          description: Объявление снова участвует в поиске
++          schema:
++            $ref: '#/definitions/dto.ItemResponse'
++        "400":
++          description: ID не является UUID
++          schema:
++            $ref: '#/definitions/dto.ItemError'
++        "401":
++          description: Нет или истекла cookie access_token
++          schema:
++            $ref: '#/definitions/dto.ItemError'
++        "403":
++          description: Объявление принадлежит другому пользователю
++          schema:
++            $ref: '#/definitions/dto.ItemError'
++        "404":
++          description: Объявление не найдено
++          schema:
++            $ref: '#/definitions/dto.ItemError'
++        "409":
++          description: Статус объявления не позволяет вернуть его в поиск
++          schema:
++            $ref: '#/definitions/dto.ItemError'
++        "500":
++          description: Внутренняя ошибка
++          schema:
++            $ref: '#/definitions/dto.ItemError'
++      security:
++      - CookieAuth: []
++      summary: Вернуть объявление в поиск
++      tags:
++      - items
+   /pickup-points:
+     get:
+       description: |-
+diff --git a/internal/exchange/dto/dto.go b/internal/exchange/dto/dto.go
+index 4dca08a..327d9d5 100644
+--- a/internal/exchange/dto/dto.go
++++ b/internal/exchange/dto/dto.go
+@@ -63,7 +63,7 @@ type ErrorResponse struct {
+ // расхождение с enum chain_message_kind уже приводило к пропущенному виду события.
+ type MessageResponse struct {
+ 	ID   string `json:"id"`
+-	Kind string `json:"kind" enums:"text,participant_accepted,participant_declined,participant_completed,participant_delivered_item,exchange_confirmed,exchange_delivering,exchange_delivered,exchange_completed,exchange_superseded"`
++	Kind string `json:"kind" enums:"text,participant_accepted,participant_declined,participant_completed,participant_delivered_item,exchange_confirmed,exchange_delivering,exchange_delivered,exchange_completed,exchange_superseded,exchange_item_withdrawn"`
+ 	// Заполнен только у kind = text.
+ 	Body *string `json:"body" extensions:"x-nullable"`
+ 	// Пуст у событий, которые принадлежат всему обмену, а не участнику.
+diff --git a/internal/item/handler/handler.go b/internal/item/handler/handler.go
+index 8ee743f..41e10bc 100644
+--- a/internal/item/handler/handler.go
++++ b/internal/item/handler/handler.go
+@@ -25,6 +25,7 @@ type Service interface {
+ 	ListByOwner(context.Context, uuid.UUID) ([]itemmodel.Item, error)
+ 	Update(context.Context, uuid.UUID, uuid.UUID, itemservice.UpdateInput) (itemmodel.Item, error)
+ 	Delete(context.Context, uuid.UUID, uuid.UUID) error
++	SetSearchVisibility(context.Context, uuid.UUID, uuid.UUID, bool) (itemmodel.Item, error)
+ 	SetPickupPoint(context.Context, uuid.UUID, uuid.UUID, uuid.UUID) error
+ 	ClearPickupPoint(context.Context, uuid.UUID, uuid.UUID) error
+ 	ListCategories(context.Context) ([]itemmodel.Category, error)
+@@ -44,6 +45,8 @@ func (h *Handler) RegisterRoutes(router chi.Router, requireAuth func(http.Handle
+ 	router.Get("/items/{id}", h.getByID)
+ 	router.With(requireAuth).Patch("/items/{id}", h.update)
+ 	router.With(requireAuth).Delete("/items/{id}", h.delete)
++	router.With(requireAuth).Put("/items/{id}/search", h.enableSearch)
++	router.With(requireAuth).Delete("/items/{id}/search", h.disableSearch)
+ 	router.With(requireAuth).Post("/items/{id}/pickup", h.setPickupPoint)
+ 	router.With(requireAuth).Delete("/items/{id}/pickup", h.clearPickupPoint)
+ 	router.Get("/categories", h.listCategories)
+@@ -226,6 +229,65 @@ func (h *Handler) delete(w http.ResponseWriter, r *http.Request) {
+ 	w.WriteHeader(http.StatusNoContent)
+ }
+ 
++// @Summary     Вернуть объявление в поиск
++// @Description Переводит своё снятое объявление из `withdrawn` в `available` и запускает
++// @Description новый автоматический подбор. Повторный вызов безопасен и возвращает ту же карточку.
++// @Tags        items
++// @Produce     json
++// @Param       id path string true "UUID объявления"
++// @Success     200 {object} itemdto.ItemResponse "Объявление снова участвует в поиске"
++// @Failure     400 {object} itemdto.ItemError "ID не является UUID"
++// @Failure     401 {object} itemdto.ItemError "Нет или истекла cookie access_token"
++// @Failure     403 {object} itemdto.ItemError "Объявление принадлежит другому пользователю"
++// @Failure     404 {object} itemdto.ItemError "Объявление не найдено"
++// @Failure     409 {object} itemdto.ItemError "Статус объявления не позволяет вернуть его в поиск"
++// @Failure     500 {object} itemdto.ItemError "Внутренняя ошибка"
++// @Security    CookieAuth
++// @Router      /items/{id}/search [put]
++func (h *Handler) enableSearch(w http.ResponseWriter, r *http.Request) {
++	h.setSearchVisibility(w, r, true)
++}
++
++// @Summary     Снять объявление с поиска
++// @Description Переводит своё объявление из `available` в `withdrawn`. Все ещё не подтверждённые
++// @Description предложения с этой вещью отменяются, а подтверждённый обмен блокирует операцию.
++// @Description Повторный вызов безопасен и возвращает ту же карточку.
++// @Tags        items
++// @Produce     json
++// @Param       id path string true "UUID объявления"
++// @Success     200 {object} itemdto.ItemResponse "Объявление больше не участвует в поиске"
++// @Failure     400 {object} itemdto.ItemError "ID не является UUID"
++// @Failure     401 {object} itemdto.ItemError "Нет или истекла cookie access_token"
++// @Failure     403 {object} itemdto.ItemError "Объявление принадлежит другому пользователю"
++// @Failure     404 {object} itemdto.ItemError "Объявление не найдено"
++// @Failure     409 {object} itemdto.ItemError "Объявление занято в подтверждённом обмене или уже обменяно"
++// @Failure     500 {object} itemdto.ItemError "Внутренняя ошибка"
++// @Security    CookieAuth
++// @Router      /items/{id}/search [delete]
++func (h *Handler) disableSearch(w http.ResponseWriter, r *http.Request) {
++	h.setSearchVisibility(w, r, false)
++}
++
++func (h *Handler) setSearchVisibility(w http.ResponseWriter, r *http.Request, enabled bool) {
++	id, ok := parseID(w, r)
++	if !ok {
++		return
++	}
++
++	userID, ok := currentUser(w, r)
++	if !ok {
++		return
++	}
++
++	item, err := h.service.SetSearchVisibility(r.Context(), id, userID, enabled)
++	if err != nil {
++		handleServiceError(w, err)
++		return
++	}
++
++	writeJSON(w, http.StatusOK, itemdto.FromModel(item))
++}
++
+ // @Summary     Отнести вещь в пункт выдачи
+ // @Description Отмечает, что вещь лежит в указанном ПВЗ. Отнести можно и вещь, которая ни в
+ // @Description каком обмене не участвует — к моменту сборки цепочки она уже будет на месте.
+@@ -378,6 +440,8 @@ func handleServiceError(w http.ResponseWriter, err error) {
+ 		writeError(w, http.StatusBadRequest, "unknown pickup point")
+ 	case errors.Is(err, itemservice.ErrItemInChain):
+ 		writeError(w, http.StatusConflict, "item participates in an open exchange")
++	case errors.Is(err, itemservice.ErrSearchVisibilityConflict):
++		writeError(w, http.StatusConflict, "item status does not allow changing search visibility")
+ 	case errors.Is(err, itemservice.ErrConflict):
+ 		writeError(w, http.StatusConflict, "item is no longer exchangeable")
+ 	default:
+diff --git a/internal/item/handler/handler_test.go b/internal/item/handler/handler_test.go
+index 074bc39..0c92d00 100644
+--- a/internal/item/handler/handler_test.go
++++ b/internal/item/handler/handler_test.go
+@@ -22,6 +22,7 @@ type fakeService struct {
+ 	list       func(context.Context, uuid.UUID) ([]itemmodel.Item, error)
+ 	update     func(context.Context, uuid.UUID, uuid.UUID, itemservice.UpdateInput) (itemmodel.Item, error)
+ 	remove     func(context.Context, uuid.UUID, uuid.UUID) error
++	setSearch  func(context.Context, uuid.UUID, uuid.UUID, bool) (itemmodel.Item, error)
+ 	categories func(context.Context) ([]itemmodel.Category, error)
+ 
+ 	setPickup   func(context.Context, uuid.UUID, uuid.UUID, uuid.UUID) error
+@@ -66,6 +67,15 @@ func (f *fakeService) Delete(ctx context.Context, id uuid.UUID, userID uuid.UUID
+ 	return f.remove(ctx, id, userID)
+ }
+ 
++func (f *fakeService) SetSearchVisibility(
++	ctx context.Context,
++	id uuid.UUID,
++	userID uuid.UUID,
++	enabled bool,
++) (itemmodel.Item, error) {
++	return f.setSearch(ctx, id, userID, enabled)
++}
++
+ func (f *fakeService) ListCategories(ctx context.Context) ([]itemmodel.Category, error) {
+ 	return f.categories(ctx)
+ }
+@@ -305,6 +315,93 @@ func TestClearPickupPointReturns409ForItemInChain(t *testing.T) {
+ 	}
+ }
+ 
++func TestSetSearchVisibilityReturnsUpdatedItem(t *testing.T) {
++	t.Parallel()
++
++	itemID, userID := uuid.New(), uuid.New()
++	tests := []struct {
++		name    string
++		method  string
++		enabled bool
++		status  string
++	}{
++		{name: "вернуть в поиск", method: http.MethodPut, enabled: true, status: "available"},
++		{name: "снять с поиска", method: http.MethodDelete, enabled: false, status: "withdrawn"},
++	}
++
++	for _, test := range tests {
++		test := test
++		t.Run(test.name, func(t *testing.T) {
++			t.Parallel()
++
++			service := &fakeService{
++				setSearch: func(
++					_ context.Context,
++					actualItemID uuid.UUID,
++					actualUserID uuid.UUID,
++					enabled bool,
++				) (itemmodel.Item, error) {
++					if actualItemID != itemID || actualUserID != userID || enabled != test.enabled {
++						t.Fatalf("SetSearchVisibility(%s, %s, %t)", actualItemID, actualUserID, enabled)
++					}
++					return itemmodel.Item{ID: itemID, OwnerID: userID, Status: test.status}, nil
++				},
++			}
++
++			response := performRequest(
++				service,
++				test.method,
++				"/items/"+itemID.String()+"/search",
++				"",
++				authenticateAs(userID),
++			)
++			if response.Code != http.StatusOK {
++				t.Fatalf("status = %d, want %d; body = %s", response.Code, http.StatusOK, response.Body.String())
++			}
++			if !strings.Contains(response.Body.String(), `"status":"`+test.status+`"`) {
++				t.Fatalf("body = %s, want status %s", response.Body.String(), test.status)
++			}
++		})
++	}
++}
++
++func TestSetSearchVisibilityErrorStatuses(t *testing.T) {
++	t.Parallel()
++
++	tests := []struct {
++		name       string
++		err        error
++		wantStatus int
++	}{
++		{name: "чужое объявление", err: itemservice.ErrForbidden, wantStatus: http.StatusForbidden},
++		{name: "объявление не найдено", err: itemservice.ErrNotFound, wantStatus: http.StatusNotFound},
++		{name: "объявление занято", err: itemservice.ErrSearchVisibilityConflict, wantStatus: http.StatusConflict},
++	}
++
++	for _, test := range tests {
++		test := test
++		t.Run(test.name, func(t *testing.T) {
++			t.Parallel()
++
++			service := &fakeService{
++				setSearch: func(context.Context, uuid.UUID, uuid.UUID, bool) (itemmodel.Item, error) {
++					return itemmodel.Item{}, test.err
++				},
++			}
++			response := performRequest(
++				service,
++				http.MethodDelete,
++				"/items/"+uuid.New().String()+"/search",
++				"",
++				authenticateAs(uuid.New()),
++			)
++			if response.Code != test.wantStatus {
++				t.Fatalf("status = %d, want %d; body = %s", response.Code, test.wantStatus, response.Body.String())
++			}
++		})
++	}
++}
++
+ func TestListCategoriesReturns200(t *testing.T) {
+ 	t.Parallel()
+ 
+@@ -336,6 +433,8 @@ func TestProtectedRoutesRequireAuthenticatedUser(t *testing.T) {
+ 		{method: http.MethodGet, path: "/items"},
+ 		{method: http.MethodPatch, path: "/items/" + id.String(), body: `{"title":"Новый"}`},
+ 		{method: http.MethodDelete, path: "/items/" + id.String()},
++		{method: http.MethodPut, path: "/items/" + id.String() + "/search"},
++		{method: http.MethodDelete, path: "/items/" + id.String() + "/search"},
+ 		{
+ 			method: http.MethodPost,
+ 			path:   "/items/" + id.String() + "/pickup",

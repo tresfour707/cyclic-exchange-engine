@@ -1,0 +1,403 @@
+From be3aeac5943669990c1ab2e3090c7110eb13b71b Mon Sep 17 00:00:00 2001
+From: tresfour707 <businessqq34@outlook.com>
+Date: Mon, 10 Aug 2026 03:40:14 +0300
+Subject: [PATCH] test(exchanges): cover cancellation policy
+
+
+diff --git a/docs/admin-exchange-cancellation.md b/docs/admin-exchange-cancellation.md
+index 47d89b8..c117e2a 100644
+--- a/docs/admin-exchange-cancellation.md
++++ b/docs/admin-exchange-cancellation.md
+@@ -31,9 +31,11 @@ POST /admin/exchanges/{id}/cancel
+ 2. Проверяется, что обмен имеет статус `proposed` или `confirmed`.
+ 3. Если обмен уже подтверждён, объявления переводятся из `reserved` обратно в
+    `available`.
+-4. Обмен переводится в `cancelled`, заполняется `closed_at`.
++4. Обмен переводится в `cancelled`, заполняются `closed_at` и
++   `cancel_reason = admin_cancelled`.
+ 5. После успешной транзакции запускается поиск новых обменов для освободившихся
+-   объявлений. Точно такой же отменённый состав исключается из повторного поиска.
++   объявлений. Точно такой же отменённый состав исключается только из текущей
++   recovery-задачи; административная отмена не создаёт постоянный запрет состава.
+ 
+ Административная отмена не считается виной участника. Поэтому она:
+ 
+diff --git a/docs/db.md b/docs/db.md
+index 551e16c..3c1460a 100644
+--- a/docs/db.md
++++ b/docs/db.md
+@@ -170,10 +170,19 @@ erDiagram
+ |---|---|---|
+ | `id` | `uuid` | Публичный идентификатор цепочки |
+ | `status` | `chain_status` | ENUM `proposed / confirmed / delivering / delivered / completed / cancelled` |
++| `cancel_reason` | `chain_cancel_reason` NULL | Причина обязательна для `cancelled`, у остальных статусов равна NULL |
+ | `signature` | `text` | Канонический набор направленных передач; одинаков для разных стартовых точек одного обхода |
+ | `composition_key` | `text` | Отсортированные ID отдаваемых вещей; одинаков для любых перестановок и направлений одного состава |
+ | `closed_at` | `timestamptz` NULL | Заполняется в терминальном состоянии; NULL = цепочка ещё живая |
+ 
++### `broken_exchange_compositions`
++
++| Колонка | Тип | Почему такой |
++|---|---|---|
++| `composition_key` | `text` PRIMARY KEY | Постоянно запрещённый точный набор объявлений сорванного confirmed-обмена |
++| `source_chain_id` | `uuid` UNIQUE FK | Исторический обмен, из-за которого появился запрет |
++| `created_at` | `timestamptz` | Когда состав был исключён |
++
+ ### `chain_participants`
+ 
+ | Колонка | Тип | Почему такой |
+diff --git a/docs/exchange-recovery.md b/docs/exchange-recovery.md
+index f264b15..7099167 100644
+--- a/docs/exchange-recovery.md
++++ b/docs/exchange-recovery.md
+@@ -10,7 +10,7 @@
+ 
+ 1. блокируются обмен и его объявления;
+ 2. отказавшийся участник получает статус `declined`;
+-3. обмен получает статус `cancelled` и `closed_at`;
++3. обмен получает статус `cancelled`, `closed_at` и точную `cancel_reason`;
+ 4. если обмен уже был подтверждён, его объявления переходят из `reserved` обратно в
+    `available`;
+ 5. у отказавшегося пользователя увеличивается `deals_broken`.
+@@ -19,7 +19,9 @@
+ этапе участники ещё не договорились о передаче вещей. Зато он записывает в `item_refusals`
+ вещь, которую отказавшийся должен был получить, — подбор больше не предложит её ему ни в
+ одном составе (`docs/exchange-search.md`, «Чем помнится отказ»). Срыв уже подтверждённого
+-обмена, наоборот, отказом от вещи не считается.
++обмена, наоборот, отказом от вещи не считается. Его точный набор объявлений сохраняется
++в `broken_exchange_compositions` и больше никогда не предлагается целиком; вариант с
++заменой хотя бы одного объявления остаётся доступным.
+ 
+ Участник, который уже подтвердил получение вещи через `complete`, не может после этого
+ отказаться от обмена. Backend вернёт `409 Conflict`.
+@@ -32,10 +34,11 @@
+ предложен. У отказа от предложения граф доступности не меняется, но перепоиск дополняет
+ список альтернатив после исчезновения одного варианта.
+ 
+-Саму только что отменённую комбинацию сервис в этом запуске пропускает — её канонический
+-`composition_key` возвращает `decline` из той же транзакции. Ключ не зависит от направления
+-обхода, поэтому тот же набор нельзя вернуть перестановкой участников. Остальные составы
+-DFS продолжает искать, пока не исчерпает граф или лимит текущего запуска.
++Саму только что отменённую комбинацию recovery-задача пропускает по каноническому
++`composition_key`. Для `confirmed_broken` тот же ключ дополнительно хранится в БД, поэтому
++его пропустит и любой будущий обычный поиск. Ключ не зависит от направления обхода:
++перестановка участников не обходит защиту. Остальные составы DFS продолжает искать, пока
++не исчерпает граф или лимит текущего запуска.
+ 
+ Цепочка, которую закрыл не отказ участника, а чужое подтверждение (её вещь ушла в другой
+ обмен), при этом собирается заново: подпись занята только у открытых обменов, поэтому у
+@@ -52,10 +55,12 @@ DFS продолжает искать, пока не исчерпает граф
+ варианта завершился ошибкой, HTTP-запрос всё равно возвращает успех, а ошибка попадает в
+ лог. Иначе повтор запроса столкнулся бы с уже отменённым обменом.
+ 
+-Исключение сорванного состава действует только на текущий запуск восстановления — в отличие
+-от отказа, который вырезает ребро навсегда. Если пользователь вообще не хочет больше
+-обмениваться с конкретным человеком, для этого существует отдельная блокировка из
+-`user_blocks`.
++Политика зависит от причины отмены:
++
++- `proposal_declined` навсегда вырезает только пару «пользователь — нежеланная вещь»;
++- `confirmed_broken` навсегда исключает точный набор объявлений сделки;
++- `superseded`, `item_withdrawn`, `user_blocked` и `admin_cancelled` не создают постоянный
++  запрет состава, хотя recovery-задача не возвращает его немедленно в том же запуске.
+ 
+ ## Проверка
+ 
+diff --git a/docs/exchange-search.md b/docs/exchange-search.md
+index 3a46cf0..82b0193 100644
+--- a/docs/exchange-search.md
++++ b/docs/exchange-search.md
+@@ -182,10 +182,16 @@ DFS возвращает последовательность объявлени
+ предложения с этими вещами атомарно переходят в `cancelled`. Одна вещь не может оказаться
+ сразу в двух подтверждённых обменах.
+ 
+-Закрытый обмен подпись не держит. Раньше держал, и это молча запрещало навсегда любую
+-комбинацию, которая хоть раз закрылась, — в том числе ту, которую никто не отклонял, а
+-вытеснило чужое подтверждение (issue #55). Инвариант звучит как «не может быть двух
+-**активных** обменов с одним набором вещей», поэтому закрытые строки индексы не удерживают.
++Закрытый обмен сам по себе подпись не держит. Раньше держал, и это молча запрещало
++навсегда любую комбинацию, которую вытеснило чужое подтверждение (issue #55). Частичные
++индексы поэтому формулируют общий инвариант как «не может быть двух **активных** обменов
++с одним набором вещей».
++
++Отдельное исключение — сорванный `confirmed`: его точный `composition_key` сохраняется в
++`broken_exchange_compositions` и больше не принимается `CreateExchange`. Это не мешает
++составу, где заменено хотя бы одно объявление, и не блокирует предложения, отменённые по
++другим причинам. Создание обмена и запись запрета сериализуются одним advisory lock по
++`composition_key`, поэтому параллельный DFS не проскочит между проверкой и коммитом.
+ 
+ ## Чем помнится отказ
+ 
+@@ -208,12 +214,9 @@ DFS возвращает последовательность объявлени
+ '30 days'` — одна строка), либо причиной отказа в теле запроса, где «не хочу с этим
+ человеком» пишет в `user_blocks`. Второе честнее, но это расширение API.
+ 
+-Срыв уже подтверждённого обмена отказом не считается: там сорвалась передача, а не разонравилась
+-вещь, и за это отвечает `deals_broken`.
+-
+-Раз ключ закрытого обмена снова свободен, перепоиск после срыва получает его из БД и
+-исключает на время своего запуска: иначе DFS предложил бы только что сорванный набор вещей
+-обратно тем же участникам, возможно в другом направлении.
++Срыв уже подтверждённого обмена отказом от вещи не считается: там сорвалась передача, а
++не разонравилась вещь. За виновника отвечает `deals_broken`, а от точного повторения всей
++сорванной сделки защищает постоянный `broken_exchange_compositions`.
+ 
+ ## Когда поиск запускается повторно
+ 
+diff --git a/docs/exchanges.md b/docs/exchanges.md
+index 6e77993..1d705df 100644
+--- a/docs/exchanges.md
++++ b/docs/exchanges.md
+@@ -17,6 +17,10 @@
+ | `completed` | обмен состоялся | — |
+ | `cancelled` | обмен закрыт отказом участника, чужим подтверждением или администратором | — |
+ 
++У отменённого обмена поле `cancel_reason` уточняет причину: `proposal_declined`,
++`confirmed_broken`, `superseded`, `item_withdrawn`, `user_blocked`, `admin_cancelled` или
++`legacy` для старых данных. У остальных статусов оно равно `null`.
++
+ Переход `confirmed → delivering` backend делает сам: в тот момент, когда в пунктах
+ оказывается последняя вещь обмена. Вещь можно отнести и заранее — тогда цепочка уходит в
+ доставку сразу после того, как согласится последний участник. Как отмечать вещь, описано в
+@@ -75,6 +79,7 @@ cookie `access_token`.
+ {
+   "id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+   "status": "confirmed",
++  "cancel_reason": null,
+   "participants": [
+     {
+       "user": {
+diff --git a/internal/exchange/handler/decision_integration_test.go b/internal/exchange/handler/decision_integration_test.go
+index c3e9f20..ebe321b 100644
+--- a/internal/exchange/handler/decision_integration_test.go
++++ b/internal/exchange/handler/decision_integration_test.go
+@@ -203,6 +203,9 @@ func TestExchangeDecisionsIntegration(t *testing.T) {
+ 	if cancelled.Status != "cancelled" {
+ 		t.Fatalf("competing exchange status = %q, want cancelled", cancelled.Status)
+ 	}
++	if cancelled.CancelReason == nil || *cancelled.CancelReason != "superseded" {
++		t.Fatalf("competing exchange cancel reason = %v, want superseded", cancelled.CancelReason)
++	}
+ 	if cancelled.ClosedAt == nil {
+ 		t.Fatal("competing exchange closed_at is nil")
+ 	}
+diff --git a/internal/exchange/handler/integration_test.go b/internal/exchange/handler/integration_test.go
+index 4f81d82..93f6b23 100644
+--- a/internal/exchange/handler/integration_test.go
++++ b/internal/exchange/handler/integration_test.go
+@@ -242,6 +242,13 @@ func cleanupIntegrationData(
+ ) {
+ 	// Аудит ссылается на администратора через RESTRICT и должен уйти до пользователей.
+ 	_, _ = pool.Exec(ctx, "DELETE FROM admin_audit_log WHERE admin_id = ANY($1::uuid[])", users)
++	// Постоянный запрет специально не каскадится вместе с историей обмена. Тестовые
++	// данные удаляют его явно до исходной цепочки.
++	_, _ = pool.Exec(ctx, `
++		DELETE FROM broken_exchange_compositions
++		WHERE source_chain_id IN (
++			SELECT chain_id FROM chain_participants WHERE user_id = ANY($1::uuid[])
++		)`, users)
+ 
+ 	for _, userID := range users {
+ 		_, _ = pool.Exec(ctx, `
+diff --git a/internal/exchange/handler/recovery_integration_test.go b/internal/exchange/handler/recovery_integration_test.go
+index 1ec25a4..deca6bb 100644
+--- a/internal/exchange/handler/recovery_integration_test.go
++++ b/internal/exchange/handler/recovery_integration_test.go
+@@ -125,7 +125,7 @@ func TestMultipleExchangeSearchIntegration(t *testing.T) {
+ 		}
+ 	}
+ 	assertChainStatus(t, ctx, pool, first[0], "confirmed")
+-	assertChainStatus(t, ctx, pool, second[0], "cancelled")
++	assertChainCancellation(t, ctx, pool, second[0], "superseded")
+ 
+ 	for index, wantStatus := range []string{"reserved", "reserved", "available"} {
+ 		var status string
+@@ -234,10 +234,15 @@ func TestExchangeRecoveryIntegration(t *testing.T) {
+ 		t.Fatalf("create original exchange: %v", err)
+ 	}
+ 
++	// Участник вправе передумать после accept, пока остальные ещё не подтвердили
++	// предложение и сам обмен остаётся proposed.
++	if err := service.ConfirmParticipation(ctx, originalID, users[2]); err != nil {
++		t.Fatalf("accept proposed exchange before changing decision: %v", err)
++	}
+ 	if err := service.DeclineParticipation(ctx, originalID, users[2]); err != nil {
+ 		t.Fatalf("decline proposed exchange: %v", err)
+ 	}
+-	assertChainStatus(t, ctx, pool, originalID, "cancelled")
++	assertChainCancellation(t, ctx, pool, originalID, "proposal_declined")
+ 
+ 	// Отказ от предложения тоже запускает перепоиск: ребро 2 -> 0 вырезано, поэтому DFS
+ 	// собирает состав с другой третьей вещью, а не переподставляет отказанный.
+@@ -259,7 +264,41 @@ func TestExchangeRecoveryIntegration(t *testing.T) {
+ 	if err := service.DeclineParticipation(ctx, confirmedID, users[3]); err != nil {
+ 		t.Fatalf("decline confirmed exchange: %v", err)
+ 	}
+-	assertChainStatus(t, ctx, pool, confirmedID, "cancelled")
++	assertChainCancellation(t, ctx, pool, confirmedID, "confirmed_broken")
++
++	var permanentExclusions int
++	if err := pool.QueryRow(ctx, `
++		SELECT count(*)
++		FROM broken_exchange_compositions
++		WHERE source_chain_id = $1`, confirmedID).Scan(&permanentExclusions); err != nil {
++		t.Fatalf("read permanent broken composition exclusion: %v", err)
++	}
++	if permanentExclusions != 1 {
++		t.Fatalf("permanent broken composition exclusions = %d, want 1", permanentExclusions)
++	}
++
++	// Не только recovery-job, но и любой будущий обычный поиск/прямое сохранение
++	// обязаны помнить точный сорванный состав.
++	brokenAgain := exchangemodel.Exchange{Participants: []exchangemodel.Participant{
++		{UserID: users[0], GivesItemID: items[0], ReceivesItemID: items[1], Position: 0},
++		{UserID: users[1], GivesItemID: items[1], ReceivesItemID: items[3], Position: 1},
++		{UserID: users[3], GivesItemID: items[3], ReceivesItemID: items[0], Position: 2},
++	}}
++	if _, err := repository.SaveExchange(ctx, brokenAgain); !errors.Is(
++		err,
++		exchangerepository.ErrDuplicateExchange,
++	) {
++		t.Fatalf("save permanently excluded composition error = %v, want duplicate", err)
++	}
++	if _, err := service.FindAndSaveAll(
++		ctx,
++		exchangemodel.Node{ItemID: items[0], OwnerID: users[0]},
++	); err != nil {
++		t.Fatalf("ordinary search after confirmed break: %v", err)
++	}
++	if found := proposedExchangesWithItems(t, ctx, pool, items[0], items[1], items[3]); len(found) != 0 {
++		t.Fatalf("ordinary search re-proposed permanently excluded composition %d times", len(found))
++	}
+ 
+ 	if found := proposedExchangesWithItems(t, ctx, pool, items[0], items[1], items[4]); len(found) != 1 {
+ 		t.Fatalf("recovered exchanges with a new exact composition = %d, want 1", len(found))
+@@ -343,12 +382,12 @@ func TestExchangeSupersededRecoveryIntegration(t *testing.T) {
+ 	}
+ 	assertChainStatus(t, ctx, pool, winnerID, "confirmed")
+ 	// Вторую цепь закрыло чужое подтверждение, а не отказ её участника.
+-	assertChainStatus(t, ctx, pool, supersededID, "cancelled")
++	assertChainCancellation(t, ctx, pool, supersededID, "superseded")
+ 
+ 	if err := service.DeclineParticipation(ctx, winnerID, users[0]); err != nil {
+ 		t.Fatalf("break the winning exchange: %v", err)
+ 	}
+-	assertChainStatus(t, ctx, pool, winnerID, "cancelled")
++	assertChainCancellation(t, ctx, pool, winnerID, "confirmed_broken")
+ 
+ 	if found := proposedExchangesWithItems(t, ctx, pool, items[2], items[3], items[4]); len(found) != 1 {
+ 		t.Fatalf("restored superseded exchanges = %d, want 1", len(found))
+@@ -479,3 +518,31 @@ func assertChainStatus(
+ 		t.Fatalf("exchange %s status = %q, want %q", exchangeID, status, want)
+ 	}
+ }
++
++func assertChainCancellation(
++	t *testing.T,
++	ctx context.Context,
++	pool *pgxpool.Pool,
++	exchangeID uuid.UUID,
++	wantReason string,
++) {
++	t.Helper()
++
++	var status, reason string
++	if err := pool.QueryRow(
++		ctx,
++		"SELECT status, cancel_reason FROM chains WHERE id = $1",
++		exchangeID,
++	).Scan(&status, &reason); err != nil {
++		t.Fatalf("read exchange %s cancellation: %v", exchangeID, err)
++	}
++	if status != "cancelled" || reason != wantReason {
++		t.Fatalf(
++			"exchange %s cancellation = (%q, %q), want (cancelled, %q)",
++			exchangeID,
++			status,
++			reason,
++			wantReason,
++		)
++	}
++}
+diff --git a/internal/exchange/handler/refusal_integration_test.go b/internal/exchange/handler/refusal_integration_test.go
+index 3e8e81f..f10052d 100644
+--- a/internal/exchange/handler/refusal_integration_test.go
++++ b/internal/exchange/handler/refusal_integration_test.go
+@@ -55,7 +55,7 @@ func TestExchangeRefusalIntegration(t *testing.T) {
+ 	if err := service.DeclineParticipation(ctx, refusedID, users[0]); err != nil {
+ 		t.Fatalf("decline proposed exchange: %v", err)
+ 	}
+-	assertChainStatus(t, ctx, pool, refusedID, "cancelled")
++	assertChainCancellation(t, ctx, pool, refusedID, "proposal_declined")
+ 
+ 	var refusedItems int
+ 	if err := pool.QueryRow(
+diff --git a/internal/item/handler/search_visibility_integration_test.go b/internal/item/handler/search_visibility_integration_test.go
+index 8d37e7b..60104ed 100644
+--- a/internal/item/handler/search_visibility_integration_test.go
++++ b/internal/item/handler/search_visibility_integration_test.go
+@@ -86,6 +86,17 @@ func TestItemSearchVisibilityIntegration(t *testing.T) {
+ 
+ 	assertIntegrationStatus(t, ctx, pool, "items", items[0], "withdrawn")
+ 	assertIntegrationStatus(t, ctx, pool, "chains", originalExchangeID, "cancelled")
++	var cancelReason string
++	if err := pool.QueryRow(
++		ctx,
++		"SELECT cancel_reason FROM chains WHERE id = $1",
++		originalExchangeID,
++	).Scan(&cancelReason); err != nil {
++		t.Fatalf("read item-withdrawal cancellation reason: %v", err)
++	}
++	if cancelReason != "item_withdrawn" {
++		t.Fatalf("item-withdrawal cancellation reason = %q, want item_withdrawn", cancelReason)
++	}
+ 	var withdrawalEvents int
+ 	if err := pool.QueryRow(ctx, `
+ 		SELECT count(*)
+@@ -169,6 +180,11 @@ func cleanupSearchVisibilityData(
+ 	users []uuid.UUID,
+ 	items []uuid.UUID,
+ ) {
++	_, _ = pool.Exec(ctx, `
++		DELETE FROM broken_exchange_compositions
++		WHERE source_chain_id IN (
++			SELECT chain_id FROM chain_participants WHERE user_id = ANY($1::uuid[])
++		)`, users)
+ 	for _, userID := range users {
+ 		_, _ = pool.Exec(ctx, `
+ 			DELETE FROM chains
+diff --git a/internal/user/handler/blocks_integration_test.go b/internal/user/handler/blocks_integration_test.go
+index 0a108b3..f22c6df 100644
+--- a/internal/user/handler/blocks_integration_test.go
++++ b/internal/user/handler/blocks_integration_test.go
+@@ -155,6 +155,15 @@ func TestUserBlocksIntegration(t *testing.T) {
+ 
+ 	assertExchangeStatus(t, ctx, pool, proposedID, "cancelled")
+ 	assertExchangeStatus(t, ctx, pool, confirmedID, "confirmed")
++	var cancelReason string
++	if err := pool.QueryRow(ctx, "SELECT cancel_reason FROM chains WHERE id = $1", proposedID).Scan(
++		&cancelReason,
++	); err != nil {
++		t.Fatalf("read user-block cancellation reason: %v", err)
++	}
++	if cancelReason != "user_blocked" {
++		t.Fatalf("user-block cancellation reason = %q, want user_blocked", cancelReason)
++	}
+ 
+ 	for index, scenario := range []struct {
+ 		start         exchangemodel.Node
+@@ -243,6 +252,14 @@ func cleanupUserBlocksIntegration(
+ 	itemIDs []uuid.UUID,
+ 	userIDs []uuid.UUID,
+ ) {
++	_, _ = pool.Exec(ctx, `
++		DELETE FROM broken_exchange_compositions
++		WHERE source_chain_id = ANY($1::uuid[])
++		   OR source_chain_id IN (
++			SELECT participant.chain_id
++			FROM chain_participants AS participant
++			WHERE participant.user_id = ANY($2::uuid[])
++		)`, exchangeIDs, userIDs)
+ 	_, _ = pool.Exec(ctx, `
+ 		DELETE FROM chains
+ 		WHERE id = ANY($1::uuid[])

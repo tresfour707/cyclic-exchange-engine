@@ -1,0 +1,1108 @@
+From ff1511af0cae8f83ebb23c3f167ba45fac69f7d4 Mon Sep 17 00:00:00 2001
+From: tresfour707 <businessqq34@outlook.com>
+Date: Sun, 9 Aug 2026 22:17:06 +0300
+Subject: [PATCH] feat(admin): add exchange delivery queue
+
+
+diff --git a/docs/swagger/docs.go b/docs/swagger/docs.go
+index 9a01dc6..866999c 100644
+--- a/docs/swagger/docs.go
++++ b/docs/swagger/docs.go
+@@ -141,6 +141,87 @@ const docTemplate = `{
+                 }
+             }
+         },
++        "/admin/exchanges": {
++            "get": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Доступно только администратору. Возвращает очередь обменов нужного этапа вместе с ID, участниками и вещами.",
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin exchanges"
++                ],
++                "summary": "Получить активные обмены по статусу",
++                "parameters": [
++                    {
++                        "enum": [
++                            "proposed",
++                            "confirmed",
++                            "delivering",
++                            "delivered"
++                        ],
++                        "type": "string",
++                        "description": "Статус обмена",
++                        "name": "status",
++                        "in": "query",
++                        "required": true
++                    },
++                    {
++                        "maximum": 100,
++                        "minimum": 1,
++                        "type": "integer",
++                        "default": 20,
++                        "description": "Размер страницы (1–100)",
++                        "name": "limit",
++                        "in": "query"
++                    },
++                    {
++                        "minimum": 0,
++                        "type": "integer",
++                        "default": 0,
++                        "description": "Смещение от начала списка",
++                        "name": "offset",
++                        "in": "query"
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "Активные обмены",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ListResponse"
++                        }
++                    },
++                    "400": {
++                        "description": "Некорректный статус или пагинация",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ErrorResponse"
++                        }
++                    },
++                    "401": {
++                        "description": "Пользователь не авторизован",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ErrorResponse"
++                        }
++                    },
++                    "403": {
++                        "description": "Недостаточно прав",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ErrorResponse"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ErrorResponse"
++                        }
++                    }
++                }
++            }
++        },
+         "/admin/exchanges/{id}/cancel": {
+             "post": {
+                 "security": [
+@@ -1168,7 +1249,7 @@ const docTemplate = `{
+                         "CookieAuth": []
+                     }
+                 ],
+-                "description": "Доступно только администратору. Возвращает proposed и confirmed обмены пользователя вместе с участниками и вещами.",
++                "description": "Доступно только администратору. Возвращает proposed, confirmed, delivering и delivered обмены пользователя вместе с участниками и вещами.",
+                 "produces": [
+                     "application/json"
+                 ],
+@@ -3693,7 +3774,9 @@ const docTemplate = `{
+                     "type": "string",
+                     "enum": [
+                         "proposed",
+-                        "confirmed"
++                        "confirmed",
++                        "delivering",
++                        "delivered"
+                     ]
+                 },
+                 "updated_at": {
+diff --git a/docs/swagger/swagger.json b/docs/swagger/swagger.json
+index 668f9c1..d033f19 100644
+--- a/docs/swagger/swagger.json
++++ b/docs/swagger/swagger.json
+@@ -134,6 +134,87 @@
+                 }
+             }
+         },
++        "/admin/exchanges": {
++            "get": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Доступно только администратору. Возвращает очередь обменов нужного этапа вместе с ID, участниками и вещами.",
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin exchanges"
++                ],
++                "summary": "Получить активные обмены по статусу",
++                "parameters": [
++                    {
++                        "enum": [
++                            "proposed",
++                            "confirmed",
++                            "delivering",
++                            "delivered"
++                        ],
++                        "type": "string",
++                        "description": "Статус обмена",
++                        "name": "status",
++                        "in": "query",
++                        "required": true
++                    },
++                    {
++                        "maximum": 100,
++                        "minimum": 1,
++                        "type": "integer",
++                        "default": 20,
++                        "description": "Размер страницы (1–100)",
++                        "name": "limit",
++                        "in": "query"
++                    },
++                    {
++                        "minimum": 0,
++                        "type": "integer",
++                        "default": 0,
++                        "description": "Смещение от начала списка",
++                        "name": "offset",
++                        "in": "query"
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "Активные обмены",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ListResponse"
++                        }
++                    },
++                    "400": {
++                        "description": "Некорректный статус или пагинация",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ErrorResponse"
++                        }
++                    },
++                    "401": {
++                        "description": "Пользователь не авторизован",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ErrorResponse"
++                        }
++                    },
++                    "403": {
++                        "description": "Недостаточно прав",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ErrorResponse"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ErrorResponse"
++                        }
++                    }
++                }
++            }
++        },
+         "/admin/exchanges/{id}/cancel": {
+             "post": {
+                 "security": [
+@@ -1161,7 +1242,7 @@
+                         "CookieAuth": []
+                     }
+                 ],
+-                "description": "Доступно только администратору. Возвращает proposed и confirmed обмены пользователя вместе с участниками и вещами.",
++                "description": "Доступно только администратору. Возвращает proposed, confirmed, delivering и delivered обмены пользователя вместе с участниками и вещами.",
+                 "produces": [
+                     "application/json"
+                 ],
+@@ -3686,7 +3767,9 @@
+                     "type": "string",
+                     "enum": [
+                         "proposed",
+-                        "confirmed"
++                        "confirmed",
++                        "delivering",
++                        "delivered"
+                     ]
+                 },
+                 "updated_at": {
+diff --git a/docs/swagger/swagger.yaml b/docs/swagger/swagger.yaml
+index b76837b..87111ec 100644
+--- a/docs/swagger/swagger.yaml
++++ b/docs/swagger/swagger.yaml
+@@ -558,6 +558,8 @@ definitions:
+         enum:
+         - proposed
+         - confirmed
++        - delivering
++        - delivered
+         type: string
+       updated_at:
+         type: string
+@@ -721,6 +723,62 @@ paths:
+       summary: Статистика для главной страницы админки
+       tags:
+       - admin dashboard
++  /admin/exchanges:
++    get:
++      description: Доступно только администратору. Возвращает очередь обменов нужного
++        этапа вместе с ID, участниками и вещами.
++      parameters:
++      - description: Статус обмена
++        enum:
++        - proposed
++        - confirmed
++        - delivering
++        - delivered
++        in: query
++        name: status
++        required: true
++        type: string
++      - default: 20
++        description: Размер страницы (1–100)
++        in: query
++        maximum: 100
++        minimum: 1
++        name: limit
++        type: integer
++      - default: 0
++        description: Смещение от начала списка
++        in: query
++        minimum: 0
++        name: offset
++        type: integer
++      produces:
++      - application/json
++      responses:
++        "200":
++          description: Активные обмены
++          schema:
++            $ref: '#/definitions/dto.ListResponse'
++        "400":
++          description: Некорректный статус или пагинация
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ErrorResponse'
++        "401":
++          description: Пользователь не авторизован
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ErrorResponse'
++        "403":
++          description: Недостаточно прав
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ErrorResponse'
++        "500":
++          description: Внутренняя ошибка
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ErrorResponse'
++      security:
++      - CookieAuth: []
++      summary: Получить активные обмены по статусу
++      tags:
++      - admin exchanges
+   /admin/exchanges/{id}/cancel:
+     post:
+       description: Закрывает proposed или confirmed обмен. Для confirmed освобождает
+@@ -1399,8 +1457,8 @@ paths:
+       - admin-audit
+   /admin/users/{user_id}/exchanges:
+     get:
+-      description: Доступно только администратору. Возвращает proposed и confirmed
+-        обмены пользователя вместе с участниками и вещами.
++      description: Доступно только администратору. Возвращает proposed, confirmed,
++        delivering и delivered обмены пользователя вместе с участниками и вещами.
+       parameters:
+       - description: UUID пользователя
+         in: path
+diff --git a/internal/adminexchange/dto/dto.go b/internal/adminexchange/dto/dto.go
+index 652d5b8..266951d 100644
+--- a/internal/adminexchange/dto/dto.go
++++ b/internal/adminexchange/dto/dto.go
+@@ -15,7 +15,7 @@ type ListResponse struct {
+ 
+ type ExchangeResponse struct {
+ 	ID           string                            `json:"id"`
+-	Status       string                            `json:"status" enums:"proposed,confirmed"`
++	Status       string                            `json:"status" enums:"proposed,confirmed,delivering,delivered"`
+ 	Participants []exchangedto.ParticipantResponse `json:"participants"`
+ 	CreatedAt    time.Time                         `json:"created_at"`
+ 	UpdatedAt    time.Time                         `json:"updated_at"`
+diff --git a/internal/adminexchange/handler/handler.go b/internal/adminexchange/handler/handler.go
+index ede7148..35df998 100644
+--- a/internal/adminexchange/handler/handler.go
++++ b/internal/adminexchange/handler/handler.go
+@@ -18,6 +18,7 @@ import (
+ 
+ type Service interface {
+ 	ListActiveByUser(context.Context, uuid.UUID, int32, int32) (adminexchangemodel.Page, error)
++	ListActive(context.Context, string, int32, int32) (adminexchangemodel.Page, error)
+ }
+ 
+ type Handler struct {
+@@ -30,12 +31,54 @@ func New(service Service) *Handler {
+ 
+ // RegisterRoutes вызывается только внутри уже защищённой группы /admin.
+ func (h *Handler) RegisterRoutes(router chi.Router) {
++	router.Get("/exchanges", h.listActive)
+ 	router.Get("/users/{user_id}/exchanges", h.listActiveByUser)
+ }
+ 
++// listActive godoc
++// @Summary     Получить активные обмены по статусу
++// @Description Доступно только администратору. Возвращает очередь обменов нужного этапа вместе с ID, участниками и вещами.
++// @Tags        admin exchanges
++// @Produce     json
++// @Param       status query string true  "Статус обмена" Enums(proposed,confirmed,delivering,delivered)
++// @Param       limit  query int    false "Размер страницы (1–100)" default(20) minimum(1) maximum(100)
++// @Param       offset query int    false "Смещение от начала списка" default(0) minimum(0)
++// @Success     200 {object} adminexchangedto.ListResponse "Активные обмены"
++// @Failure     400 {object} adminexchangedto.ErrorResponse "Некорректный статус или пагинация"
++// @Failure     401 {object} adminexchangedto.ErrorResponse "Пользователь не авторизован"
++// @Failure     403 {object} adminexchangedto.ErrorResponse "Недостаточно прав"
++// @Failure     500 {object} adminexchangedto.ErrorResponse "Внутренняя ошибка"
++// @Security    CookieAuth
++// @Router      /admin/exchanges [get]
++func (h *Handler) listActive(w http.ResponseWriter, r *http.Request) {
++	limit, err := queryInt32(r, "limit", adminexchangeservice.DefaultLimit)
++	if err != nil {
++		writeError(w, http.StatusBadRequest, "invalid limit")
++		return
++	}
++	offset, err := queryInt32(r, "offset", 0)
++	if err != nil {
++		writeError(w, http.StatusBadRequest, "invalid offset")
++		return
++	}
++
++	page, err := h.service.ListActive(
++		r.Context(),
++		r.URL.Query().Get("status"),
++		limit,
++		offset,
++	)
++	if err != nil {
++		handleServiceError(w, err)
++		return
++	}
++
++	writeJSON(w, http.StatusOK, adminexchangedto.FromModel(page))
++}
++
+ // listActiveByUser godoc
+ // @Summary     Получить активные обмены пользователя
+-// @Description Доступно только администратору. Возвращает proposed и confirmed обмены пользователя вместе с участниками и вещами.
++// @Description Доступно только администратору. Возвращает proposed, confirmed, delivering и delivered обмены пользователя вместе с участниками и вещами.
+ // @Tags        admin exchanges
+ // @Produce     json
+ // @Param       user_id path  string true  "UUID пользователя"
+@@ -93,7 +136,7 @@ func queryInt32(r *http.Request, name string, defaultValue int32) (int32, error)
+ func handleServiceError(w http.ResponseWriter, err error) {
+ 	switch {
+ 	case errors.Is(err, adminexchangeservice.ErrValidation):
+-		writeError(w, http.StatusBadRequest, "invalid pagination")
++		writeError(w, http.StatusBadRequest, "invalid status or pagination")
+ 	case errors.Is(err, adminexchangeservice.ErrNotFound):
+ 		writeError(w, http.StatusNotFound, "user not found")
+ 	default:
+diff --git a/internal/adminexchange/handler/handler_test.go b/internal/adminexchange/handler/handler_test.go
+index e39cf46..499c460 100644
+--- a/internal/adminexchange/handler/handler_test.go
++++ b/internal/adminexchange/handler/handler_test.go
+@@ -24,6 +24,7 @@ type fakeService struct {
+ 	err       error
+ 	called    bool
+ 	gotUserID uuid.UUID
++	gotStatus string
+ 	gotLimit  int32
+ 	gotOffset int32
+ }
+@@ -41,6 +42,19 @@ func (f *fakeService) ListActiveByUser(
+ 	return f.page, f.err
+ }
+ 
++func (f *fakeService) ListActive(
++	_ context.Context,
++	status string,
++	limit int32,
++	offset int32,
++) (adminexchangemodel.Page, error) {
++	f.called = true
++	f.gotStatus = status
++	f.gotLimit = limit
++	f.gotOffset = offset
++	return f.page, f.err
++}
++
+ func newRouter(service Service) http.Handler {
+ 	router := chi.NewRouter()
+ 	New(service).RegisterRoutes(router)
+@@ -100,6 +114,69 @@ func TestListActiveExchangesByUserUsesPaginationDefaults(t *testing.T) {
+ 	}
+ }
+ 
++func TestListActiveExchanges(t *testing.T) {
++	t.Parallel()
++
++	exchangeID := uuid.New()
++	service := &fakeService{page: adminexchangemodel.Page{
++		Exchanges: []exchangemodel.Details{{ID: exchangeID, Status: "delivering"}},
++		Limit:     10, Offset: 5, Total: 1,
++	}}
++	request := httptest.NewRequest(
++		http.MethodGet,
++		"/exchanges?status=delivering&limit=10&offset=5",
++		nil,
++	)
++	response := httptest.NewRecorder()
++	newRouter(service).ServeHTTP(response, request)
++
++	if response.Code != http.StatusOK {
++		t.Fatalf("status = %d, want 200; body = %s", response.Code, response.Body.String())
++	}
++	if service.gotStatus != "delivering" || service.gotLimit != 10 || service.gotOffset != 5 {
++		t.Fatalf("arguments = %q, %d, %d", service.gotStatus, service.gotLimit, service.gotOffset)
++	}
++
++	var body adminexchangedto.ListResponse
++	if err := json.NewDecoder(response.Body).Decode(&body); err != nil {
++		t.Fatalf("decode response: %v", err)
++	}
++	if len(body.Exchanges) != 1 || body.Exchanges[0].ID != exchangeID.String() || body.Pagination.Total != 1 {
++		t.Fatalf("body = %+v", body)
++	}
++}
++
++func TestListActiveExchangesErrors(t *testing.T) {
++	t.Parallel()
++
++	tests := []struct {
++		name       string
++		path       string
++		serviceErr error
++		wantStatus int
++	}{
++		{name: "missing status", path: "/exchanges", serviceErr: adminexchangeservice.ErrValidation, wantStatus: http.StatusBadRequest},
++		{name: "unknown status", path: "/exchanges?status=cancelled", serviceErr: adminexchangeservice.ErrValidation, wantStatus: http.StatusBadRequest},
++		{name: "invalid limit", path: "/exchanges?status=delivering&limit=text", wantStatus: http.StatusBadRequest},
++		{name: "invalid offset", path: "/exchanges?status=delivering&offset=text", wantStatus: http.StatusBadRequest},
++		{name: "internal error", path: "/exchanges?status=delivering", serviceErr: errors.New("database unavailable"), wantStatus: http.StatusInternalServerError},
++	}
++
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			t.Parallel()
++			response := httptest.NewRecorder()
++			newRouter(&fakeService{err: test.serviceErr}).ServeHTTP(
++				response,
++				httptest.NewRequest(http.MethodGet, test.path, nil),
++			)
++			if response.Code != test.wantStatus {
++				t.Fatalf("status = %d, want %d; body = %s", response.Code, test.wantStatus, response.Body.String())
++			}
++		})
++	}
++}
++
+ func TestListActiveExchangesByUserErrors(t *testing.T) {
+ 	t.Parallel()
+ 
+diff --git a/internal/adminexchange/service/service.go b/internal/adminexchange/service/service.go
+index 3ccddd7..25bcd7f 100644
+--- a/internal/adminexchange/service/service.go
++++ b/internal/adminexchange/service/service.go
+@@ -18,6 +18,13 @@ const (
+ 	MaxLimit     int32 = 100
+ )
+ 
++var activeStatuses = map[string]struct{}{
++	"proposed":   {},
++	"confirmed":  {},
++	"delivering": {},
++	"delivered":  {},
++}
++
+ var (
+ 	ErrNotFound   = userrepository.ErrNotFound
+ 	ErrValidation = errors.New("validation error")
+@@ -30,6 +37,8 @@ type UserRepository interface {
+ type ExchangeRepository interface {
+ 	ListActiveByUser(context.Context, uuid.UUID, int32, int32) ([]exchangemodel.Details, error)
+ 	CountActiveByUser(context.Context, uuid.UUID) (int64, error)
++	ListActiveForAdmin(context.Context, string, int32, int32) ([]exchangemodel.Details, error)
++	CountActiveForAdmin(context.Context, string) (int64, error)
+ }
+ 
+ type Service struct {
+@@ -47,7 +56,7 @@ func (s *Service) ListActiveByUser(
+ 	limit int32,
+ 	offset int32,
+ ) (adminexchangemodel.Page, error) {
+-	if limit < 1 || limit > MaxLimit || offset < 0 {
++	if !validPagination(limit, offset) {
+ 		return adminexchangemodel.Page{}, ErrValidation
+ 	}
+ 
+@@ -75,3 +84,43 @@ func (s *Service) ListActiveByUser(
+ 		Total:     total,
+ 	}, nil
+ }
++
++func (s *Service) ListActive(
++	ctx context.Context,
++	status string,
++	limit int32,
++	offset int32,
++) (adminexchangemodel.Page, error) {
++	if !validPagination(limit, offset) || !validActiveStatus(status) {
++		return adminexchangemodel.Page{}, ErrValidation
++	}
++
++	exchanges, err := s.exchanges.ListActiveForAdmin(ctx, status, limit, offset)
++	if err != nil {
++		return adminexchangemodel.Page{}, fmt.Errorf("list active exchanges: %w", err)
++	}
++	if exchanges == nil {
++		exchanges = []exchangemodel.Details{}
++	}
++
++	total, err := s.exchanges.CountActiveForAdmin(ctx, status)
++	if err != nil {
++		return adminexchangemodel.Page{}, fmt.Errorf("count active exchanges: %w", err)
++	}
++
++	return adminexchangemodel.Page{
++		Exchanges: exchanges,
++		Limit:     limit,
++		Offset:    offset,
++		Total:     total,
++	}, nil
++}
++
++func validPagination(limit, offset int32) bool {
++	return limit >= 1 && limit <= MaxLimit && offset >= 0
++}
++
++func validActiveStatus(status string) bool {
++	_, exists := activeStatuses[status]
++	return exists
++}
+diff --git a/internal/adminexchange/service/service_test.go b/internal/adminexchange/service/service_test.go
+index 36305ac..7f1ea8d 100644
+--- a/internal/adminexchange/service/service_test.go
++++ b/internal/adminexchange/service/service_test.go
+@@ -30,6 +30,7 @@ type fakeExchanges struct {
+ 	listErr    error
+ 	countErr   error
+ 	gotUserID  uuid.UUID
++	gotStatus  string
+ 	gotLimit   int32
+ 	gotOffset  int32
+ 	listCalled bool
+@@ -52,6 +53,24 @@ func (f *fakeExchanges) CountActiveByUser(context.Context, uuid.UUID) (int64, er
+ 	return f.total, f.countErr
+ }
+ 
++func (f *fakeExchanges) ListActiveForAdmin(
++	_ context.Context,
++	status string,
++	limit int32,
++	offset int32,
++) ([]exchangemodel.Details, error) {
++	f.listCalled = true
++	f.gotStatus = status
++	f.gotLimit = limit
++	f.gotOffset = offset
++	return f.items, f.listErr
++}
++
++func (f *fakeExchanges) CountActiveForAdmin(_ context.Context, status string) (int64, error) {
++	f.gotStatus = status
++	return f.total, f.countErr
++}
++
+ func TestListActiveByUser(t *testing.T) {
+ 	t.Parallel()
+ 
+@@ -144,3 +163,67 @@ func TestListActiveByUserWrapsRepositoryErrors(t *testing.T) {
+ 		t.Fatalf("error = %v, want wrapped %v", err, databaseError)
+ 	}
+ }
++
++func TestListActiveFiltersByStatus(t *testing.T) {
++	t.Parallel()
++
++	exchangeID := uuid.New()
++	exchanges := &fakeExchanges{
++		items: []exchangemodel.Details{{ID: exchangeID, Status: "delivering"}},
++		total: 2,
++	}
++
++	page, err := New(&fakeUsers{}, exchanges).
++		ListActive(context.Background(), "delivering", 10, 5)
++	if err != nil {
++		t.Fatalf("ListActive() error = %v", err)
++	}
++	if exchanges.gotStatus != "delivering" || exchanges.gotLimit != 10 || exchanges.gotOffset != 5 {
++		t.Fatalf("arguments = %q, %d, %d", exchanges.gotStatus, exchanges.gotLimit, exchanges.gotOffset)
++	}
++	if len(page.Exchanges) != 1 || page.Exchanges[0].ID != exchangeID || page.Total != 2 {
++		t.Fatalf("page = %+v", page)
++	}
++}
++
++func TestListActiveReturnsEmptyArray(t *testing.T) {
++	t.Parallel()
++
++	page, err := New(&fakeUsers{}, &fakeExchanges{}).
++		ListActive(context.Background(), "delivering", DefaultLimit, 0)
++	if err != nil {
++		t.Fatalf("ListActive() error = %v", err)
++	}
++	if page.Exchanges == nil {
++		t.Fatal("Exchanges = nil, want []")
++	}
++}
++
++func TestListActiveValidationStopsBeforeRepository(t *testing.T) {
++	t.Parallel()
++
++	tests := []struct {
++		name   string
++		status string
++		limit  int32
++		offset int32
++	}{
++		{name: "missing status", limit: DefaultLimit},
++		{name: "unknown status", status: "cancelled", limit: DefaultLimit},
++		{name: "zero limit", status: "delivering"},
++		{name: "negative offset", status: "delivering", limit: DefaultLimit, offset: -1},
++	}
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			exchanges := &fakeExchanges{}
++			_, err := New(&fakeUsers{}, exchanges).
++				ListActive(context.Background(), test.status, test.limit, test.offset)
++			if !errors.Is(err, ErrValidation) {
++				t.Fatalf("error = %v, want %v", err, ErrValidation)
++			}
++			if exchanges.listCalled {
++				t.Fatal("repository called for invalid request")
++			}
++		})
++	}
++}
+diff --git a/internal/db/exchange_read.sql.go b/internal/db/exchange_read.sql.go
+index 9618997..a8c7361 100644
+--- a/internal/db/exchange_read.sql.go
++++ b/internal/db/exchange_read.sql.go
+@@ -11,17 +11,32 @@ import (
+ 	"github.com/jackc/pgx/v5/pgtype"
+ )
+ 
+-const countActiveExchangesByUserForAdmin = `-- name: CountActiveExchangesByUserForAdmin :one
++const countActiveExchangesForAdmin = `-- name: CountActiveExchangesForAdmin :one
+ SELECT count(*)
+ FROM chains AS exchange
+-JOIN chain_participants AS participant
+-    ON participant.chain_id = exchange.id
+-   AND participant.user_id = $1
+ WHERE exchange.status IN ('proposed', 'confirmed', 'delivering', 'delivered')
++  AND (
++      $1::uuid IS NULL
++      OR EXISTS (
++          SELECT 1
++          FROM chain_participants AS selected_participant
++          WHERE selected_participant.chain_id = exchange.id
++            AND selected_participant.user_id = $1::uuid
++      )
++  )
++  AND (
++      $2::text = ''
++      OR exchange.status::text = $2::text
++  )
+ `
+ 
+-func (q *Queries) CountActiveExchangesByUserForAdmin(ctx context.Context, userID pgtype.UUID) (int64, error) {
+-	row := q.db.QueryRow(ctx, countActiveExchangesByUserForAdmin, userID)
++type CountActiveExchangesForAdminParams struct {
++	UserID         pgtype.UUID
++	ExchangeStatus string
++}
++
++func (q *Queries) CountActiveExchangesForAdmin(ctx context.Context, arg CountActiveExchangesForAdminParams) (int64, error) {
++	row := q.db.QueryRow(ctx, countActiveExchangesForAdmin, arg.UserID, arg.ExchangeStatus)
+ 	var count int64
+ 	err := row.Scan(&count)
+ 	return count, err
+@@ -184,17 +199,27 @@ func (q *Queries) GetExchangeByID(ctx context.Context, arg GetExchangeByIDParams
+ 	return items, nil
+ }
+ 
+-const listActiveExchangesByUserForAdmin = `-- name: ListActiveExchangesByUserForAdmin :many
++const listActiveExchangesForAdmin = `-- name: ListActiveExchangesForAdmin :many
+ WITH selected_exchanges AS (
+     SELECT exchange.id, exchange.created_at
+     FROM chains AS exchange
+-    JOIN chain_participants AS selected_participant
+-        ON selected_participant.chain_id = exchange.id
+-       AND selected_participant.user_id = $1
+     WHERE exchange.status IN ('proposed', 'confirmed', 'delivering', 'delivered')
++      AND (
++          $1::uuid IS NULL
++          OR EXISTS (
++              SELECT 1
++              FROM chain_participants AS selected_participant
++              WHERE selected_participant.chain_id = exchange.id
++                AND selected_participant.user_id = $1::uuid
++          )
++      )
++      AND (
++          $2::text = ''
++          OR exchange.status::text = $2::text
++      )
+     ORDER BY exchange.created_at DESC, exchange.id
+-    LIMIT $3
+-    OFFSET $2
++    LIMIT $4
++    OFFSET $3
+ )
+ SELECT
+     exchange.id          AS exchange_id,
+@@ -250,13 +275,14 @@ LEFT JOIN pickup_points AS receives_pickup
+ ORDER BY exchange.created_at DESC, exchange.id, participant.position
+ `
+ 
+-type ListActiveExchangesByUserForAdminParams struct {
+-	UserID     pgtype.UUID
+-	PageOffset int32
+-	PageLimit  int32
++type ListActiveExchangesForAdminParams struct {
++	UserID         pgtype.UUID
++	ExchangeStatus string
++	PageOffset     int32
++	PageLimit      int32
+ }
+ 
+-type ListActiveExchangesByUserForAdminRow struct {
++type ListActiveExchangesForAdminRow struct {
+ 	ExchangeID                 pgtype.UUID
+ 	ExchangeStatus             ChainStatus
+ 	ExchangeCreatedAt          pgtype.Timestamptz
+@@ -290,16 +316,23 @@ type ListActiveExchangesByUserForAdminRow struct {
+ 	UnreadCount                int64
+ }
+ 
++// Общий список для администратора: существующая ручка фильтрует его по user_id,
++// очередь доставки — по status. Пустой status означает любой активный этап.
+ // LEFT: вещь дома пункта не имеет, INNER выбросил бы её участника из ответа целиком.
+-func (q *Queries) ListActiveExchangesByUserForAdmin(ctx context.Context, arg ListActiveExchangesByUserForAdminParams) ([]ListActiveExchangesByUserForAdminRow, error) {
+-	rows, err := q.db.Query(ctx, listActiveExchangesByUserForAdmin, arg.UserID, arg.PageOffset, arg.PageLimit)
++func (q *Queries) ListActiveExchangesForAdmin(ctx context.Context, arg ListActiveExchangesForAdminParams) ([]ListActiveExchangesForAdminRow, error) {
++	rows, err := q.db.Query(ctx, listActiveExchangesForAdmin,
++		arg.UserID,
++		arg.ExchangeStatus,
++		arg.PageOffset,
++		arg.PageLimit,
++	)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 	defer rows.Close()
+-	var items []ListActiveExchangesByUserForAdminRow
++	var items []ListActiveExchangesForAdminRow
+ 	for rows.Next() {
+-		var i ListActiveExchangesByUserForAdminRow
++		var i ListActiveExchangesForAdminRow
+ 		if err := rows.Scan(
+ 			&i.ExchangeID,
+ 			&i.ExchangeStatus,
+diff --git a/internal/exchange/repository/read.go b/internal/exchange/repository/read.go
+index b45f1fe..c0387df 100644
+--- a/internal/exchange/repository/read.go
++++ b/internal/exchange/repository/read.go
+@@ -17,11 +17,11 @@ var ErrNotFound = errors.New("exchange not found")
+ 
+ type exchangeReadQueries interface {
+ 	ListExchangesByUser(context.Context, pgtype.UUID) ([]db.ListExchangesByUserRow, error)
+-	ListActiveExchangesByUserForAdmin(
++	ListActiveExchangesForAdmin(
+ 		context.Context,
+-		db.ListActiveExchangesByUserForAdminParams,
+-	) ([]db.ListActiveExchangesByUserForAdminRow, error)
+-	CountActiveExchangesByUserForAdmin(context.Context, pgtype.UUID) (int64, error)
++		db.ListActiveExchangesForAdminParams,
++	) ([]db.ListActiveExchangesForAdminRow, error)
++	CountActiveExchangesForAdmin(context.Context, db.CountActiveExchangesForAdminParams) (int64, error)
+ 	GetExchangeByID(context.Context, db.GetExchangeByIDParams) ([]db.GetExchangeByIDRow, error)
+ }
+ 
+@@ -79,12 +79,13 @@ func (r *Repository) ListActiveByUser(
+ 	limit int32,
+ 	offset int32,
+ ) ([]exchangemodel.Details, error) {
+-	rows, err := r.reads.ListActiveExchangesByUserForAdmin(
++	rows, err := r.reads.ListActiveExchangesForAdmin(
+ 		ctx,
+-		db.ListActiveExchangesByUserForAdminParams{
+-			UserID:     pgUUID(userID),
+-			PageLimit:  limit,
+-			PageOffset: offset,
++		db.ListActiveExchangesForAdminParams{
++			UserID:         pgUUID(userID),
++			ExchangeStatus: "",
++			PageLimit:      limit,
++			PageOffset:     offset,
+ 		},
+ 	)
+ 	if err != nil {
+@@ -100,7 +101,10 @@ func (r *Repository) ListActiveByUser(
+ }
+ 
+ func (r *Repository) CountActiveByUser(ctx context.Context, userID uuid.UUID) (int64, error) {
+-	total, err := r.reads.CountActiveExchangesByUserForAdmin(ctx, pgUUID(userID))
++	total, err := r.reads.CountActiveExchangesForAdmin(ctx, db.CountActiveExchangesForAdminParams{
++		UserID:         pgUUID(userID),
++		ExchangeStatus: "",
++	})
+ 	if err != nil {
+ 		return 0, fmt.Errorf("count active exchanges by user: %w", err)
+ 	}
+@@ -108,6 +112,43 @@ func (r *Repository) CountActiveByUser(ctx context.Context, userID uuid.UUID) (i
+ 	return total, nil
+ }
+ 
++func (r *Repository) ListActiveForAdmin(
++	ctx context.Context,
++	status string,
++	limit int32,
++	offset int32,
++) ([]exchangemodel.Details, error) {
++	rows, err := r.reads.ListActiveExchangesForAdmin(
++		ctx,
++		db.ListActiveExchangesForAdminParams{
++			ExchangeStatus: status,
++			PageLimit:      limit,
++			PageOffset:     offset,
++		},
++	)
++	if err != nil {
++		return nil, fmt.Errorf("list active exchanges for admin: %w", err)
++	}
++
++	records := make([]exchangeRecord, len(rows))
++	for index, row := range rows {
++		records[index] = recordFromAdminListRow(row)
++	}
++
++	return groupExchangeRecords(records), nil
++}
++
++func (r *Repository) CountActiveForAdmin(ctx context.Context, status string) (int64, error) {
++	total, err := r.reads.CountActiveExchangesForAdmin(ctx, db.CountActiveExchangesForAdminParams{
++		ExchangeStatus: status,
++	})
++	if err != nil {
++		return 0, fmt.Errorf("count active exchanges for admin: %w", err)
++	}
++
++	return total, nil
++}
++
+ func (r *Repository) GetByID(
+ 	ctx context.Context,
+ 	exchangeID uuid.UUID,
+@@ -214,7 +255,7 @@ func recordFromListRow(row db.ListExchangesByUserRow) exchangeRecord {
+ 	return recordFromGetRow(db.GetExchangeByIDRow(row))
+ }
+ 
+-func recordFromAdminListRow(row db.ListActiveExchangesByUserForAdminRow) exchangeRecord {
++func recordFromAdminListRow(row db.ListActiveExchangesForAdminRow) exchangeRecord {
+ 	return recordFromGetRow(db.GetExchangeByIDRow(row))
+ }
+ 
+diff --git a/internal/exchange/repository/read_test.go b/internal/exchange/repository/read_test.go
+index 85abb14..e364ad2 100644
+--- a/internal/exchange/repository/read_test.go
++++ b/internal/exchange/repository/read_test.go
+@@ -105,7 +105,7 @@ func TestListActiveByUserForAdminUsesPaginationAndGroupsParticipants(t *testing.
+ 	first := activeExchangeRow(exchangeID, userID, 0)
+ 	second := activeExchangeRow(exchangeID, uuid.New(), 1)
+ 	queries := &fakeExchangeReadQueries{
+-		activeRows:  []db.ListActiveExchangesByUserForAdminRow{first, second},
++		activeRows:  []db.ListActiveExchangesForAdminRow{first, second},
+ 		activeCount: 4,
+ 	}
+ 	repository := newRepositoryWithReads(queries)
+@@ -114,8 +114,8 @@ func TestListActiveByUserForAdminUsesPaginationAndGroupsParticipants(t *testing.
+ 	if err != nil {
+ 		t.Fatalf("ListActiveByUser() error = %v", err)
+ 	}
+-	if queries.activeParams != (db.ListActiveExchangesByUserForAdminParams{
+-		UserID: pgUUID(userID), PageLimit: 2, PageOffset: 1,
++	if queries.activeParams != (db.ListActiveExchangesForAdminParams{
++		UserID: pgUUID(userID), ExchangeStatus: "", PageLimit: 2, PageOffset: 1,
+ 	}) {
+ 		t.Fatalf("params = %+v", queries.activeParams)
+ 	}
+@@ -127,8 +127,44 @@ func TestListActiveByUserForAdminUsesPaginationAndGroupsParticipants(t *testing.
+ 	if err != nil {
+ 		t.Fatalf("CountActiveByUser() error = %v", err)
+ 	}
+-	if total != 4 || queries.countUserID != pgUUID(userID) {
+-		t.Fatalf("total = %d, count user = %v", total, queries.countUserID)
++	if total != 4 || queries.countParams != (db.CountActiveExchangesForAdminParams{
++		UserID: pgUUID(userID), ExchangeStatus: "",
++	}) {
++		t.Fatalf("total = %d, count params = %+v", total, queries.countParams)
++	}
++}
++
++func TestListActiveForAdminFiltersByStatus(t *testing.T) {
++	t.Parallel()
++
++	exchangeID := uuid.New()
++	queries := &fakeExchangeReadQueries{
++		activeRows:  []db.ListActiveExchangesForAdminRow{activeExchangeRow(exchangeID, uuid.New(), 0)},
++		activeCount: 1,
++	}
++	repository := newRepositoryWithReads(queries)
++
++	exchanges, err := repository.ListActiveForAdmin(context.Background(), "delivering", 10, 5)
++	if err != nil {
++		t.Fatalf("ListActiveForAdmin() error = %v", err)
++	}
++	if queries.activeParams != (db.ListActiveExchangesForAdminParams{
++		ExchangeStatus: "delivering", PageLimit: 10, PageOffset: 5,
++	}) {
++		t.Fatalf("params = %+v", queries.activeParams)
++	}
++	if len(exchanges) != 1 || exchanges[0].ID != exchangeID {
++		t.Fatalf("exchanges = %+v", exchanges)
++	}
++
++	total, err := repository.CountActiveForAdmin(context.Background(), "delivering")
++	if err != nil {
++		t.Fatalf("CountActiveForAdmin() error = %v", err)
++	}
++	if total != 1 || queries.countParams != (db.CountActiveExchangesForAdminParams{
++		ExchangeStatus: "delivering",
++	}) {
++		t.Fatalf("total = %d, count params = %+v", total, queries.countParams)
+ 	}
+ }
+ 
+@@ -208,31 +244,31 @@ type fakeExchangeReadQueries struct {
+ 	listRows      []db.ListExchangesByUserRow
+ 	listErr       error
+ 	listUserID    pgtype.UUID
+-	activeRows    []db.ListActiveExchangesByUserForAdminRow
++	activeRows    []db.ListActiveExchangesForAdminRow
+ 	activeErr     error
+-	activeParams  db.ListActiveExchangesByUserForAdminParams
++	activeParams  db.ListActiveExchangesForAdminParams
+ 	activeCount   int64
+ 	countErr      error
+-	countUserID   pgtype.UUID
++	countParams   db.CountActiveExchangesForAdminParams
+ 	getRows       []db.GetExchangeByIDRow
+ 	getErr        error
+ 	getExchangeID pgtype.UUID
+ 	getUserID     pgtype.UUID
+ }
+ 
+-func (f *fakeExchangeReadQueries) ListActiveExchangesByUserForAdmin(
++func (f *fakeExchangeReadQueries) ListActiveExchangesForAdmin(
+ 	_ context.Context,
+-	params db.ListActiveExchangesByUserForAdminParams,
+-) ([]db.ListActiveExchangesByUserForAdminRow, error) {
++	params db.ListActiveExchangesForAdminParams,
++) ([]db.ListActiveExchangesForAdminRow, error) {
+ 	f.activeParams = params
+ 	return f.activeRows, f.activeErr
+ }
+ 
+-func (f *fakeExchangeReadQueries) CountActiveExchangesByUserForAdmin(
++func (f *fakeExchangeReadQueries) CountActiveExchangesForAdmin(
+ 	_ context.Context,
+-	userID pgtype.UUID,
++	params db.CountActiveExchangesForAdminParams,
+ ) (int64, error) {
+-	f.countUserID = userID
++	f.countParams = params
+ 	return f.activeCount, f.countErr
+ }
+ 
+@@ -311,9 +347,9 @@ func activeExchangeRow(
+ 	exchangeID uuid.UUID,
+ 	userID uuid.UUID,
+ 	position int32,
+-) db.ListActiveExchangesByUserForAdminRow {
++) db.ListActiveExchangesForAdminRow {
+ 	row := listExchangeRow(exchangeID, userID, position)
+-	return db.ListActiveExchangesByUserForAdminRow{
++	return db.ListActiveExchangesForAdminRow{
+ 		ExchangeID:              row.ExchangeID,
+ 		ExchangeStatus:          row.ExchangeStatus,
+ 		ExchangeCreatedAt:       row.ExchangeCreatedAt,
+diff --git a/queries/exchange_read.sql b/queries/exchange_read.sql
+index f468ac5..2d311c7 100644
+--- a/queries/exchange_read.sql
++++ b/queries/exchange_read.sql
+@@ -131,14 +131,26 @@ LEFT JOIN pickup_points AS receives_pickup
+ WHERE exchange.id = sqlc.arg(exchange_id)
+ ORDER BY participant.position;
+ 
+--- name: ListActiveExchangesByUserForAdmin :many
++-- Общий список для администратора: существующая ручка фильтрует его по user_id,
++-- очередь доставки — по status. Пустой status означает любой активный этап.
++-- name: ListActiveExchangesForAdmin :many
+ WITH selected_exchanges AS (
+     SELECT exchange.id, exchange.created_at
+     FROM chains AS exchange
+-    JOIN chain_participants AS selected_participant
+-        ON selected_participant.chain_id = exchange.id
+-       AND selected_participant.user_id = sqlc.arg(user_id)
+     WHERE exchange.status IN ('proposed', 'confirmed', 'delivering', 'delivered')
++      AND (
++          sqlc.narg(user_id)::uuid IS NULL
++          OR EXISTS (
++              SELECT 1
++              FROM chain_participants AS selected_participant
++              WHERE selected_participant.chain_id = exchange.id
++                AND selected_participant.user_id = sqlc.narg(user_id)::uuid
++          )
++      )
++      AND (
++          sqlc.arg(exchange_status)::text = ''
++          OR exchange.status::text = sqlc.arg(exchange_status)::text
++      )
+     ORDER BY exchange.created_at DESC, exchange.id
+     LIMIT sqlc.arg(page_limit)
+     OFFSET sqlc.arg(page_offset)
+@@ -197,10 +209,20 @@ LEFT JOIN pickup_points AS receives_pickup
+     ON receives_pickup.id = receives_item.pickup_point_id
+ ORDER BY exchange.created_at DESC, exchange.id, participant.position;
+ 
+--- name: CountActiveExchangesByUserForAdmin :one
++-- name: CountActiveExchangesForAdmin :one
+ SELECT count(*)
+ FROM chains AS exchange
+-JOIN chain_participants AS participant
+-    ON participant.chain_id = exchange.id
+-   AND participant.user_id = sqlc.arg(user_id)
+-WHERE exchange.status IN ('proposed', 'confirmed', 'delivering', 'delivered');
++WHERE exchange.status IN ('proposed', 'confirmed', 'delivering', 'delivered')
++  AND (
++      sqlc.narg(user_id)::uuid IS NULL
++      OR EXISTS (
++          SELECT 1
++          FROM chain_participants AS selected_participant
++          WHERE selected_participant.chain_id = exchange.id
++            AND selected_participant.user_id = sqlc.narg(user_id)::uuid
++      )
++  )
++  AND (
++      sqlc.arg(exchange_status)::text = ''
++      OR exchange.status::text = sqlc.arg(exchange_status)::text
++  );

@@ -1,0 +1,765 @@
+From d1eb650f64446adf6ecf8607f96ec51cdb49f25e Mon Sep 17 00:00:00 2001
+From: tresfour707 <businessqq34@outlook.com>
+Date: Fri, 7 Aug 2026 23:28:43 +0300
+Subject: [PATCH] feat(admin): expose dashboard endpoint
+
+
+diff --git a/cmd/api/main.go b/cmd/api/main.go
+index 48450db..1896ea1 100644
+--- a/cmd/api/main.go
++++ b/cmd/api/main.go
+@@ -12,6 +12,9 @@ import (
+ 
+ 	// Регистрирует сгенерированную спеку, которую отдаёт /swagger. Обновляется через make swagger.
+ 	_ "github.com/sweetlife999/chain-of-trades-avito/docs/swagger"
++	admindashboardhandler "github.com/sweetlife999/chain-of-trades-avito/internal/admindashboard/handler"
++	admindashboardrepository "github.com/sweetlife999/chain-of-trades-avito/internal/admindashboard/repository"
++	admindashboardservice "github.com/sweetlife999/chain-of-trades-avito/internal/admindashboard/service"
+ 	authhandler "github.com/sweetlife999/chain-of-trades-avito/internal/auth/handler"
+ 	authmiddleware "github.com/sweetlife999/chain-of-trades-avito/internal/auth/middleware"
+ 	authservice "github.com/sweetlife999/chain-of-trades-avito/internal/auth/service"
+@@ -75,6 +78,7 @@ func main() {
+ 	exchanges := exchangeservice.New(exchangesRepository)
+ 	items := itemservice.New(itemrepository.New(pool), exchanges)
+ 	pickupPoints := pickuppointservice.New(pickuppointrepository.New(queries))
++	adminDashboard := admindashboardservice.New(admindashboardrepository.New(queries))
+ 
+ 	tokens := authtoken.NewManager(cfg.JWTSecret, authTokenTTL)
+ 	authenticator := authmiddleware.New(tokens)
+@@ -92,6 +96,7 @@ func main() {
+ 	router.Route("/admin", func(adminRouter chi.Router) {
+ 		adminRouter.Use(authenticator.RequireAuthentication)
+ 		adminRouter.Use(adminAuthorizer.RequireAdmin)
++		admindashboardhandler.New(adminDashboard).RegisterRoutes(adminRouter)
+ 		pickuppointhandler.New(pickupPoints).RegisterRoutes(adminRouter)
+ 	})
+ 
+diff --git a/docs/admin-dashboard.md b/docs/admin-dashboard.md
+new file mode 100644
+index 0000000..5e96835
+--- /dev/null
++++ b/docs/admin-dashboard.md
+@@ -0,0 +1,37 @@
++# Статистика админской панели
++
++Главная страница админки получает сводные данные одним запросом:
++
++```http
++GET /admin/dashboard
++```
++
++Ручка доступна только авторизованному администратору. Сначала middleware проверяет
++JWT-cookie `access_token`, затем читает актуальный признак `is_admin` из базы данных.
++
++Пример ответа:
++
++```json
++{
++  "users_total": 12,
++  "pickup_points_total": 3,
++  "items": {
++    "total": 24,
++    "available": 15,
++    "reserved": 3,
++    "traded": 5,
++    "withdrawn": 1
++  },
++  "exchanges": {
++    "total": 9,
++    "proposed": 3,
++    "confirmed": 2,
++    "completed": 3,
++    "cancelled": 1
++  }
++}
++```
++
++Все значения вычисляются одним SQL-запросом. Если таблицы пустые, каждый счётчик
++равен нулю. Отдельная таблица и новая миграция для дашборда не нужны: статистика
++не хранится и поэтому всегда отражает текущее состояние данных.
+diff --git a/docs/swagger/docs.go b/docs/swagger/docs.go
+index 925c87f..b1de391 100644
+--- a/docs/swagger/docs.go
++++ b/docs/swagger/docs.go
+@@ -15,6 +15,49 @@ const docTemplate = `{
+     "host": "{{.Host}}",
+     "basePath": "{{.BasePath}}",
+     "paths": {
++        "/admin/dashboard": {
++            "get": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Возвращает количество пользователей, ПВЗ, объявлений и обменов с разбивкой по статусам.",
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin dashboard"
++                ],
++                "summary": "Статистика для главной страницы админки",
++                "responses": {
++                    "200": {
++                        "description": "Статистика админки",
++                        "schema": {
++                            "$ref": "#/definitions/dto.DashboardResponse"
++                        }
++                    },
++                    "401": {
++                        "description": "Пользователь не авторизован",
++                        "schema": {
++                            "$ref": "#/definitions/dto.DashboardError"
++                        }
++                    },
++                    "403": {
++                        "description": "Недостаточно прав",
++                        "schema": {
++                            "$ref": "#/definitions/dto.DashboardError"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/dto.DashboardError"
++                        }
++                    }
++                }
++            }
++        },
+         "/admin/pickup-points": {
+             "get": {
+                 "security": [
+@@ -1736,6 +1779,31 @@ const docTemplate = `{
+                 }
+             }
+         },
++        "dto.DashboardError": {
++            "type": "object",
++            "properties": {
++                "error": {
++                    "type": "string"
++                }
++            }
++        },
++        "dto.DashboardResponse": {
++            "type": "object",
++            "properties": {
++                "exchanges": {
++                    "$ref": "#/definitions/dto.ExchangeStatisticsResponse"
++                },
++                "items": {
++                    "$ref": "#/definitions/dto.ItemStatisticsResponse"
++                },
++                "pickup_points_total": {
++                    "type": "integer"
++                },
++                "users_total": {
++                    "type": "integer"
++                }
++            }
++        },
+         "dto.ExchangeResponse": {
+             "type": "object",
+             "properties": {
+@@ -1765,6 +1833,26 @@ const docTemplate = `{
+                 }
+             }
+         },
++        "dto.ExchangeStatisticsResponse": {
++            "type": "object",
++            "properties": {
++                "cancelled": {
++                    "type": "integer"
++                },
++                "completed": {
++                    "type": "integer"
++                },
++                "confirmed": {
++                    "type": "integer"
++                },
++                "proposed": {
++                    "type": "integer"
++                },
++                "total": {
++                    "type": "integer"
++                }
++            }
++        },
+         "dto.ItemError": {
+             "type": "object",
+             "properties": {
+@@ -1814,6 +1902,26 @@ const docTemplate = `{
+                 }
+             }
+         },
++        "dto.ItemStatisticsResponse": {
++            "type": "object",
++            "properties": {
++                "available": {
++                    "type": "integer"
++                },
++                "reserved": {
++                    "type": "integer"
++                },
++                "total": {
++                    "type": "integer"
++                },
++                "traded": {
++                    "type": "integer"
++                },
++                "withdrawn": {
++                    "type": "integer"
++                }
++            }
++        },
+         "dto.LoginRequest": {
+             "type": "object",
+             "properties": {
+diff --git a/docs/swagger/swagger.json b/docs/swagger/swagger.json
+index 76a7dfd..3a26fe5 100644
+--- a/docs/swagger/swagger.json
++++ b/docs/swagger/swagger.json
+@@ -8,6 +8,49 @@
+     },
+     "basePath": "/",
+     "paths": {
++        "/admin/dashboard": {
++            "get": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Возвращает количество пользователей, ПВЗ, объявлений и обменов с разбивкой по статусам.",
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin dashboard"
++                ],
++                "summary": "Статистика для главной страницы админки",
++                "responses": {
++                    "200": {
++                        "description": "Статистика админки",
++                        "schema": {
++                            "$ref": "#/definitions/dto.DashboardResponse"
++                        }
++                    },
++                    "401": {
++                        "description": "Пользователь не авторизован",
++                        "schema": {
++                            "$ref": "#/definitions/dto.DashboardError"
++                        }
++                    },
++                    "403": {
++                        "description": "Недостаточно прав",
++                        "schema": {
++                            "$ref": "#/definitions/dto.DashboardError"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/dto.DashboardError"
++                        }
++                    }
++                }
++            }
++        },
+         "/admin/pickup-points": {
+             "get": {
+                 "security": [
+@@ -1729,6 +1772,31 @@
+                 }
+             }
+         },
++        "dto.DashboardError": {
++            "type": "object",
++            "properties": {
++                "error": {
++                    "type": "string"
++                }
++            }
++        },
++        "dto.DashboardResponse": {
++            "type": "object",
++            "properties": {
++                "exchanges": {
++                    "$ref": "#/definitions/dto.ExchangeStatisticsResponse"
++                },
++                "items": {
++                    "$ref": "#/definitions/dto.ItemStatisticsResponse"
++                },
++                "pickup_points_total": {
++                    "type": "integer"
++                },
++                "users_total": {
++                    "type": "integer"
++                }
++            }
++        },
+         "dto.ExchangeResponse": {
+             "type": "object",
+             "properties": {
+@@ -1758,6 +1826,26 @@
+                 }
+             }
+         },
++        "dto.ExchangeStatisticsResponse": {
++            "type": "object",
++            "properties": {
++                "cancelled": {
++                    "type": "integer"
++                },
++                "completed": {
++                    "type": "integer"
++                },
++                "confirmed": {
++                    "type": "integer"
++                },
++                "proposed": {
++                    "type": "integer"
++                },
++                "total": {
++                    "type": "integer"
++                }
++            }
++        },
+         "dto.ItemError": {
+             "type": "object",
+             "properties": {
+@@ -1807,6 +1895,26 @@
+                 }
+             }
+         },
++        "dto.ItemStatisticsResponse": {
++            "type": "object",
++            "properties": {
++                "available": {
++                    "type": "integer"
++                },
++                "reserved": {
++                    "type": "integer"
++                },
++                "total": {
++                    "type": "integer"
++                },
++                "traded": {
++                    "type": "integer"
++                },
++                "withdrawn": {
++                    "type": "integer"
++                }
++            }
++        },
+         "dto.LoginRequest": {
+             "type": "object",
+             "properties": {
+diff --git a/docs/swagger/swagger.yaml b/docs/swagger/swagger.yaml
+index de57fe3..8724aca 100644
+--- a/docs/swagger/swagger.yaml
++++ b/docs/swagger/swagger.yaml
+@@ -90,6 +90,22 @@ definitions:
+       photo_url:
+         type: string
+     type: object
++  dto.DashboardError:
++    properties:
++      error:
++        type: string
++    type: object
++  dto.DashboardResponse:
++    properties:
++      exchanges:
++        $ref: '#/definitions/dto.ExchangeStatisticsResponse'
++      items:
++        $ref: '#/definitions/dto.ItemStatisticsResponse'
++      pickup_points_total:
++        type: integer
++      users_total:
++        type: integer
++    type: object
+   dto.ExchangeResponse:
+     properties:
+       closed_at:
+@@ -109,6 +125,19 @@ definitions:
+       updated_at:
+         type: string
+     type: object
++  dto.ExchangeStatisticsResponse:
++    properties:
++      cancelled:
++        type: integer
++      completed:
++        type: integer
++      confirmed:
++        type: integer
++      proposed:
++        type: integer
++      total:
++        type: integer
++    type: object
+   dto.ItemError:
+     properties:
+       error:
+@@ -141,6 +170,19 @@ definitions:
+           type: string
+         type: array
+     type: object
++  dto.ItemStatisticsResponse:
++    properties:
++      available:
++        type: integer
++      reserved:
++        type: integer
++      total:
++        type: integer
++      traded:
++        type: integer
++      withdrawn:
++        type: integer
++    type: object
+   dto.LoginRequest:
+     properties:
+       nickname:
+@@ -340,6 +382,34 @@ info:
+   title: Цепочка обмена — API
+   version: 0.1.0
+ paths:
++  /admin/dashboard:
++    get:
++      description: Возвращает количество пользователей, ПВЗ, объявлений и обменов
++        с разбивкой по статусам.
++      produces:
++      - application/json
++      responses:
++        "200":
++          description: Статистика админки
++          schema:
++            $ref: '#/definitions/dto.DashboardResponse'
++        "401":
++          description: Пользователь не авторизован
++          schema:
++            $ref: '#/definitions/dto.DashboardError'
++        "403":
++          description: Недостаточно прав
++          schema:
++            $ref: '#/definitions/dto.DashboardError'
++        "500":
++          description: Внутренняя ошибка
++          schema:
++            $ref: '#/definitions/dto.DashboardError'
++      security:
++      - CookieAuth: []
++      summary: Статистика для главной страницы админки
++      tags:
++      - admin dashboard
+   /admin/pickup-points:
+     get:
+       description: Доступно только администратору. Возвращает ПВЗ от новых к старым.
+diff --git a/internal/admindashboard/dto/dto.go b/internal/admindashboard/dto/dto.go
+new file mode 100644
+index 0000000..4682d54
+--- /dev/null
++++ b/internal/admindashboard/dto/dto.go
+@@ -0,0 +1,51 @@
++package dto
++
++import admindashboardmodel "github.com/sweetlife999/chain-of-trades-avito/internal/admindashboard/model"
++
++type DashboardResponse struct {
++	UsersTotal        int64                      `json:"users_total"`
++	PickupPointsTotal int64                      `json:"pickup_points_total"`
++	Items             ItemStatisticsResponse     `json:"items"`
++	Exchanges         ExchangeStatisticsResponse `json:"exchanges"`
++}
++
++type ItemStatisticsResponse struct {
++	Total     int64 `json:"total"`
++	Available int64 `json:"available"`
++	Reserved  int64 `json:"reserved"`
++	Traded    int64 `json:"traded"`
++	Withdrawn int64 `json:"withdrawn"`
++}
++
++type ExchangeStatisticsResponse struct {
++	Total     int64 `json:"total"`
++	Proposed  int64 `json:"proposed"`
++	Confirmed int64 `json:"confirmed"`
++	Completed int64 `json:"completed"`
++	Cancelled int64 `json:"cancelled"`
++}
++
++type DashboardError struct {
++	Error string `json:"error"`
++}
++
++func FromModel(dashboard admindashboardmodel.Dashboard) DashboardResponse {
++	return DashboardResponse{
++		UsersTotal:        dashboard.UsersTotal,
++		PickupPointsTotal: dashboard.PickupPointsTotal,
++		Items: ItemStatisticsResponse{
++			Total:     dashboard.Items.Total,
++			Available: dashboard.Items.Available,
++			Reserved:  dashboard.Items.Reserved,
++			Traded:    dashboard.Items.Traded,
++			Withdrawn: dashboard.Items.Withdrawn,
++		},
++		Exchanges: ExchangeStatisticsResponse{
++			Total:     dashboard.Exchanges.Total,
++			Proposed:  dashboard.Exchanges.Proposed,
++			Confirmed: dashboard.Exchanges.Confirmed,
++			Completed: dashboard.Exchanges.Completed,
++			Cancelled: dashboard.Exchanges.Cancelled,
++		},
++	}
++}
+diff --git a/internal/admindashboard/dto/dto_test.go b/internal/admindashboard/dto/dto_test.go
+new file mode 100644
+index 0000000..35e06bb
+--- /dev/null
++++ b/internal/admindashboard/dto/dto_test.go
+@@ -0,0 +1,34 @@
++package dto
++
++import (
++	"testing"
++
++	admindashboardmodel "github.com/sweetlife999/chain-of-trades-avito/internal/admindashboard/model"
++)
++
++func TestFromModel(t *testing.T) {
++	t.Parallel()
++
++	response := FromModel(admindashboardmodel.Dashboard{
++		UsersTotal:        5,
++		PickupPointsTotal: 2,
++		Items: admindashboardmodel.ItemStatistics{
++			Total:     8,
++			Available: 3,
++		},
++		Exchanges: admindashboardmodel.ExchangeStatistics{
++			Total:     4,
++			Completed: 1,
++		},
++	})
++
++	if response.UsersTotal != 5 || response.PickupPointsTotal != 2 {
++		t.Fatalf("top-level response = %+v", response)
++	}
++	if response.Items.Total != 8 || response.Items.Available != 3 {
++		t.Fatalf("items response = %+v", response.Items)
++	}
++	if response.Exchanges.Total != 4 || response.Exchanges.Completed != 1 {
++		t.Fatalf("exchanges response = %+v", response.Exchanges)
++	}
++}
+diff --git a/internal/admindashboard/handler/handler.go b/internal/admindashboard/handler/handler.go
+new file mode 100644
+index 0000000..460c515
+--- /dev/null
++++ b/internal/admindashboard/handler/handler.go
+@@ -0,0 +1,62 @@
++package handler
++
++import (
++	"context"
++	"encoding/json"
++	"log"
++	"net/http"
++
++	"github.com/go-chi/chi/v5"
++
++	admindashboarddto "github.com/sweetlife999/chain-of-trades-avito/internal/admindashboard/dto"
++	admindashboardmodel "github.com/sweetlife999/chain-of-trades-avito/internal/admindashboard/model"
++)
++
++type DashboardService interface {
++	Get(context.Context) (admindashboardmodel.Dashboard, error)
++}
++
++type Handler struct {
++	service DashboardService
++}
++
++func New(service DashboardService) *Handler {
++	return &Handler{service: service}
++}
++
++// RegisterRoutes вызывается только внутри уже защищённой группы /admin.
++func (h *Handler) RegisterRoutes(router chi.Router) {
++	router.Get("/dashboard", h.get)
++}
++
++// get godoc
++// @Summary     Статистика для главной страницы админки
++// @Description Возвращает количество пользователей, ПВЗ, объявлений и обменов с разбивкой по статусам.
++// @Tags        admin dashboard
++// @Produce     json
++// @Security    CookieAuth
++// @Success     200 {object} admindashboarddto.DashboardResponse "Статистика админки"
++// @Failure     401 {object} admindashboarddto.DashboardError "Пользователь не авторизован"
++// @Failure     403 {object} admindashboarddto.DashboardError "Недостаточно прав"
++// @Failure     500 {object} admindashboarddto.DashboardError "Внутренняя ошибка"
++// @Router      /admin/dashboard [get]
++func (h *Handler) get(w http.ResponseWriter, r *http.Request) {
++	dashboard, err := h.service.Get(r.Context())
++	if err != nil {
++		log.Printf("admin dashboard handler: %v", err)
++		writeError(w, http.StatusInternalServerError, "internal server error")
++		return
++	}
++
++	writeJSON(w, http.StatusOK, admindashboarddto.FromModel(dashboard))
++}
++
++func writeJSON(w http.ResponseWriter, status int, body any) {
++	w.Header().Set("Content-Type", "application/json")
++	w.WriteHeader(status)
++	_ = json.NewEncoder(w).Encode(body)
++}
++
++func writeError(w http.ResponseWriter, status int, message string) {
++	writeJSON(w, status, admindashboarddto.DashboardError{Error: message})
++}
+diff --git a/internal/admindashboard/handler/handler_test.go b/internal/admindashboard/handler/handler_test.go
+new file mode 100644
+index 0000000..67e8964
+--- /dev/null
++++ b/internal/admindashboard/handler/handler_test.go
+@@ -0,0 +1,133 @@
++package handler
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	"github.com/go-chi/chi/v5"
++	"github.com/google/uuid"
++
++	admindashboarddto "github.com/sweetlife999/chain-of-trades-avito/internal/admindashboard/dto"
++	admindashboardmodel "github.com/sweetlife999/chain-of-trades-avito/internal/admindashboard/model"
++	authmiddleware "github.com/sweetlife999/chain-of-trades-avito/internal/auth/middleware"
++)
++
++type fakeService struct {
++	dashboard admindashboardmodel.Dashboard
++	err       error
++	called    bool
++}
++
++func (f *fakeService) Get(context.Context) (admindashboardmodel.Dashboard, error) {
++	f.called = true
++	return f.dashboard, f.err
++}
++
++func TestGetDashboard(t *testing.T) {
++	t.Parallel()
++
++	service := &fakeService{dashboard: admindashboardmodel.Dashboard{
++		UsersTotal:        4,
++		PickupPointsTotal: 2,
++		Items:             admindashboardmodel.ItemStatistics{Total: 9, Available: 6},
++		Exchanges:         admindashboardmodel.ExchangeStatistics{Total: 3, Completed: 1},
++	}}
++	router := chi.NewRouter()
++	New(service).RegisterRoutes(router)
++
++	response := httptest.NewRecorder()
++	router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
++
++	if response.Code != http.StatusOK {
++		t.Fatalf("status = %d, want %d; body = %s", response.Code, http.StatusOK, response.Body.String())
++	}
++
++	var body admindashboarddto.DashboardResponse
++	if err := json.NewDecoder(response.Body).Decode(&body); err != nil {
++		t.Fatalf("decode response: %v", err)
++	}
++	if body.UsersTotal != 4 || body.Items.Available != 6 || body.Exchanges.Completed != 1 {
++		t.Fatalf("body = %+v", body)
++	}
++}
++
++func TestGetDashboardHandlesServiceError(t *testing.T) {
++	t.Parallel()
++
++	router := chi.NewRouter()
++	New(&fakeService{err: errors.New("database unavailable")}).RegisterRoutes(router)
++
++	response := httptest.NewRecorder()
++	router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
++
++	if response.Code != http.StatusInternalServerError {
++		t.Fatalf("status = %d, want %d; body = %s", response.Code, http.StatusInternalServerError, response.Body.String())
++	}
++}
++
++type fakeTokenParser struct {
++	userID uuid.UUID
++}
++
++func (f fakeTokenParser) Parse(string) (uuid.UUID, error) {
++	return f.userID, nil
++}
++
++type fakeAdminChecker struct {
++	admin bool
++}
++
++func (f fakeAdminChecker) IsAdmin(context.Context, uuid.UUID) (bool, error) {
++	return f.admin, nil
++}
++
++func TestDashboardRouteRequiresAdministrator(t *testing.T) {
++	t.Parallel()
++
++	tests := []struct {
++		name       string
++		cookie     bool
++		admin      bool
++		wantStatus int
++		wantCall   bool
++	}{
++		{name: "unauthenticated", wantStatus: http.StatusUnauthorized},
++		{name: "regular user", cookie: true, wantStatus: http.StatusForbidden},
++		{name: "administrator", cookie: true, admin: true, wantStatus: http.StatusOK, wantCall: true},
++	}
++
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			t.Parallel()
++
++			service := &fakeService{}
++			userID := uuid.New()
++			authenticator := authmiddleware.New(fakeTokenParser{userID: userID})
++			authorizer := authmiddleware.NewAdminAuthorizer(fakeAdminChecker{admin: test.admin})
++			router := chi.NewRouter()
++			router.Route("/admin", func(admin chi.Router) {
++				admin.Use(authenticator.RequireAuthentication)
++				admin.Use(authorizer.RequireAdmin)
++				New(service).RegisterRoutes(admin)
++			})
++
++			request := httptest.NewRequest(http.MethodGet, "/admin/dashboard", nil)
++			if test.cookie {
++				request.AddCookie(&http.Cookie{Name: authmiddleware.CookieName, Value: "valid-token"})
++			}
++			response := httptest.NewRecorder()
++			router.ServeHTTP(response, request)
++
++			if response.Code != test.wantStatus {
++				t.Fatalf("status = %d, want %d; body = %s", response.Code, test.wantStatus, response.Body.String())
++			}
++			if service.called != test.wantCall {
++				t.Fatalf("service called = %v, want %v", service.called, test.wantCall)
++			}
++		})
++	}
++}

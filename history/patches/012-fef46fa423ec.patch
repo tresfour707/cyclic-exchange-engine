@@ -1,0 +1,2092 @@
+From fef46fa423ec82a9019a851a9aa880f281765daf Mon Sep 17 00:00:00 2001
+From: Samir Shaidullin <srshaydullin@edu.hse.ru>
+Date: Wed, 5 Aug 2026 16:02:22 +0300
+Subject: [PATCH] feat(items): trigger automatic exchange search
+
+
+diff --git a/cmd/api/main.go b/cmd/api/main.go
+index c28bbcd..135cc30 100644
+--- a/cmd/api/main.go
++++ b/cmd/api/main.go
+@@ -62,13 +62,13 @@ func main() {
+ 	queries := db.New(pool)
+ 	usersRepository := userrepository.New(queries)
+ 	users := userservice.New(usersRepository)
+-	items := itemservice.New(itemrepository.New(pool))
++	exchangesRepository := exchangerepository.New(pool)
++	exchanges := exchangeservice.New(exchangesRepository)
++	items := itemservice.New(itemrepository.New(pool), exchanges)
+ 
+ 	tokens := authtoken.NewManager(cfg.JWTSecret, authTokenTTL)
+ 	authenticator := authmiddleware.New(tokens)
+ 	auth := authservice.New(usersRepository, tokens)
+-	exchangesRepository := exchangerepository.New(pool)
+-	exchanges := exchangeservice.New(exchangesRepository)
+ 
+ 	userhandler.New(users).RegisterRoutes(router, authenticator.RequireAuthentication)
+ 	itemhandler.New(items).RegisterRoutes(router, authenticator.RequireAuthentication)
+diff --git a/docs/items.md b/docs/items.md
+index 5f24db3..cd7ecd7 100644
+--- a/docs/items.md
++++ b/docs/items.md
+@@ -2,7 +2,7 @@
+ 
+ Объявление — это вещь, которую владелец готов обменять, вместе со списком категорий,
+ которые он хочет получить взамен. Из этих желаний собирается граф обмена, поэтому
+-объявление без них бесполезно для подбора цепочек.
++объявление без них бесполезно для подбора обменов.
+ 
+ CRUD — четыре операции:
+ 
+@@ -69,6 +69,10 @@ Content-Type: application/json
+ нельзя. Успешный ответ содержит созданное объявление и заголовок `Location: /items/{id}`.
+ Статус нового объявления — `available`.
+ 
++Сразу после сохранения service запускает поиск обмена от нового объявления. Отдельная
++кнопка и отдельный HTTP-запрос для этого не нужны. Если подходящего обмена пока нет,
++объявление всё равно успешно создаётся и остаётся доступным для следующих поисков.
++
+ ## Получение объявления
+ 
+ ```http
+@@ -117,7 +121,12 @@ Content-Type: application/json
+ 
+ Менять можно `category`, `title`, `description`, `photo_urls` и `wants`. Нужно передать
+ хотя бы одно поле. Статус объявления этим маршрутом не меняется — им распоряжается механика
+-цепочек.
++обменов.
++
++Изменение `category` или `wants` меняет совместимость объявления, поэтому после такого
++обновления поиск запускается повторно. Изменения названия, описания и фотографий на поиск
++не влияют. Условия объявления, которое уже участвует в незавершённом обмене, менять нельзя:
++API вернёт `409 Conflict`.
+ 
+ **Списки заменяются целиком.** `photo_urls` и `wants` — это не «добавить к тому, что есть»,
+ а «теперь ровно это». Отсюда все сценарии работы с фотографиями:
+@@ -142,8 +151,8 @@ DELETE /items/8db9f3e2-8a45-4a70-b3d1-167b4f97e121
+ 
+ Успех — `204 No Content` без тела. Удалять можно только свои объявления.
+ 
+-Вещь, уже участвующую в цепочке обмена, удалить нельзя — `409 Conflict`. Иначе участник
+-цепочки остался бы без обещанного предмета. Запрет держит внешний ключ
++Вещь, уже участвующую в незавершённом обмене, удалить нельзя — `409 Conflict`. Иначе участник
++обмена остался бы без обещанного предмета. Запрет держит внешний ключ
+ `chain_participants → items ON DELETE RESTRICT`, то есть его нельзя обойти мимо API.
+ Желания удалённой вещи (`item_wants`) уходят каскадом.
+ 
+@@ -173,7 +182,7 @@ DELETE /items/8db9f3e2-8a45-4a70-b3d1-167b4f97e121
+ | `401 Unauthorized` | Нет или истекла cookie `access_token` |
+ | `403 Forbidden` | Объявление принадлежит другому пользователю |
+ | `404 Not Found` | Объявления с таким ID нет |
+-| `409 Conflict` | Вещь участвует в цепочке обмена |
++| `409 Conflict` | Вещь участвует в незавершённом обмене либо меняются её условия |
+ | `500 Internal Server Error` | Непредвиденная ошибка на стороне backend |
+ 
+ Ошибки возвращаются в одном формате:
+@@ -210,7 +219,7 @@ sqlc — генерирует типобезопасный Go-код из querie
+ 
+ - Фотографии хранятся ссылками; загрузки файлов нет;
+ - списка объявлений с фильтрами и пагинацией пока нет, только карточка по ID;
+-- `status` через API не меняется — он появится вместе с механикой цепочек.
++- `status` через API не меняется — им управляет механика обменов.
+ 
+ ## Запуск и проверка
+ 
+diff --git a/docs/swagger/docs.go b/docs/swagger/docs.go
+index 19b583f..0a45efb 100644
+--- a/docs/swagger/docs.go
++++ b/docs/swagger/docs.go
+@@ -49,19 +49,19 @@ const docTemplate = `{
+                     "400": {
+                         "description": "Некорректное тело запроса",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.ErrorResponse"
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse"
+                         }
+                     },
+                     "401": {
+                         "description": "Неверный nickname или пароль",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.ErrorResponse"
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse"
+                         }
+                     },
+                     "500": {
+                         "description": "Внутренняя ошибка",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.ErrorResponse"
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse"
+                         }
+                     }
+                 }
+@@ -101,13 +101,13 @@ const docTemplate = `{
+                     "401": {
+                         "description": "Нет или истекла cookie access_token",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.ErrorResponse"
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse"
+                         }
+                     },
+                     "500": {
+                         "description": "Внутренняя ошибка",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.ErrorResponse"
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse"
+                         }
+                     }
+                 }
+@@ -129,7 +129,7 @@ const docTemplate = `{
+                         "schema": {
+                             "type": "array",
+                             "items": {
+-                                "$ref": "#/definitions/dto.CategoryResponse"
++                                "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_item_dto.CategoryResponse"
+                             }
+                         }
+                     },
+@@ -142,6 +142,101 @@ const docTemplate = `{
+                 }
+             }
+         },
++        "/exchanges": {
++            "get": {
++                "description": "Возвращает все найденные обмены текущего пользователя вместе с участниками и объявлениями.",
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "exchanges"
++                ],
++                "summary": "Получить свои обмены",
++                "responses": {
++                    "200": {
++                        "description": "Список обменов; если обменов нет, возвращается []",
++                        "schema": {
++                            "type": "array",
++                            "items": {
++                                "$ref": "#/definitions/dto.ExchangeResponse"
++                            }
++                        }
++                    },
++                    "401": {
++                        "description": "Пользователь не авторизован",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse"
++                        }
++                    }
++                }
++            }
++        },
++        "/exchanges/{id}": {
++            "get": {
++                "description": "Доступен только участнику этого обмена.",
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "exchanges"
++                ],
++                "summary": "Получить обмен по ID",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "example": "8db9f3e2-8a45-4a70-b3d1-167b4f97e121",
++                        "description": "UUID обмена",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "Обмен",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ExchangeResponse"
++                        }
++                    },
++                    "400": {
++                        "description": "ID не является UUID",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse"
++                        }
++                    },
++                    "401": {
++                        "description": "Пользователь не авторизован",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse"
++                        }
++                    },
++                    "403": {
++                        "description": "Пользователь не участвует в обмене",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse"
++                        }
++                    },
++                    "404": {
++                        "description": "Обмен не найден",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse"
++                        }
++                    }
++                }
++            }
++        },
+         "/health": {
+             "get": {
+                 "description": "Отвечает 200, если процесс поднят. Состояние БД не проверяет.",
+@@ -265,7 +360,7 @@ const docTemplate = `{
+                 }
+             },
+             "delete": {
+-                "description": "Требует cookie ` + "`" + `access_token` + "`" + `, удалять можно только свои объявления. Вещь, уже занятую\nв цепочке обмена, удалить нельзя: иначе участник остался бы без обещанного предмета.",
++                "description": "Требует cookie ` + "`" + `access_token` + "`" + `, удалять можно только свои объявления. Вещь, уже занятую\nв незавершённом обмене, удалить нельзя: иначе участник остался бы без обещанного предмета.",
+                 "produces": [
+                     "application/json"
+                 ],
+@@ -312,7 +407,7 @@ const docTemplate = `{
+                         }
+                     },
+                     "409": {
+-                        "description": "Вещь участвует в цепочке обмена",
++                        "description": "Вещь участвует в незавершённом обмене",
+                         "schema": {
+                             "$ref": "#/definitions/dto.ItemError"
+                         }
+@@ -387,6 +482,12 @@ const docTemplate = `{
+                             "$ref": "#/definitions/dto.ItemError"
+                         }
+                     },
++                    "409": {
++                        "description": "Нельзя изменить условия объявления в незавершённом обмене",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ItemError"
++                        }
++                    },
+                     "500": {
+                         "description": "Внутренняя ошибка",
+                         "schema": {
+@@ -430,19 +531,19 @@ const docTemplate = `{
+                     "400": {
+                         "description": "Некорректное тело запроса или нарушены ограничения полей",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.ErrorResponse"
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse"
+                         }
+                     },
+                     "409": {
+                         "description": "Nickname уже занят",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.ErrorResponse"
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse"
+                         }
+                     },
+                     "500": {
+                         "description": "Внутренняя ошибка",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.ErrorResponse"
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse"
+                         }
+                     }
+                 }
+@@ -478,19 +579,19 @@ const docTemplate = `{
+                     "400": {
+                         "description": "ID не является UUID",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.ErrorResponse"
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse"
+                         }
+                     },
+                     "404": {
+                         "description": "Пользователь не найден",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.ErrorResponse"
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse"
+                         }
+                     },
+                     "500": {
+                         "description": "Внутренняя ошибка",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.ErrorResponse"
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse"
+                         }
+                     }
+                 }
+@@ -536,37 +637,37 @@ const docTemplate = `{
+                     "400": {
+                         "description": "Некорректное тело запроса, не передано ни одного поля или ID не UUID",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.ErrorResponse"
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse"
+                         }
+                     },
+                     "401": {
+                         "description": "Нет или истекла cookie access_token",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.ErrorResponse"
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse"
+                         }
+                     },
+                     "403": {
+                         "description": "Попытка изменить чужой профиль",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.ErrorResponse"
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse"
+                         }
+                     },
+                     "404": {
+                         "description": "Пользователь не найден",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.ErrorResponse"
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse"
+                         }
+                     },
+                     "409": {
+                         "description": "Nickname уже занят",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.ErrorResponse"
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse"
+                         }
+                     },
+                     "500": {
+                         "description": "Внутренняя ошибка",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.ErrorResponse"
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse"
+                         }
+                     }
+                 }
+@@ -574,19 +675,6 @@ const docTemplate = `{
+         }
+     },
+     "definitions": {
+-        "dto.CategoryResponse": {
+-            "type": "object",
+-            "properties": {
+-                "name": {
+-                    "type": "string",
+-                    "example": "Велосипеды и транспорт"
+-                },
+-                "slug": {
+-                    "type": "string",
+-                    "example": "bikes"
+-                }
+-            }
+-        },
+         "dto.CreateItemRequest": {
+             "type": "object",
+             "properties": {
+@@ -641,10 +729,28 @@ const docTemplate = `{
+                 }
+             }
+         },
+-        "dto.ErrorResponse": {
++        "dto.ExchangeResponse": {
+             "type": "object",
+             "properties": {
+-                "error": {
++                "closed_at": {
++                    "type": "string"
++                },
++                "created_at": {
++                    "type": "string"
++                },
++                "id": {
++                    "type": "string"
++                },
++                "participants": {
++                    "type": "array",
++                    "items": {
++                        "$ref": "#/definitions/dto.ParticipantResponse"
++                    }
++                },
++                "status": {
++                    "type": "string"
++                },
++                "updated_at": {
+                     "type": "string"
+                 }
+             }
+@@ -709,6 +815,63 @@ const docTemplate = `{
+                 }
+             }
+         },
++        "dto.ParticipantItemResponse": {
++            "type": "object",
++            "properties": {
++                "category": {
++                    "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.CategoryResponse"
++                },
++                "description": {
++                    "type": "string"
++                },
++                "id": {
++                    "type": "string"
++                },
++                "status": {
++                    "type": "string"
++                },
++                "title": {
++                    "type": "string"
++                }
++            }
++        },
++        "dto.ParticipantResponse": {
++            "type": "object",
++            "properties": {
++                "decided_at": {
++                    "type": "string"
++                },
++                "gives_item": {
++                    "$ref": "#/definitions/dto.ParticipantItemResponse"
++                },
++                "position": {
++                    "type": "integer"
++                },
++                "receives_item": {
++                    "$ref": "#/definitions/dto.ParticipantItemResponse"
++                },
++                "status": {
++                    "type": "string"
++                },
++                "user": {
++                    "$ref": "#/definitions/dto.ParticipantUserResponse"
++                }
++            }
++        },
++        "dto.ParticipantUserResponse": {
++            "type": "object",
++            "properties": {
++                "id": {
++                    "type": "string"
++                },
++                "nickname": {
++                    "type": "string"
++                },
++                "photo_url": {
++                    "type": "string"
++                }
++            }
++        },
+         "dto.UpdateItemRequest": {
+             "type": "object",
+             "properties": {
+@@ -790,6 +953,46 @@ const docTemplate = `{
+                     "type": "string"
+                 }
+             }
++        },
++        "github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.CategoryResponse": {
++            "type": "object",
++            "properties": {
++                "name": {
++                    "type": "string"
++                },
++                "slug": {
++                    "type": "string"
++                }
++            }
++        },
++        "github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse": {
++            "type": "object",
++            "properties": {
++                "error": {
++                    "type": "string"
++                }
++            }
++        },
++        "github_com_sweetlife999_chain-of-trades-avito_internal_item_dto.CategoryResponse": {
++            "type": "object",
++            "properties": {
++                "name": {
++                    "type": "string",
++                    "example": "Велосипеды и транспорт"
++                },
++                "slug": {
++                    "type": "string",
++                    "example": "bikes"
++                }
++            }
++        },
++        "github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse": {
++            "type": "object",
++            "properties": {
++                "error": {
++                    "type": "string"
++                }
++            }
+         }
+     }
+ }`
+diff --git a/docs/swagger/swagger.json b/docs/swagger/swagger.json
+index 30927a2..37a2c05 100644
+--- a/docs/swagger/swagger.json
++++ b/docs/swagger/swagger.json
+@@ -42,19 +42,19 @@
+                     "400": {
+                         "description": "Некорректное тело запроса",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.ErrorResponse"
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse"
+                         }
+                     },
+                     "401": {
+                         "description": "Неверный nickname или пароль",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.ErrorResponse"
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse"
+                         }
+                     },
+                     "500": {
+                         "description": "Внутренняя ошибка",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.ErrorResponse"
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse"
+                         }
+                     }
+                 }
+@@ -94,13 +94,13 @@
+                     "401": {
+                         "description": "Нет или истекла cookie access_token",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.ErrorResponse"
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse"
+                         }
+                     },
+                     "500": {
+                         "description": "Внутренняя ошибка",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.ErrorResponse"
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse"
+                         }
+                     }
+                 }
+@@ -122,7 +122,7 @@
+                         "schema": {
+                             "type": "array",
+                             "items": {
+-                                "$ref": "#/definitions/dto.CategoryResponse"
++                                "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_item_dto.CategoryResponse"
+                             }
+                         }
+                     },
+@@ -135,6 +135,101 @@
+                 }
+             }
+         },
++        "/exchanges": {
++            "get": {
++                "description": "Возвращает все найденные обмены текущего пользователя вместе с участниками и объявлениями.",
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "exchanges"
++                ],
++                "summary": "Получить свои обмены",
++                "responses": {
++                    "200": {
++                        "description": "Список обменов; если обменов нет, возвращается []",
++                        "schema": {
++                            "type": "array",
++                            "items": {
++                                "$ref": "#/definitions/dto.ExchangeResponse"
++                            }
++                        }
++                    },
++                    "401": {
++                        "description": "Пользователь не авторизован",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse"
++                        }
++                    }
++                }
++            }
++        },
++        "/exchanges/{id}": {
++            "get": {
++                "description": "Доступен только участнику этого обмена.",
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "exchanges"
++                ],
++                "summary": "Получить обмен по ID",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "example": "8db9f3e2-8a45-4a70-b3d1-167b4f97e121",
++                        "description": "UUID обмена",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "Обмен",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ExchangeResponse"
++                        }
++                    },
++                    "400": {
++                        "description": "ID не является UUID",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse"
++                        }
++                    },
++                    "401": {
++                        "description": "Пользователь не авторизован",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse"
++                        }
++                    },
++                    "403": {
++                        "description": "Пользователь не участвует в обмене",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse"
++                        }
++                    },
++                    "404": {
++                        "description": "Обмен не найден",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse"
++                        }
++                    }
++                }
++            }
++        },
+         "/health": {
+             "get": {
+                 "description": "Отвечает 200, если процесс поднят. Состояние БД не проверяет.",
+@@ -258,7 +353,7 @@
+                 }
+             },
+             "delete": {
+-                "description": "Требует cookie `access_token`, удалять можно только свои объявления. Вещь, уже занятую\nв цепочке обмена, удалить нельзя: иначе участник остался бы без обещанного предмета.",
++                "description": "Требует cookie `access_token`, удалять можно только свои объявления. Вещь, уже занятую\nв незавершённом обмене, удалить нельзя: иначе участник остался бы без обещанного предмета.",
+                 "produces": [
+                     "application/json"
+                 ],
+@@ -305,7 +400,7 @@
+                         }
+                     },
+                     "409": {
+-                        "description": "Вещь участвует в цепочке обмена",
++                        "description": "Вещь участвует в незавершённом обмене",
+                         "schema": {
+                             "$ref": "#/definitions/dto.ItemError"
+                         }
+@@ -380,6 +475,12 @@
+                             "$ref": "#/definitions/dto.ItemError"
+                         }
+                     },
++                    "409": {
++                        "description": "Нельзя изменить условия объявления в незавершённом обмене",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ItemError"
++                        }
++                    },
+                     "500": {
+                         "description": "Внутренняя ошибка",
+                         "schema": {
+@@ -423,19 +524,19 @@
+                     "400": {
+                         "description": "Некорректное тело запроса или нарушены ограничения полей",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.ErrorResponse"
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse"
+                         }
+                     },
+                     "409": {
+                         "description": "Nickname уже занят",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.ErrorResponse"
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse"
+                         }
+                     },
+                     "500": {
+                         "description": "Внутренняя ошибка",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.ErrorResponse"
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse"
+                         }
+                     }
+                 }
+@@ -471,19 +572,19 @@
+                     "400": {
+                         "description": "ID не является UUID",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.ErrorResponse"
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse"
+                         }
+                     },
+                     "404": {
+                         "description": "Пользователь не найден",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.ErrorResponse"
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse"
+                         }
+                     },
+                     "500": {
+                         "description": "Внутренняя ошибка",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.ErrorResponse"
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse"
+                         }
+                     }
+                 }
+@@ -529,37 +630,37 @@
+                     "400": {
+                         "description": "Некорректное тело запроса, не передано ни одного поля или ID не UUID",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.ErrorResponse"
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse"
+                         }
+                     },
+                     "401": {
+                         "description": "Нет или истекла cookie access_token",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.ErrorResponse"
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse"
+                         }
+                     },
+                     "403": {
+                         "description": "Попытка изменить чужой профиль",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.ErrorResponse"
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse"
+                         }
+                     },
+                     "404": {
+                         "description": "Пользователь не найден",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.ErrorResponse"
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse"
+                         }
+                     },
+                     "409": {
+                         "description": "Nickname уже занят",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.ErrorResponse"
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse"
+                         }
+                     },
+                     "500": {
+                         "description": "Внутренняя ошибка",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.ErrorResponse"
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse"
+                         }
+                     }
+                 }
+@@ -567,19 +668,6 @@
+         }
+     },
+     "definitions": {
+-        "dto.CategoryResponse": {
+-            "type": "object",
+-            "properties": {
+-                "name": {
+-                    "type": "string",
+-                    "example": "Велосипеды и транспорт"
+-                },
+-                "slug": {
+-                    "type": "string",
+-                    "example": "bikes"
+-                }
+-            }
+-        },
+         "dto.CreateItemRequest": {
+             "type": "object",
+             "properties": {
+@@ -634,10 +722,28 @@
+                 }
+             }
+         },
+-        "dto.ErrorResponse": {
++        "dto.ExchangeResponse": {
+             "type": "object",
+             "properties": {
+-                "error": {
++                "closed_at": {
++                    "type": "string"
++                },
++                "created_at": {
++                    "type": "string"
++                },
++                "id": {
++                    "type": "string"
++                },
++                "participants": {
++                    "type": "array",
++                    "items": {
++                        "$ref": "#/definitions/dto.ParticipantResponse"
++                    }
++                },
++                "status": {
++                    "type": "string"
++                },
++                "updated_at": {
+                     "type": "string"
+                 }
+             }
+@@ -702,6 +808,63 @@
+                 }
+             }
+         },
++        "dto.ParticipantItemResponse": {
++            "type": "object",
++            "properties": {
++                "category": {
++                    "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.CategoryResponse"
++                },
++                "description": {
++                    "type": "string"
++                },
++                "id": {
++                    "type": "string"
++                },
++                "status": {
++                    "type": "string"
++                },
++                "title": {
++                    "type": "string"
++                }
++            }
++        },
++        "dto.ParticipantResponse": {
++            "type": "object",
++            "properties": {
++                "decided_at": {
++                    "type": "string"
++                },
++                "gives_item": {
++                    "$ref": "#/definitions/dto.ParticipantItemResponse"
++                },
++                "position": {
++                    "type": "integer"
++                },
++                "receives_item": {
++                    "$ref": "#/definitions/dto.ParticipantItemResponse"
++                },
++                "status": {
++                    "type": "string"
++                },
++                "user": {
++                    "$ref": "#/definitions/dto.ParticipantUserResponse"
++                }
++            }
++        },
++        "dto.ParticipantUserResponse": {
++            "type": "object",
++            "properties": {
++                "id": {
++                    "type": "string"
++                },
++                "nickname": {
++                    "type": "string"
++                },
++                "photo_url": {
++                    "type": "string"
++                }
++            }
++        },
+         "dto.UpdateItemRequest": {
+             "type": "object",
+             "properties": {
+@@ -783,6 +946,46 @@
+                     "type": "string"
+                 }
+             }
++        },
++        "github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.CategoryResponse": {
++            "type": "object",
++            "properties": {
++                "name": {
++                    "type": "string"
++                },
++                "slug": {
++                    "type": "string"
++                }
++            }
++        },
++        "github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse": {
++            "type": "object",
++            "properties": {
++                "error": {
++                    "type": "string"
++                }
++            }
++        },
++        "github_com_sweetlife999_chain-of-trades-avito_internal_item_dto.CategoryResponse": {
++            "type": "object",
++            "properties": {
++                "name": {
++                    "type": "string",
++                    "example": "Велосипеды и транспорт"
++                },
++                "slug": {
++                    "type": "string",
++                    "example": "bikes"
++                }
++            }
++        },
++        "github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse": {
++            "type": "object",
++            "properties": {
++                "error": {
++                    "type": "string"
++                }
++            }
+         }
+     }
+ }
+\ No newline at end of file
+diff --git a/docs/swagger/swagger.yaml b/docs/swagger/swagger.yaml
+index cd2dfe9..fc0e23d 100644
+--- a/docs/swagger/swagger.yaml
++++ b/docs/swagger/swagger.yaml
+@@ -1,14 +1,5 @@
+ basePath: /
+ definitions:
+-  dto.CategoryResponse:
+-    properties:
+-      name:
+-        example: Велосипеды и транспорт
+-        type: string
+-      slug:
+-        example: bikes
+-        type: string
+-    type: object
+   dto.CreateItemRequest:
+     properties:
+       category:
+@@ -46,9 +37,21 @@ definitions:
+       photo_url:
+         type: string
+     type: object
+-  dto.ErrorResponse:
++  dto.ExchangeResponse:
+     properties:
+-      error:
++      closed_at:
++        type: string
++      created_at:
++        type: string
++      id:
++        type: string
++      participants:
++        items:
++          $ref: '#/definitions/dto.ParticipantResponse'
++        type: array
++      status:
++        type: string
++      updated_at:
+         type: string
+     type: object
+   dto.ItemError:
+@@ -90,6 +93,43 @@ definitions:
+       password:
+         type: string
+     type: object
++  dto.ParticipantItemResponse:
++    properties:
++      category:
++        $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.CategoryResponse'
++      description:
++        type: string
++      id:
++        type: string
++      status:
++        type: string
++      title:
++        type: string
++    type: object
++  dto.ParticipantResponse:
++    properties:
++      decided_at:
++        type: string
++      gives_item:
++        $ref: '#/definitions/dto.ParticipantItemResponse'
++      position:
++        type: integer
++      receives_item:
++        $ref: '#/definitions/dto.ParticipantItemResponse'
++      status:
++        type: string
++      user:
++        $ref: '#/definitions/dto.ParticipantUserResponse'
++    type: object
++  dto.ParticipantUserResponse:
++    properties:
++      id:
++        type: string
++      nickname:
++        type: string
++      photo_url:
++        type: string
++    type: object
+   dto.UpdateItemRequest:
+     properties:
+       category:
+@@ -145,6 +185,32 @@ definitions:
+       updated_at:
+         type: string
+     type: object
++  github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.CategoryResponse:
++    properties:
++      name:
++        type: string
++      slug:
++        type: string
++    type: object
++  github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse:
++    properties:
++      error:
++        type: string
++    type: object
++  github_com_sweetlife999_chain-of-trades-avito_internal_item_dto.CategoryResponse:
++    properties:
++      name:
++        example: Велосипеды и транспорт
++        type: string
++      slug:
++        example: bikes
++        type: string
++    type: object
++  github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse:
++    properties:
++      error:
++        type: string
++    type: object
+ info:
+   contact: {}
+   description: |-
+@@ -181,15 +247,15 @@ paths:
+         "400":
+           description: Некорректное тело запроса
+           schema:
+-            $ref: '#/definitions/dto.ErrorResponse'
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse'
+         "401":
+           description: Неверный nickname или пароль
+           schema:
+-            $ref: '#/definitions/dto.ErrorResponse'
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse'
+         "500":
+           description: Внутренняя ошибка
+           schema:
+-            $ref: '#/definitions/dto.ErrorResponse'
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse'
+       summary: Вход
+       tags:
+       - auth
+@@ -217,11 +283,11 @@ paths:
+         "401":
+           description: Нет или истекла cookie access_token
+           schema:
+-            $ref: '#/definitions/dto.ErrorResponse'
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse'
+         "500":
+           description: Внутренняя ошибка
+           schema:
+-            $ref: '#/definitions/dto.ErrorResponse'
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse'
+       summary: Текущий пользователь
+       tags:
+       - auth
+@@ -236,7 +302,7 @@ paths:
+           description: Категории
+           schema:
+             items:
+-              $ref: '#/definitions/dto.CategoryResponse'
++              $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_item_dto.CategoryResponse'
+             type: array
+         "500":
+           description: Внутренняя ошибка
+@@ -245,6 +311,70 @@ paths:
+       summary: Список категорий
+       tags:
+       - items
++  /exchanges:
++    get:
++      description: Возвращает все найденные обмены текущего пользователя вместе с
++        участниками и объявлениями.
++      produces:
++      - application/json
++      responses:
++        "200":
++          description: Список обменов; если обменов нет, возвращается []
++          schema:
++            items:
++              $ref: '#/definitions/dto.ExchangeResponse'
++            type: array
++        "401":
++          description: Пользователь не авторизован
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse'
++        "500":
++          description: Внутренняя ошибка
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse'
++      summary: Получить свои обмены
++      tags:
++      - exchanges
++  /exchanges/{id}:
++    get:
++      description: Доступен только участнику этого обмена.
++      parameters:
++      - description: UUID обмена
++        example: 8db9f3e2-8a45-4a70-b3d1-167b4f97e121
++        in: path
++        name: id
++        required: true
++        type: string
++      produces:
++      - application/json
++      responses:
++        "200":
++          description: Обмен
++          schema:
++            $ref: '#/definitions/dto.ExchangeResponse'
++        "400":
++          description: ID не является UUID
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse'
++        "401":
++          description: Пользователь не авторизован
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse'
++        "403":
++          description: Пользователь не участвует в обмене
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse'
++        "404":
++          description: Обмен не найден
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse'
++        "500":
++          description: Внутренняя ошибка
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse'
++      summary: Получить обмен по ID
++      tags:
++      - exchanges
+   /health:
+     get:
+       description: Отвечает 200, если процесс поднят. Состояние БД не проверяет.
+@@ -302,7 +432,7 @@ paths:
+     delete:
+       description: |-
+         Требует cookie `access_token`, удалять можно только свои объявления. Вещь, уже занятую
+-        в цепочке обмена, удалить нельзя: иначе участник остался бы без обещанного предмета.
++        в незавершённом обмене, удалить нельзя: иначе участник остался бы без обещанного предмета.
+       parameters:
+       - description: UUID объявления
+         example: 8db9f3e2-8a45-4a70-b3d1-167b4f97e121
+@@ -332,7 +462,7 @@ paths:
+           schema:
+             $ref: '#/definitions/dto.ItemError'
+         "409":
+-          description: Вещь участвует в цепочке обмена
++          description: Вещь участвует в незавершённом обмене
+           schema:
+             $ref: '#/definitions/dto.ItemError'
+         "500":
+@@ -418,6 +548,10 @@ paths:
+           description: Объявление не найдено
+           schema:
+             $ref: '#/definitions/dto.ItemError'
++        "409":
++          description: Нельзя изменить условия объявления в незавершённом обмене
++          schema:
++            $ref: '#/definitions/dto.ItemError'
+         "500":
+           description: Внутренняя ошибка
+           schema:
+@@ -448,15 +582,15 @@ paths:
+         "400":
+           description: Некорректное тело запроса или нарушены ограничения полей
+           schema:
+-            $ref: '#/definitions/dto.ErrorResponse'
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse'
+         "409":
+           description: Nickname уже занят
+           schema:
+-            $ref: '#/definitions/dto.ErrorResponse'
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse'
+         "500":
+           description: Внутренняя ошибка
+           schema:
+-            $ref: '#/definitions/dto.ErrorResponse'
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse'
+       summary: Создать пользователя
+       tags:
+       - users
+@@ -481,15 +615,15 @@ paths:
+         "400":
+           description: ID не является UUID
+           schema:
+-            $ref: '#/definitions/dto.ErrorResponse'
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse'
+         "404":
+           description: Пользователь не найден
+           schema:
+-            $ref: '#/definitions/dto.ErrorResponse'
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse'
+         "500":
+           description: Внутренняя ошибка
+           schema:
+-            $ref: '#/definitions/dto.ErrorResponse'
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse'
+       summary: Получить пользователя по ID
+       tags:
+       - users
+@@ -523,27 +657,27 @@ paths:
+           description: Некорректное тело запроса, не передано ни одного поля или ID
+             не UUID
+           schema:
+-            $ref: '#/definitions/dto.ErrorResponse'
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse'
+         "401":
+           description: Нет или истекла cookie access_token
+           schema:
+-            $ref: '#/definitions/dto.ErrorResponse'
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse'
+         "403":
+           description: Попытка изменить чужой профиль
+           schema:
+-            $ref: '#/definitions/dto.ErrorResponse'
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse'
+         "404":
+           description: Пользователь не найден
+           schema:
+-            $ref: '#/definitions/dto.ErrorResponse'
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse'
+         "409":
+           description: Nickname уже занят
+           schema:
+-            $ref: '#/definitions/dto.ErrorResponse'
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse'
+         "500":
+           description: Внутренняя ошибка
+           schema:
+-            $ref: '#/definitions/dto.ErrorResponse'
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse'
+       summary: Обновить свой профиль
+       tags:
+       - users
+diff --git a/internal/db/items.sql.go b/internal/db/items.sql.go
+index 7fe7269..686aefd 100644
+--- a/internal/db/items.sql.go
++++ b/internal/db/items.sql.go
+@@ -138,6 +138,24 @@ func (q *Queries) InsertItemWants(ctx context.Context, arg InsertItemWantsParams
+ 	return err
+ }
+ 
++const itemHasOpenExchange = `-- name: ItemHasOpenExchange :one
++SELECT EXISTS (
++    SELECT 1
++    FROM chain_participants AS participant
++    JOIN chains AS exchange ON exchange.id = participant.chain_id
++    WHERE (participant.gives_item_id = $1
++           OR participant.receives_item_id = $1)
++      AND exchange.status IN ('proposed', 'confirmed')
++)
++`
++
++func (q *Queries) ItemHasOpenExchange(ctx context.Context, itemID pgtype.UUID) (bool, error) {
++	row := q.db.QueryRow(ctx, itemHasOpenExchange, itemID)
++	var exists bool
++	err := row.Scan(&exists)
++	return exists, err
++}
++
+ const updateItem = `-- name: UpdateItem :exec
+ UPDATE items SET
+     title       = COALESCE($1, title),
+diff --git a/internal/exchange/handler/integration_test.go b/internal/exchange/handler/integration_test.go
+index 9cb2316..1b69262 100644
+--- a/internal/exchange/handler/integration_test.go
++++ b/internal/exchange/handler/integration_test.go
+@@ -4,7 +4,6 @@ package handler
+ 
+ import (
+ 	"context"
+-	"fmt"
+ 	"net/http"
+ 	"os"
+ 	"strings"
+@@ -13,9 +12,10 @@ import (
+ 	"github.com/google/uuid"
+ 	"github.com/jackc/pgx/v5/pgxpool"
+ 
+-	exchangemodel "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/model"
+ 	exchangerepository "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/repository"
+ 	exchangeservice "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/service"
++	itemrepository "github.com/sweetlife999/chain-of-trades-avito/internal/item/repository"
++	itemservice "github.com/sweetlife999/chain-of-trades-avito/internal/item/service"
+ )
+ 
+ func TestThreeUserExchangeIntegration(t *testing.T) {
+@@ -32,20 +32,11 @@ func TestThreeUserExchangeIntegration(t *testing.T) {
+ 	defer pool.Close()
+ 
+ 	users := []uuid.UUID{uuid.New(), uuid.New(), uuid.New()}
+-	items := []uuid.UUID{uuid.New(), uuid.New(), uuid.New()}
++	items := make([]uuid.UUID, 0, 3)
+ 	t.Cleanup(func() {
+ 		cleanupIntegrationData(context.Background(), pool, users, items)
+ 	})
+ 
+-	categorySlugs := []string{"books", "hobby", "sports"}
+-	categories := make([]int16, len(categorySlugs))
+-	for index, slug := range categorySlugs {
+-		if err := pool.QueryRow(ctx, "SELECT id FROM categories WHERE slug = $1", slug).
+-			Scan(&categories[index]); err != nil {
+-			t.Fatalf("get category %q: %v", slug, err)
+-		}
+-	}
+-
+ 	for index, userID := range users {
+ 		_, err := pool.Exec(
+ 			ctx,
+@@ -59,61 +50,41 @@ func TestThreeUserExchangeIntegration(t *testing.T) {
+ 		}
+ 	}
+ 
+-	hasPhotoURLs := false
+-	if err := pool.QueryRow(ctx, `
+-		SELECT EXISTS (
+-			SELECT 1
+-			FROM information_schema.columns
+-			WHERE table_schema = 'public'
+-			  AND table_name = 'items'
+-			  AND column_name = 'photo_urls'
+-		)`).Scan(&hasPhotoURLs); err != nil {
+-		t.Fatalf("inspect item photo schema: %v", err)
+-	}
+-
+-	for index, itemID := range items {
+-		if err := insertIntegrationItem(
+-			ctx,
+-			pool,
+-			hasPhotoURLs,
+-			itemID,
+-			users[index],
+-			categories[index],
+-			fmt.Sprintf("Integration item %d", index+1),
+-		); err != nil {
+-			t.Fatalf("create item %d: %v", index, err)
+-		}
+-
+-		wantedCategory := categories[(index+1)%len(categories)]
+-		if _, err := pool.Exec(
+-			ctx,
+-			"INSERT INTO item_wants (item_id, category_id) VALUES ($1, $2)",
+-			itemID,
+-			wantedCategory,
+-		); err != nil {
+-			t.Fatalf("create item want %d: %v", index, err)
++	repository := exchangerepository.New(pool)
++	service := exchangeservice.New(repository)
++	itemsService := itemservice.New(itemrepository.New(pool), service)
++	categories := []string{"books", "hobby", "sports"}
++	wants := []string{"hobby", "sports", "books"}
++
++	for index := range users {
++		created, err := itemsService.Create(ctx, itemservice.CreateInput{
++			OwnerID:   users[index],
++			Category:  categories[index],
++			Title:     "Integration item",
++			PhotoURLs: []string{"https://example.com/integration.jpg"},
++			Wants:     []string{wants[index]},
++		})
++		if err != nil {
++			t.Fatalf("create item %d through service: %v", index, err)
+ 		}
++		items = append(items, created.ID)
+ 	}
+ 
+-	repository := exchangerepository.New(pool)
+-	service := exchangeservice.New(repository)
+-	result, err := service.FindAndSave(ctx, exchangemodel.Node{
+-		ItemID:  items[0],
+-		OwnerID: users[0],
+-	})
++	found, err := service.ListForUser(ctx, users[0])
+ 	if err != nil {
+-		t.Fatalf("find and save exchange: %v", err)
++		t.Fatalf("list automatically found exchanges: %v", err)
+ 	}
+-	if !result.Found {
+-		t.Fatal("exchange was not found")
++	if len(found) != 1 {
++		t.Fatalf("automatically found exchanges = %d, want 1", len(found))
+ 	}
++	exchangeID := found[0].ID
+ 
+ 	listResponse := performRequest(service, http.MethodGet, "/exchanges", authenticateAs(users[0]))
+ 	if listResponse.Code != http.StatusOK {
+ 		t.Fatalf("list status = %d; body = %s", listResponse.Code, listResponse.Body.String())
+ 	}
+-	if !strings.Contains(listResponse.Body.String(), result.ExchangeID.String()) {
+-		t.Fatalf("list does not contain exchange %s: %s", result.ExchangeID, listResponse.Body.String())
++	if !strings.Contains(listResponse.Body.String(), exchangeID.String()) {
++		t.Fatalf("list does not contain exchange %s: %s", exchangeID, listResponse.Body.String())
+ 	}
+ 	if strings.Count(listResponse.Body.String(), `"position"`) != 3 {
+ 		t.Fatalf("list must contain 3 participants: %s", listResponse.Body.String())
+@@ -122,47 +93,14 @@ func TestThreeUserExchangeIntegration(t *testing.T) {
+ 	detailResponse := performRequest(
+ 		service,
+ 		http.MethodGet,
+-		"/exchanges/"+result.ExchangeID.String(),
+-		authenticateAs(users[1]),
++		"/exchanges/"+exchangeID.String(),
++		authenticateAs(found[0].Participants[1].User.ID),
+ 	)
+ 	if detailResponse.Code != http.StatusOK {
+ 		t.Fatalf("detail status = %d; body = %s", detailResponse.Code, detailResponse.Body.String())
+ 	}
+ }
+ 
+-func insertIntegrationItem(
+-	ctx context.Context,
+-	pool *pgxpool.Pool,
+-	hasPhotoURLs bool,
+-	itemID uuid.UUID,
+-	ownerID uuid.UUID,
+-	categoryID int16,
+-	title string,
+-) error {
+-	if hasPhotoURLs {
+-		_, err := pool.Exec(ctx, `
+-			INSERT INTO items (id, owner_id, category_id, title, photo_urls)
+-			VALUES ($1, $2, $3, $4, ARRAY[$5]::text[])`,
+-			itemID,
+-			ownerID,
+-			categoryID,
+-			title,
+-			"https://example.com/integration.jpg",
+-		)
+-		return err
+-	}
+-
+-	_, err := pool.Exec(ctx, `
+-		INSERT INTO items (id, owner_id, category_id, title)
+-		VALUES ($1, $2, $3, $4)`,
+-		itemID,
+-		ownerID,
+-		categoryID,
+-		title,
+-	)
+-	return err
+-}
+-
+ func cleanupIntegrationData(
+ 	ctx context.Context,
+ 	pool *pgxpool.Pool,
+diff --git a/internal/exchange/model/exchange.go b/internal/exchange/model/exchange.go
+index 6da1cf9..28b760d 100644
+--- a/internal/exchange/model/exchange.go
++++ b/internal/exchange/model/exchange.go
+@@ -6,6 +6,11 @@ type Exchange struct {
+ 	Participants []Participant
+ }
+ 
++type SearchResult struct {
++	ExchangeID uuid.UUID
++	Found      bool
++}
++
+ type Participant struct {
+ 	UserID         uuid.UUID
+ 	GivesItemID    uuid.UUID
+diff --git a/internal/exchange/service/service.go b/internal/exchange/service/service.go
+index 9c89d21..6f713c6 100644
+--- a/internal/exchange/service/service.go
++++ b/internal/exchange/service/service.go
+@@ -30,11 +30,6 @@ type Service struct {
+ 	repository Repository
+ }
+ 
+-type SearchResult struct {
+-	ExchangeID uuid.UUID
+-	Found      bool
+-}
+-
+ func New(repository Repository) *Service {
+ 	return &Service{repository: repository}
+ }
+@@ -146,22 +141,22 @@ func (s *Service) SaveCycle(ctx context.Context, cycle []exchangemodel.Node) (uu
+ func (s *Service) FindAndSave(
+ 	ctx context.Context,
+ 	start exchangemodel.Node,
+-) (SearchResult, error) {
++) (exchangemodel.SearchResult, error) {
+ 	cycle, err := s.FindCycle(ctx, start)
+ 	if err != nil {
+-		return SearchResult{}, fmt.Errorf("search exchange: %w", err)
++		return exchangemodel.SearchResult{}, fmt.Errorf("search exchange: %w", err)
+ 	}
+ 
+ 	if cycle == nil {
+-		return SearchResult{}, nil
++		return exchangemodel.SearchResult{}, nil
+ 	}
+ 
+ 	exchangeID, err := s.SaveCycle(ctx, cycle)
+ 	if err != nil {
+-		return SearchResult{}, fmt.Errorf("persist found exchange: %w", err)
++		return exchangemodel.SearchResult{}, fmt.Errorf("persist found exchange: %w", err)
+ 	}
+ 
+-	return SearchResult{
++	return exchangemodel.SearchResult{
+ 		ExchangeID: exchangeID,
+ 		Found:      true,
+ 	}, nil
+diff --git a/internal/item/handler/handler.go b/internal/item/handler/handler.go
+index 362ff4c..80cf20a 100644
+--- a/internal/item/handler/handler.go
++++ b/internal/item/handler/handler.go
+@@ -124,6 +124,7 @@ func (h *Handler) getByID(w http.ResponseWriter, r *http.Request) {
+ // @Failure     401     {object} itemdto.ItemError    "Нет или истекла cookie access_token"
+ // @Failure     403     {object} itemdto.ItemError    "Объявление принадлежит другому пользователю"
+ // @Failure     404     {object} itemdto.ItemError    "Объявление не найдено"
++// @Failure     409     {object} itemdto.ItemError    "Нельзя изменить условия объявления в незавершённом обмене"
+ // @Failure     500     {object} itemdto.ItemError    "Внутренняя ошибка"
+ // @Router      /items/{id} [patch]
+ func (h *Handler) update(w http.ResponseWriter, r *http.Request) {
+@@ -160,7 +161,7 @@ func (h *Handler) update(w http.ResponseWriter, r *http.Request) {
+ 
+ // @Summary     Удалить своё объявление
+ // @Description Требует cookie `access_token`, удалять можно только свои объявления. Вещь, уже занятую
+-// @Description в цепочке обмена, удалить нельзя: иначе участник остался бы без обещанного предмета.
++// @Description в незавершённом обмене, удалить нельзя: иначе участник остался бы без обещанного предмета.
+ // @Tags        items
+ // @Produce     json
+ // @Param       id path string true "UUID объявления" example(8db9f3e2-8a45-4a70-b3d1-167b4f97e121)
+@@ -169,7 +170,7 @@ func (h *Handler) update(w http.ResponseWriter, r *http.Request) {
+ // @Failure     401 {object} itemdto.ItemError "Нет или истекла cookie access_token"
+ // @Failure     403 {object} itemdto.ItemError "Объявление принадлежит другому пользователю"
+ // @Failure     404 {object} itemdto.ItemError "Объявление не найдено"
+-// @Failure     409 {object} itemdto.ItemError "Вещь участвует в цепочке обмена"
++// @Failure     409 {object} itemdto.ItemError "Вещь участвует в незавершённом обмене"
+ // @Failure     500 {object} itemdto.ItemError "Внутренняя ошибка"
+ // @Router      /items/{id} [delete]
+ func (h *Handler) delete(w http.ResponseWriter, r *http.Request) {
+@@ -257,7 +258,7 @@ func handleServiceError(w http.ResponseWriter, err error) {
+ 	case errors.Is(err, itemservice.ErrNotFound):
+ 		writeError(w, http.StatusNotFound, "item not found")
+ 	case errors.Is(err, itemservice.ErrItemInChain):
+-		writeError(w, http.StatusConflict, "item participates in a chain")
++		writeError(w, http.StatusConflict, "item participates in an open exchange")
+ 	default:
+ 		log.Printf("item handler: %v", err)
+ 		writeError(w, http.StatusInternalServerError, "internal server error")
+diff --git a/internal/item/repository/repository.go b/internal/item/repository/repository.go
+index 636d39f..068cf7e 100644
+--- a/internal/item/repository/repository.go
++++ b/internal/item/repository/repository.go
+@@ -68,6 +68,15 @@ func (r *Repository) GetByID(ctx context.Context, id uuid.UUID) (itemmodel.Item,
+ 	return toModel(found), nil
+ }
+ 
++func (r *Repository) HasOpenExchange(ctx context.Context, id uuid.UUID) (bool, error) {
++	hasOpenExchange, err := r.queries.ItemHasOpenExchange(ctx, pgUUID(id))
++	if err != nil {
++		return false, fmt.Errorf("check item open exchange: %w", err)
++	}
++
++	return hasOpenExchange, nil
++}
++
+ func (r *Repository) Update(ctx context.Context, id uuid.UUID, changes itemmodel.Changes) (itemmodel.Item, error) {
+ 	transaction, err := r.pool.Begin(ctx)
+ 	if err != nil {
+diff --git a/internal/item/repository/repository_test.go b/internal/item/repository/repository_test.go
+index 57fe167..e05d07f 100644
+--- a/internal/item/repository/repository_test.go
++++ b/internal/item/repository/repository_test.go
+@@ -157,6 +157,14 @@ func TestRepositoryAgainstDatabase(t *testing.T) {
+ 		t.Fatalf("create chain participant: %v", err)
+ 	}
+ 
++	hasOpenExchange, err := repository.HasOpenExchange(ctx, created.ID)
++	if err != nil {
++		t.Fatalf("HasOpenExchange() error = %v", err)
++	}
++	if !hasOpenExchange {
++		t.Fatal("HasOpenExchange() = false, want true")
++	}
++
+ 	if err := repository.Delete(ctx, created.ID); !errors.Is(err, ErrItemInChain) {
+ 		t.Fatalf("Delete() of chained item error = %v, want ErrItemInChain", err)
+ 	}
+@@ -165,6 +173,14 @@ func TestRepositoryAgainstDatabase(t *testing.T) {
+ 		t.Fatalf("delete chain: %v", err)
+ 	}
+ 
++	hasOpenExchange, err = repository.HasOpenExchange(ctx, created.ID)
++	if err != nil {
++		t.Fatalf("HasOpenExchange() after close error = %v", err)
++	}
++	if hasOpenExchange {
++		t.Fatal("HasOpenExchange() after delete = true, want false")
++	}
++
+ 	if _, err := repository.GetByID(ctx, uuid.New()); !errors.Is(err, ErrNotFound) {
+ 		t.Fatalf("GetByID() unknown id error = %v, want ErrNotFound", err)
+ 	}
+diff --git a/internal/item/service/service.go b/internal/item/service/service.go
+index d6f6aa1..77aa501 100644
+--- a/internal/item/service/service.go
++++ b/internal/item/service/service.go
+@@ -3,12 +3,15 @@ package service
+ import (
+ 	"context"
+ 	"errors"
++	"fmt"
++	"log"
+ 	"net/url"
+ 	"strings"
+ 	"unicode/utf8"
+ 
+ 	"github.com/google/uuid"
+ 
++	exchangemodel "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/model"
+ 	itemmodel "github.com/sweetlife999/chain-of-trades-avito/internal/item/model"
+ 	itemrepository "github.com/sweetlife999/chain-of-trades-avito/internal/item/repository"
+ )
+@@ -33,10 +36,21 @@ type Repository interface {
+ 	Update(context.Context, uuid.UUID, itemmodel.Changes) (itemmodel.Item, error)
+ 	Delete(context.Context, uuid.UUID) error
+ 	ListCategories(context.Context) ([]itemmodel.Category, error)
++	HasOpenExchange(context.Context, uuid.UUID) (bool, error)
++}
++
++type ExchangeFinder interface {
++	FindAndSave(context.Context, exchangemodel.Node) (exchangemodel.SearchResult, error)
++}
++
++type errorLogger interface {
++	Printf(string, ...any)
+ }
+ 
+ type Service struct {
+ 	repository Repository
++	exchanges  ExchangeFinder
++	logger     errorLogger
+ }
+ 
+ type CreateInput struct {
+@@ -70,8 +84,25 @@ func (e *ValidationError) Unwrap() error {
+ 	return ErrValidation
+ }
+ 
+-func New(repository Repository) *Service {
+-	return &Service{repository: repository}
++func New(repository Repository, exchangeFinders ...ExchangeFinder) *Service {
++	var exchanges ExchangeFinder
++	if len(exchangeFinders) > 0 {
++		exchanges = exchangeFinders[0]
++	}
++
++	return newWithDependencies(repository, exchanges, log.Default())
++}
++
++func newWithDependencies(
++	repository Repository,
++	exchanges ExchangeFinder,
++	logger errorLogger,
++) *Service {
++	return &Service{
++		repository: repository,
++		exchanges:  exchanges,
++		logger:     logger,
++	}
+ }
+ 
+ func (s *Service) Create(ctx context.Context, input CreateInput) (itemmodel.Item, error) {
+@@ -95,7 +126,7 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (itemmodel.Item
+ 		return itemmodel.Item{}, err
+ 	}
+ 
+-	return s.repository.Create(ctx, itemmodel.NewItem{
++	created, err := s.repository.Create(ctx, itemmodel.NewItem{
+ 		OwnerID:     input.OwnerID,
+ 		Category:    category,
+ 		Title:       title,
+@@ -103,6 +134,12 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (itemmodel.Item
+ 		PhotoURLs:   photoURLs,
+ 		Wants:       wants,
+ 	})
++	if err != nil {
++		return itemmodel.Item{}, err
++	}
++
++	s.findExchange(ctx, created)
++	return created, nil
+ }
+ 
+ func (s *Service) GetByID(ctx context.Context, id uuid.UUID) (itemmodel.Item, error) {
+@@ -163,7 +200,27 @@ func (s *Service) Update(
+ 		changes.Wants = wants
+ 	}
+ 
+-	return s.repository.Update(ctx, id, changes)
++	compatibilityChanged := changes.Category != nil || changes.Wants != nil
++	if compatibilityChanged {
++		hasOpenExchange, err := s.repository.HasOpenExchange(ctx, id)
++		if err != nil {
++			return itemmodel.Item{}, fmt.Errorf("check item before compatibility update: %w", err)
++		}
++		if hasOpenExchange {
++			return itemmodel.Item{}, ErrItemInChain
++		}
++	}
++
++	updated, err := s.repository.Update(ctx, id, changes)
++	if err != nil {
++		return itemmodel.Item{}, err
++	}
++
++	if compatibilityChanged {
++		s.findExchange(ctx, updated)
++	}
++
++	return updated, nil
+ }
+ 
+ func (s *Service) Delete(ctx context.Context, id uuid.UUID, userID uuid.UUID) error {
+@@ -193,6 +250,20 @@ func (s *Service) requireOwner(ctx context.Context, id uuid.UUID, userID uuid.UU
+ 	return nil
+ }
+ 
++func (s *Service) findExchange(ctx context.Context, item itemmodel.Item) {
++	if s.exchanges == nil {
++		return
++	}
++
++	_, err := s.exchanges.FindAndSave(ctx, exchangemodel.Node{
++		ItemID:  item.ID,
++		OwnerID: item.OwnerID,
++	})
++	if err != nil {
++		s.logger.Printf("automatic exchange search for item %s: %v", item.ID, err)
++	}
++}
++
+ func validateTitle(title string) error {
+ 	length := utf8.RuneCountInString(title)
+ 	if length < 1 || length > maxTitleLength {
+diff --git a/internal/item/service/service_test.go b/internal/item/service/service_test.go
+index 0d972fb..5d26008 100644
+--- a/internal/item/service/service_test.go
++++ b/internal/item/service/service_test.go
+@@ -1,13 +1,16 @@
+ package service
+ 
+ import (
++	"bytes"
+ 	"context"
+ 	"errors"
++	"log"
+ 	"strings"
+ 	"testing"
+ 
+ 	"github.com/google/uuid"
+ 
++	exchangemodel "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/model"
+ 	itemmodel "github.com/sweetlife999/chain-of-trades-avito/internal/item/model"
+ )
+ 
+@@ -17,6 +20,7 @@ type fakeRepository struct {
+ 	update     func(context.Context, uuid.UUID, itemmodel.Changes) (itemmodel.Item, error)
+ 	remove     func(context.Context, uuid.UUID) error
+ 	categories func(context.Context) ([]itemmodel.Category, error)
++	hasOpen    func(context.Context, uuid.UUID) (bool, error)
+ }
+ 
+ func (f *fakeRepository) Create(ctx context.Context, item itemmodel.NewItem) (itemmodel.Item, error) {
+@@ -39,6 +43,14 @@ func (f *fakeRepository) ListCategories(ctx context.Context) ([]itemmodel.Catego
+ 	return f.categories(ctx)
+ }
+ 
++func (f *fakeRepository) HasOpenExchange(ctx context.Context, id uuid.UUID) (bool, error) {
++	if f.hasOpen == nil {
++		return false, nil
++	}
++
++	return f.hasOpen(ctx, id)
++}
++
+ func validCreateInput() CreateInput {
+ 	return CreateInput{
+ 		OwnerID:   uuid.New(),
+@@ -278,6 +290,217 @@ func TestDeleteRemovesOwnItem(t *testing.T) {
+ 	}
+ }
+ 
++func TestCreateStartsExchangeSearch(t *testing.T) {
++	t.Parallel()
++
++	input := validCreateInput()
++	created := itemmodel.Item{ID: uuid.New(), OwnerID: input.OwnerID}
++	repository := &fakeRepository{create: func(context.Context, itemmodel.NewItem) (itemmodel.Item, error) {
++		return created, nil
++	}}
++	finder := &fakeExchangeFinder{}
++
++	actual, err := newWithDependencies(repository, finder, log.Default()).Create(context.Background(), input)
++	if err != nil {
++		t.Fatalf("Create() error = %v", err)
++	}
++	if actual.ID != created.ID {
++		t.Fatalf("Create() item = %+v, want %+v", actual, created)
++	}
++	if finder.calls != 1 {
++		t.Fatalf("FindAndSave() calls = %d, want 1", finder.calls)
++	}
++	if finder.node.ItemID != created.ID || finder.node.OwnerID != created.OwnerID {
++		t.Fatalf("FindAndSave() node = %+v, want item %s owner %s", finder.node, created.ID, created.OwnerID)
++	}
++}
++
++func TestCompatibilityUpdateStartsExchangeSearch(t *testing.T) {
++	t.Parallel()
++
++	tests := map[string]UpdateInput{
++		"category": {Category: stringPointer("books")},
++		"wants":    {Wants: []string{"books"}},
++	}
++
++	for name, input := range tests {
++		input := input
++		t.Run(name, func(t *testing.T) {
++			t.Parallel()
++
++			ownerID := uuid.New()
++			itemID := uuid.New()
++			updated := itemmodel.Item{ID: itemID, OwnerID: ownerID}
++			repository := &fakeRepository{
++				get: func(context.Context, uuid.UUID) (itemmodel.Item, error) {
++					return updated, nil
++				},
++				hasOpen: func(_ context.Context, actualID uuid.UUID) (bool, error) {
++					if actualID != itemID {
++						t.Fatalf("HasOpenExchange() ID = %s, want %s", actualID, itemID)
++					}
++					return false, nil
++				},
++				update: func(context.Context, uuid.UUID, itemmodel.Changes) (itemmodel.Item, error) {
++					return updated, nil
++				},
++			}
++			finder := &fakeExchangeFinder{}
++
++			_, err := newWithDependencies(repository, finder, log.Default()).Update(
++				context.Background(),
++				itemID,
++				ownerID,
++				input,
++			)
++			if err != nil {
++				t.Fatalf("Update() error = %v", err)
++			}
++			if finder.calls != 1 {
++				t.Fatalf("FindAndSave() calls = %d, want 1", finder.calls)
++			}
++		})
++	}
++}
++
++func TestPresentationUpdateDoesNotStartExchangeSearch(t *testing.T) {
++	t.Parallel()
++
++	ownerID := uuid.New()
++	itemID := uuid.New()
++	title := "New title"
++	repository := &fakeRepository{
++		get: func(context.Context, uuid.UUID) (itemmodel.Item, error) {
++			return itemmodel.Item{ID: itemID, OwnerID: ownerID}, nil
++		},
++		hasOpen: func(context.Context, uuid.UUID) (bool, error) {
++			t.Fatal("HasOpenExchange() must not be called")
++			return false, nil
++		},
++		update: func(context.Context, uuid.UUID, itemmodel.Changes) (itemmodel.Item, error) {
++			return itemmodel.Item{ID: itemID, OwnerID: ownerID}, nil
++		},
++	}
++	finder := &fakeExchangeFinder{}
++
++	_, err := newWithDependencies(repository, finder, log.Default()).Update(
++		context.Background(),
++		itemID,
++		ownerID,
++		UpdateInput{Title: &title},
++	)
++	if err != nil {
++		t.Fatalf("Update() error = %v", err)
++	}
++	if finder.calls != 0 {
++		t.Fatalf("FindAndSave() calls = %d, want 0", finder.calls)
++	}
++}
++
++func TestSearchErrorIsLoggedWithoutBreakingCreate(t *testing.T) {
++	t.Parallel()
++
++	searchError := errors.New("database unavailable")
++	input := validCreateInput()
++	created := itemmodel.Item{ID: uuid.New(), OwnerID: input.OwnerID}
++	repository := &fakeRepository{create: func(context.Context, itemmodel.NewItem) (itemmodel.Item, error) {
++		return created, nil
++	}}
++	finder := &fakeExchangeFinder{err: searchError}
++	var logs bytes.Buffer
++	logger := log.New(&logs, "", 0)
++
++	actual, err := newWithDependencies(repository, finder, logger).Create(context.Background(), input)
++	if err != nil {
++		t.Fatalf("Create() error = %v, search errors must not break CRUD", err)
++	}
++	if actual.ID != created.ID {
++		t.Fatalf("Create() item ID = %s, want %s", actual.ID, created.ID)
++	}
++	if !strings.Contains(logs.String(), searchError.Error()) || !strings.Contains(logs.String(), created.ID.String()) {
++		t.Fatalf("search error was not logged with item ID: %q", logs.String())
++	}
++}
++
++func TestCompatibilityUpdateRejectsItemInOpenExchange(t *testing.T) {
++	t.Parallel()
++
++	ownerID := uuid.New()
++	itemID := uuid.New()
++	repository := &fakeRepository{
++		get: func(context.Context, uuid.UUID) (itemmodel.Item, error) {
++			return itemmodel.Item{ID: itemID, OwnerID: ownerID}, nil
++		},
++		hasOpen: func(context.Context, uuid.UUID) (bool, error) {
++			return true, nil
++		},
++		update: func(context.Context, uuid.UUID, itemmodel.Changes) (itemmodel.Item, error) {
++			t.Fatal("Update() must not be called for an item in an open exchange")
++			return itemmodel.Item{}, nil
++		},
++	}
++	finder := &fakeExchangeFinder{}
++
++	_, err := newWithDependencies(repository, finder, log.Default()).Update(
++		context.Background(),
++		itemID,
++		ownerID,
++		UpdateInput{Wants: []string{"books"}},
++	)
++	if !errors.Is(err, ErrItemInChain) {
++		t.Fatalf("Update() error = %v, want %v", err, ErrItemInChain)
++	}
++	if finder.calls != 0 {
++		t.Fatalf("FindAndSave() calls = %d, want 0", finder.calls)
++	}
++}
++
++func TestCompatibilityUpdateCheckError(t *testing.T) {
++	t.Parallel()
++
++	databaseError := errors.New("database unavailable")
++	ownerID := uuid.New()
++	itemID := uuid.New()
++	repository := &fakeRepository{
++		get: func(context.Context, uuid.UUID) (itemmodel.Item, error) {
++			return itemmodel.Item{ID: itemID, OwnerID: ownerID}, nil
++		},
++		hasOpen: func(context.Context, uuid.UUID) (bool, error) {
++			return false, databaseError
++		},
++	}
++
++	_, err := New(repository).Update(
++		context.Background(),
++		itemID,
++		ownerID,
++		UpdateInput{Category: stringPointer("books")},
++	)
++	if !errors.Is(err, databaseError) {
++		t.Fatalf("Update() error = %v, want wrapped %v", err, databaseError)
++	}
++}
++
++type fakeExchangeFinder struct {
++	result exchangemodel.SearchResult
++	err    error
++	node   exchangemodel.Node
++	calls  int
++}
++
++func (f *fakeExchangeFinder) FindAndSave(
++	_ context.Context,
++	node exchangemodel.Node,
++) (exchangemodel.SearchResult, error) {
++	f.calls++
++	f.node = node
++	return f.result, f.err
++}
++
++func stringPointer(value string) *string {
++	return &value
++}
++
+ func photos(n int) []string {
+ 	list := make([]string, 0, n)
+ 	for i := range n {
+diff --git a/queries/items.sql b/queries/items.sql
+index 761561a..6d92e95 100644
+--- a/queries/items.sql
++++ b/queries/items.sql
+@@ -24,6 +24,16 @@ LEFT JOIN categories c ON c.slug = want.slug;
+ -- name: DeleteItemWants :exec
+ DELETE FROM item_wants WHERE item_id = $1;
+ 
++-- name: ItemHasOpenExchange :one
++SELECT EXISTS (
++    SELECT 1
++    FROM chain_participants AS participant
++    JOIN chains AS exchange ON exchange.id = participant.chain_id
++    WHERE (participant.gives_item_id = sqlc.arg(item_id)
++           OR participant.receives_item_id = sqlc.arg(item_id))
++      AND exchange.status IN ('proposed', 'confirmed')
++);
++
+ -- name: GetItemByID :one
+ SELECT
+     i.*,

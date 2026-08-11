@@ -1,0 +1,914 @@
+From 1c1bb14a1ffb0f6d2a24525a5047e66663431330 Mon Sep 17 00:00:00 2001
+From: tresfour707 <businessqq34@outlook.com>
+Date: Mon, 10 Aug 2026 09:12:41 +0300
+Subject: [PATCH] feat(notifications): add notification API
+
+
+diff --git a/cmd/api/main.go b/cmd/api/main.go
+index 687563c..edb5183 100644
+--- a/cmd/api/main.go
++++ b/cmd/api/main.go
+@@ -36,6 +36,9 @@ import (
+ 	itemhandler "github.com/sweetlife999/chain-of-trades-avito/internal/item/handler"
+ 	itemrepository "github.com/sweetlife999/chain-of-trades-avito/internal/item/repository"
+ 	itemservice "github.com/sweetlife999/chain-of-trades-avito/internal/item/service"
++	notificationhandler "github.com/sweetlife999/chain-of-trades-avito/internal/notification/handler"
++	notificationrepository "github.com/sweetlife999/chain-of-trades-avito/internal/notification/repository"
++	notificationservice "github.com/sweetlife999/chain-of-trades-avito/internal/notification/service"
+ 	pickuppointhandler "github.com/sweetlife999/chain-of-trades-avito/internal/pickuppoint/handler"
+ 	pickuppointrepository "github.com/sweetlife999/chain-of-trades-avito/internal/pickuppoint/repository"
+ 	pickuppointservice "github.com/sweetlife999/chain-of-trades-avito/internal/pickuppoint/service"
+@@ -112,6 +115,7 @@ func main() {
+ 	reports := reportservice.New(reportsRepository)
+ 	adminReports := reportservice.NewAdmin(reportsRepository, exchangesRepository)
+ 	adminAudit := adminauditservice.New(adminauditrepository.New(queries))
++	notifications := notificationservice.New(notificationrepository.New(queries))
+ 
+ 	tokens := authtoken.NewManager(cfg.JWTSecret, authTokenTTL)
+ 	authenticator := authmiddleware.New(tokens, users)
+@@ -129,6 +133,7 @@ func main() {
+ 	pickupPointsHandler.RegisterPublicRoutes(router, authenticator.RequireAuthentication)
+ 	// Жалуется обычный участник обмена, поэтому маршрут живёт вне группы /admin.
+ 	reporthandler.New(reports).RegisterRoutes(router, authenticator.RequireAuthentication)
++	notificationhandler.New(notifications).RegisterRoutes(router, authenticator.RequireAuthentication)
+ 
+ 	// Все следующие административные модули регистрируются только внутри этой группы.
+ 	// JWT сначала определяет пользователя, затем роль проверяется по актуальным данным БД.
+diff --git a/internal/notification/dto/dto.go b/internal/notification/dto/dto.go
+new file mode 100644
+index 0000000..c247f80
+--- /dev/null
++++ b/internal/notification/dto/dto.go
+@@ -0,0 +1,81 @@
++package dto
++
++import (
++	"time"
++
++	notificationmodel "github.com/sweetlife999/chain-of-trades-avito/internal/notification/model"
++)
++
++type ActorResponse struct {
++	ID       string  `json:"id"`
++	Nickname string  `json:"nickname"`
++	PhotoURL *string `json:"photo_url"`
++}
++
++type NotificationResponse struct {
++	ID                string         `json:"id"`
++	Kind              string         `json:"kind"`
++	ExchangeID        string         `json:"exchange_id"`
++	MessageID         *string        `json:"message_id"`
++	Actor             *ActorResponse `json:"actor"`
++	ExchangeStatus    string         `json:"exchange_status"`
++	GivesItemTitle    string         `json:"gives_item_title"`
++	ReceivesItemTitle string         `json:"receives_item_title"`
++	IsRead            bool           `json:"is_read"`
++	ReadAt            *time.Time     `json:"read_at"`
++	CreatedAt         time.Time      `json:"created_at"`
++}
++
++type PageResponse struct {
++	Notifications []NotificationResponse `json:"notifications"`
++	UnreadCount   int64                  `json:"unread_count"`
++	Limit         int32                  `json:"limit"`
++	Offset        int32                  `json:"offset"`
++}
++
++type MarkAllResponse struct {
++	MarkedCount int64 `json:"marked_count"`
++}
++
++type ErrorResponse struct {
++	Error string `json:"error"`
++}
++
++func FromPage(page notificationmodel.Page) PageResponse {
++	notifications := make([]NotificationResponse, len(page.Notifications))
++	for index, notification := range page.Notifications {
++		notifications[index] = FromModel(notification)
++	}
++	return PageResponse{
++		Notifications: notifications,
++		UnreadCount:   page.UnreadCount,
++		Limit:         page.Limit,
++		Offset:        page.Offset,
++	}
++}
++
++func FromModel(notification notificationmodel.Notification) NotificationResponse {
++	response := NotificationResponse{
++		ID:                notification.ID.String(),
++		Kind:              notification.Kind,
++		ExchangeID:        notification.ExchangeID.String(),
++		ExchangeStatus:    notification.ExchangeStatus,
++		GivesItemTitle:    notification.GivesItemTitle,
++		ReceivesItemTitle: notification.ReceivesItemTitle,
++		IsRead:            notification.ReadAt != nil,
++		ReadAt:            notification.ReadAt,
++		CreatedAt:         notification.CreatedAt,
++	}
++	if notification.MessageID != nil {
++		messageID := notification.MessageID.String()
++		response.MessageID = &messageID
++	}
++	if notification.Actor != nil {
++		response.Actor = &ActorResponse{
++			ID:       notification.Actor.ID.String(),
++			Nickname: notification.Actor.Nickname,
++			PhotoURL: notification.Actor.PhotoURL,
++		}
++	}
++	return response
++}
+diff --git a/internal/notification/handler/handler.go b/internal/notification/handler/handler.go
+new file mode 100644
+index 0000000..8af27b7
+--- /dev/null
++++ b/internal/notification/handler/handler.go
+@@ -0,0 +1,175 @@
++package handler
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"log"
++	"net/http"
++	"strconv"
++
++	"github.com/go-chi/chi/v5"
++	"github.com/google/uuid"
++
++	authcontext "github.com/sweetlife999/chain-of-trades-avito/internal/auth/authcontext"
++	notificationdto "github.com/sweetlife999/chain-of-trades-avito/internal/notification/dto"
++	notificationmodel "github.com/sweetlife999/chain-of-trades-avito/internal/notification/model"
++	notificationservice "github.com/sweetlife999/chain-of-trades-avito/internal/notification/service"
++)
++
++const defaultPageLimit int32 = 50
++
++type Service interface {
++	List(context.Context, uuid.UUID, notificationmodel.Filter) (notificationmodel.Page, error)
++	MarkRead(context.Context, uuid.UUID, uuid.UUID) error
++	MarkAllRead(context.Context, uuid.UUID) (int64, error)
++}
++
++type Handler struct {
++	service Service
++}
++
++func New(service Service) *Handler {
++	return &Handler{service: service}
++}
++
++func (h *Handler) RegisterRoutes(router chi.Router, requireAuth func(http.Handler) http.Handler) {
++	router.With(requireAuth).Get("/notifications", h.list)
++	router.With(requireAuth).Post("/notifications/read-all", h.markAllRead)
++	router.With(requireAuth).Post("/notifications/{id}/read", h.markRead)
++}
++
++// @Summary     Получить уведомления
++// @Description Возвращает уведомления текущего пользователя, число всех непрочитанных и контекст обмена.
++// @Tags        notifications
++// @Produce     json
++// @Param       unread_only query bool false "Вернуть только непрочитанные" default(false)
++// @Param       limit       query int  false "Размер страницы, от 1 до 100" default(50)
++// @Param       offset      query int  false "Смещение, начиная с 0" default(0)
++// @Success     200 {object} notificationdto.PageResponse
++// @Failure     400 {object} notificationdto.ErrorResponse "Некорректные параметры"
++// @Failure     401 {object} notificationdto.ErrorResponse "Пользователь не авторизован"
++// @Failure     500 {object} notificationdto.ErrorResponse "Внутренняя ошибка"
++// @Security    CookieAuth
++// @Router      /notifications [get]
++func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
++	userID, ok := authcontext.UserID(r.Context())
++	if !ok {
++		writeError(w, http.StatusUnauthorized, "unauthorized")
++		return
++	}
++
++	filter, err := parseFilter(r)
++	if err != nil {
++		writeError(w, http.StatusBadRequest, err.Error())
++		return
++	}
++	page, err := h.service.List(r.Context(), userID, filter)
++	if err != nil {
++		handleServiceError(w, err)
++		return
++	}
++	writeJSON(w, http.StatusOK, notificationdto.FromPage(page))
++}
++
++// @Summary     Отметить уведомление прочитанным
++// @Tags        notifications
++// @Param       id path string true "UUID уведомления"
++// @Success     204
++// @Failure     400 {object} notificationdto.ErrorResponse "Некорректный UUID"
++// @Failure     401 {object} notificationdto.ErrorResponse "Пользователь не авторизован"
++// @Failure     404 {object} notificationdto.ErrorResponse "Уведомление не найдено у пользователя"
++// @Failure     500 {object} notificationdto.ErrorResponse "Внутренняя ошибка"
++// @Security    CookieAuth
++// @Router      /notifications/{id}/read [post]
++func (h *Handler) markRead(w http.ResponseWriter, r *http.Request) {
++	userID, ok := authcontext.UserID(r.Context())
++	if !ok {
++		writeError(w, http.StatusUnauthorized, "unauthorized")
++		return
++	}
++	notificationID, err := uuid.Parse(chi.URLParam(r, "id"))
++	if err != nil {
++		writeError(w, http.StatusBadRequest, "invalid notification id")
++		return
++	}
++	if err := h.service.MarkRead(r.Context(), userID, notificationID); err != nil {
++		handleServiceError(w, err)
++		return
++	}
++	w.WriteHeader(http.StatusNoContent)
++}
++
++// @Summary     Отметить все уведомления прочитанными
++// @Tags        notifications
++// @Produce     json
++// @Success     200 {object} notificationdto.MarkAllResponse
++// @Failure     401 {object} notificationdto.ErrorResponse "Пользователь не авторизован"
++// @Failure     500 {object} notificationdto.ErrorResponse "Внутренняя ошибка"
++// @Security    CookieAuth
++// @Router      /notifications/read-all [post]
++func (h *Handler) markAllRead(w http.ResponseWriter, r *http.Request) {
++	userID, ok := authcontext.UserID(r.Context())
++	if !ok {
++		writeError(w, http.StatusUnauthorized, "unauthorized")
++		return
++	}
++	affected, err := h.service.MarkAllRead(r.Context(), userID)
++	if err != nil {
++		handleServiceError(w, err)
++		return
++	}
++	writeJSON(w, http.StatusOK, notificationdto.MarkAllResponse{MarkedCount: affected})
++}
++
++func parseFilter(r *http.Request) (notificationmodel.Filter, error) {
++	filter := notificationmodel.Filter{Limit: defaultPageLimit}
++	query := r.URL.Query()
++
++	if raw := query.Get("unread_only"); raw != "" {
++		value, err := strconv.ParseBool(raw)
++		if err != nil {
++			return notificationmodel.Filter{}, errors.New("unread_only must be true or false")
++		}
++		filter.UnreadOnly = value
++	}
++	if raw := query.Get("limit"); raw != "" {
++		value, err := strconv.ParseInt(raw, 10, 32)
++		if err != nil {
++			return notificationmodel.Filter{}, errors.New("limit must be an integer")
++		}
++		filter.Limit = int32(value)
++	}
++	if raw := query.Get("offset"); raw != "" {
++		value, err := strconv.ParseInt(raw, 10, 32)
++		if err != nil {
++			return notificationmodel.Filter{}, errors.New("offset must be an integer")
++		}
++		filter.Offset = int32(value)
++	}
++	return filter, nil
++}
++
++func handleServiceError(w http.ResponseWriter, err error) {
++	switch {
++	case errors.Is(err, notificationservice.ErrValidation):
++		writeError(w, http.StatusBadRequest, err.Error())
++	case errors.Is(err, notificationservice.ErrNotFound):
++		writeError(w, http.StatusNotFound, "notification not found")
++	default:
++		log.Printf("notification handler: %v", err)
++		writeError(w, http.StatusInternalServerError, "internal server error")
++	}
++}
++
++func writeError(w http.ResponseWriter, status int, message string) {
++	writeJSON(w, status, notificationdto.ErrorResponse{Error: message})
++}
++
++func writeJSON(w http.ResponseWriter, status int, value any) {
++	w.Header().Set("Content-Type", "application/json")
++	w.WriteHeader(status)
++	if err := json.NewEncoder(w).Encode(value); err != nil {
++		log.Printf("encode notification response: %v", err)
++	}
++}
+diff --git a/internal/notification/handler/handler_test.go b/internal/notification/handler/handler_test.go
+new file mode 100644
+index 0000000..c1fc028
+--- /dev/null
++++ b/internal/notification/handler/handler_test.go
+@@ -0,0 +1,182 @@
++package handler
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++	"time"
++
++	"github.com/go-chi/chi/v5"
++	"github.com/google/uuid"
++
++	authcontext "github.com/sweetlife999/chain-of-trades-avito/internal/auth/authcontext"
++	notificationdto "github.com/sweetlife999/chain-of-trades-avito/internal/notification/dto"
++	notificationmodel "github.com/sweetlife999/chain-of-trades-avito/internal/notification/model"
++	notificationservice "github.com/sweetlife999/chain-of-trades-avito/internal/notification/service"
++)
++
++type fakeService struct {
++	page         notificationmodel.Page
++	listErr      error
++	markReadErr  error
++	markAllCount int64
++	markAllErr   error
++	lastUserID   uuid.UUID
++	lastFilter   notificationmodel.Filter
++	lastMarkedID uuid.UUID
++}
++
++func (f *fakeService) List(
++	_ context.Context,
++	userID uuid.UUID,
++	filter notificationmodel.Filter,
++) (notificationmodel.Page, error) {
++	f.lastUserID = userID
++	f.lastFilter = filter
++	return f.page, f.listErr
++}
++
++func (f *fakeService) MarkRead(
++	_ context.Context,
++	userID uuid.UUID,
++	notificationID uuid.UUID,
++) error {
++	f.lastUserID = userID
++	f.lastMarkedID = notificationID
++	return f.markReadErr
++}
++
++func (f *fakeService) MarkAllRead(_ context.Context, userID uuid.UUID) (int64, error) {
++	f.lastUserID = userID
++	return f.markAllCount, f.markAllErr
++}
++
++func notificationRouter(service Service, userID *uuid.UUID) http.Handler {
++	router := chi.NewRouter()
++	auth := func(next http.Handler) http.Handler {
++		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			if userID != nil {
++				r = r.WithContext(authcontext.WithUserID(r.Context(), *userID))
++			}
++			next.ServeHTTP(w, r)
++		})
++	}
++	New(service).RegisterRoutes(router, auth)
++	return router
++}
++
++func TestListNotifications(t *testing.T) {
++	t.Parallel()
++
++	userID := uuid.New()
++	notificationID := uuid.New()
++	exchangeID := uuid.New()
++	createdAt := time.Now().UTC()
++	service := &fakeService{page: notificationmodel.Page{
++		Notifications: []notificationmodel.Notification{{
++			ID: notificationID, ExchangeID: exchangeID, Kind: "exchange_proposed",
++			GivesItemTitle: "Кофе", ReceivesItemTitle: "Чай", CreatedAt: createdAt,
++		}},
++		UnreadCount: 1,
++		Limit:       10,
++		Offset:      20,
++	}}
++
++	request := httptest.NewRequest(
++		http.MethodGet,
++		"/notifications?unread_only=true&limit=10&offset=20",
++		nil,
++	)
++	response := httptest.NewRecorder()
++	notificationRouter(service, &userID).ServeHTTP(response, request)
++
++	if response.Code != http.StatusOK {
++		t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
++	}
++	if service.lastUserID != userID || service.lastFilter != (notificationmodel.Filter{
++		UnreadOnly: true, Limit: 10, Offset: 20,
++	}) {
++		t.Fatalf("user = %v, filter = %+v", service.lastUserID, service.lastFilter)
++	}
++	var body notificationdto.PageResponse
++	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
++		t.Fatalf("decode response: %v", err)
++	}
++	if body.UnreadCount != 1 || len(body.Notifications) != 1 || body.Notifications[0].ID != notificationID.String() {
++		t.Fatalf("body = %+v", body)
++	}
++}
++
++func TestMarkNotificationRead(t *testing.T) {
++	t.Parallel()
++
++	userID := uuid.New()
++	notificationID := uuid.New()
++	service := &fakeService{}
++	request := httptest.NewRequest(
++		http.MethodPost,
++		"/notifications/"+notificationID.String()+"/read",
++		nil,
++	)
++	response := httptest.NewRecorder()
++	notificationRouter(service, &userID).ServeHTTP(response, request)
++
++	if response.Code != http.StatusNoContent {
++		t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
++	}
++	if service.lastUserID != userID || service.lastMarkedID != notificationID {
++		t.Fatalf("user = %v, notification = %v", service.lastUserID, service.lastMarkedID)
++	}
++}
++
++func TestMarkAllNotificationsRead(t *testing.T) {
++	t.Parallel()
++
++	userID := uuid.New()
++	service := &fakeService{markAllCount: 3}
++	request := httptest.NewRequest(http.MethodPost, "/notifications/read-all", nil)
++	response := httptest.NewRecorder()
++	notificationRouter(service, &userID).ServeHTTP(response, request)
++
++	if response.Code != http.StatusOK || response.Body.String() != "{\"marked_count\":3}\n" {
++		t.Fatalf("status = %d, body = %q", response.Code, response.Body.String())
++	}
++}
++
++func TestNotificationHandlerErrors(t *testing.T) {
++	t.Parallel()
++
++	userID := uuid.New()
++	tests := []struct {
++		name       string
++		path       string
++		service    *fakeService
++		userID     *uuid.UUID
++		wantStatus int
++	}{
++		{name: "unauthorized", path: "/notifications", service: &fakeService{}, wantStatus: http.StatusUnauthorized},
++		{name: "bad query", path: "/notifications?limit=none", service: &fakeService{}, userID: &userID, wantStatus: http.StatusBadRequest},
++		{name: "invalid id", path: "/notifications/nope/read", service: &fakeService{}, userID: &userID, wantStatus: http.StatusBadRequest},
++		{name: "not found", path: "/notifications/" + uuid.NewString() + "/read", service: &fakeService{markReadErr: notificationservice.ErrNotFound}, userID: &userID, wantStatus: http.StatusNotFound},
++		{name: "internal", path: "/notifications", service: &fakeService{listErr: errors.New("database unavailable")}, userID: &userID, wantStatus: http.StatusInternalServerError},
++	}
++
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			t.Parallel()
++			method := http.MethodGet
++			if test.name == "invalid id" || test.name == "not found" {
++				method = http.MethodPost
++			}
++			request := httptest.NewRequest(method, test.path, nil)
++			response := httptest.NewRecorder()
++			notificationRouter(test.service, test.userID).ServeHTTP(response, request)
++			if response.Code != test.wantStatus {
++				t.Fatalf("status = %d, want %d; body = %s", response.Code, test.wantStatus, response.Body.String())
++			}
++		})
++	}
++}
+diff --git a/internal/notification/model/notification.go b/internal/notification/model/notification.go
+new file mode 100644
+index 0000000..3db3751
+--- /dev/null
++++ b/internal/notification/model/notification.go
+@@ -0,0 +1,39 @@
++package model
++
++import (
++	"time"
++
++	"github.com/google/uuid"
++)
++
++type Actor struct {
++	ID       uuid.UUID
++	Nickname string
++	PhotoURL *string
++}
++
++type Notification struct {
++	ID                uuid.UUID
++	ExchangeID        uuid.UUID
++	MessageID         *uuid.UUID
++	Kind              string
++	Actor             *Actor
++	ExchangeStatus    string
++	GivesItemTitle    string
++	ReceivesItemTitle string
++	ReadAt            *time.Time
++	CreatedAt         time.Time
++}
++
++type Filter struct {
++	UnreadOnly bool
++	Limit      int32
++	Offset     int32
++}
++
++type Page struct {
++	Notifications []Notification
++	UnreadCount   int64
++	Limit         int32
++	Offset        int32
++}
+diff --git a/internal/notification/repository/repository.go b/internal/notification/repository/repository.go
+new file mode 100644
+index 0000000..73a3e4a
+--- /dev/null
++++ b/internal/notification/repository/repository.go
+@@ -0,0 +1,129 @@
++package repository
++
++import (
++	"context"
++	"fmt"
++	"time"
++
++	"github.com/google/uuid"
++	"github.com/jackc/pgx/v5/pgtype"
++
++	db "github.com/sweetlife999/chain-of-trades-avito/internal/db"
++	notificationmodel "github.com/sweetlife999/chain-of-trades-avito/internal/notification/model"
++)
++
++type Queries interface {
++	ListNotifications(context.Context, db.ListNotificationsParams) ([]db.ListNotificationsRow, error)
++	CountUnreadNotifications(context.Context, pgtype.UUID) (int64, error)
++	MarkNotificationRead(context.Context, db.MarkNotificationReadParams) (int64, error)
++	MarkAllNotificationsRead(context.Context, pgtype.UUID) (int64, error)
++}
++
++type Repository struct {
++	queries Queries
++}
++
++func New(queries Queries) *Repository {
++	return &Repository{queries: queries}
++}
++
++func (r *Repository) List(
++	ctx context.Context,
++	userID uuid.UUID,
++	filter notificationmodel.Filter,
++) ([]notificationmodel.Notification, error) {
++	rows, err := r.queries.ListNotifications(ctx, db.ListNotificationsParams{
++		UserID:     pgUUID(userID),
++		UnreadOnly: filter.UnreadOnly,
++		PageOffset: filter.Offset,
++		PageLimit:  filter.Limit,
++	})
++	if err != nil {
++		return nil, fmt.Errorf("list notifications: %w", err)
++	}
++
++	notifications := make([]notificationmodel.Notification, len(rows))
++	for index, row := range rows {
++		notifications[index] = fromRow(row)
++	}
++
++	return notifications, nil
++}
++
++func (r *Repository) CountUnread(ctx context.Context, userID uuid.UUID) (int64, error) {
++	count, err := r.queries.CountUnreadNotifications(ctx, pgUUID(userID))
++	if err != nil {
++		return 0, fmt.Errorf("count unread notifications: %w", err)
++	}
++	return count, nil
++}
++
++func (r *Repository) MarkRead(
++	ctx context.Context,
++	userID uuid.UUID,
++	notificationID uuid.UUID,
++) (bool, error) {
++	affected, err := r.queries.MarkNotificationRead(ctx, db.MarkNotificationReadParams{
++		NotificationID: pgUUID(notificationID),
++		UserID:         pgUUID(userID),
++	})
++	if err != nil {
++		return false, fmt.Errorf("mark notification read: %w", err)
++	}
++	return affected == 1, nil
++}
++
++func (r *Repository) MarkAllRead(ctx context.Context, userID uuid.UUID) (int64, error) {
++	affected, err := r.queries.MarkAllNotificationsRead(ctx, pgUUID(userID))
++	if err != nil {
++		return 0, fmt.Errorf("mark all notifications read: %w", err)
++	}
++	return affected, nil
++}
++
++func fromRow(row db.ListNotificationsRow) notificationmodel.Notification {
++	notification := notificationmodel.Notification{
++		ID:                uuid.UUID(row.ID.Bytes),
++		ExchangeID:        uuid.UUID(row.ChainID.Bytes),
++		Kind:              row.Kind,
++		ExchangeStatus:    string(row.ExchangeStatus),
++		GivesItemTitle:    row.GivesItemTitle,
++		ReceivesItemTitle: row.ReceivesItemTitle,
++		ReadAt:            optionalTime(row.ReadAt),
++		CreatedAt:         row.CreatedAt.Time,
++	}
++
++	if row.MessageID.Valid {
++		messageID := uuid.UUID(row.MessageID.Bytes)
++		notification.MessageID = &messageID
++	}
++	if row.AuthorID.Valid {
++		notification.Actor = &notificationmodel.Actor{
++			ID:       uuid.UUID(row.AuthorID.Bytes),
++			Nickname: row.AuthorNickname.String,
++			PhotoURL: optionalText(row.AuthorPhotoUrl),
++		}
++	}
++
++	return notification
++}
++
++func pgUUID(id uuid.UUID) pgtype.UUID {
++	return pgtype.UUID{Bytes: [16]byte(id), Valid: true}
++}
++
++func optionalText(value pgtype.Text) *string {
++	if !value.Valid {
++		return nil
++	}
++	text := value.String
++	return &text
++}
++
++func optionalTime(value pgtype.Timestamptz) *time.Time {
++	if !value.Valid {
++		return nil
++	}
++	timestamp := value.Time
++	return &timestamp
++}
+diff --git a/internal/notification/service/service.go b/internal/notification/service/service.go
+new file mode 100644
+index 0000000..eedab9b
+--- /dev/null
++++ b/internal/notification/service/service.go
+@@ -0,0 +1,100 @@
++package service
++
++import (
++	"context"
++	"errors"
++	"fmt"
++
++	"github.com/google/uuid"
++
++	notificationmodel "github.com/sweetlife999/chain-of-trades-avito/internal/notification/model"
++)
++
++const maxPageLimit int32 = 100
++
++var (
++	ErrValidation = errors.New("validation error")
++	ErrNotFound   = errors.New("notification not found")
++)
++
++type Repository interface {
++	List(context.Context, uuid.UUID, notificationmodel.Filter) ([]notificationmodel.Notification, error)
++	CountUnread(context.Context, uuid.UUID) (int64, error)
++	MarkRead(context.Context, uuid.UUID, uuid.UUID) (bool, error)
++	MarkAllRead(context.Context, uuid.UUID) (int64, error)
++}
++
++type Service struct {
++	repository Repository
++}
++
++func New(repository Repository) *Service {
++	return &Service{repository: repository}
++}
++
++func (s *Service) List(
++	ctx context.Context,
++	userID uuid.UUID,
++	filter notificationmodel.Filter,
++) (notificationmodel.Page, error) {
++	if userID == uuid.Nil {
++		return notificationmodel.Page{}, fmt.Errorf("%w: user id is required", ErrValidation)
++	}
++	if filter.Limit < 1 || filter.Limit > maxPageLimit {
++		return notificationmodel.Page{}, fmt.Errorf(
++			"%w: limit must be between 1 and %d",
++			ErrValidation,
++			maxPageLimit,
++		)
++	}
++	if filter.Offset < 0 {
++		return notificationmodel.Page{}, fmt.Errorf("%w: offset must not be negative", ErrValidation)
++	}
++
++	notifications, err := s.repository.List(ctx, userID, filter)
++	if err != nil {
++		return notificationmodel.Page{}, fmt.Errorf("list notifications: %w", err)
++	}
++	unreadCount, err := s.repository.CountUnread(ctx, userID)
++	if err != nil {
++		return notificationmodel.Page{}, fmt.Errorf("count unread notifications: %w", err)
++	}
++
++	return notificationmodel.Page{
++		Notifications: notifications,
++		UnreadCount:   unreadCount,
++		Limit:         filter.Limit,
++		Offset:        filter.Offset,
++	}, nil
++}
++
++func (s *Service) MarkRead(
++	ctx context.Context,
++	userID uuid.UUID,
++	notificationID uuid.UUID,
++) error {
++	if userID == uuid.Nil || notificationID == uuid.Nil {
++		return fmt.Errorf("%w: ids are required", ErrValidation)
++	}
++
++	found, err := s.repository.MarkRead(ctx, userID, notificationID)
++	if err != nil {
++		return fmt.Errorf("mark notification read: %w", err)
++	}
++	if !found {
++		return ErrNotFound
++	}
++	return nil
++}
++
++func (s *Service) MarkAllRead(ctx context.Context, userID uuid.UUID) (int64, error) {
++	if userID == uuid.Nil {
++		return 0, fmt.Errorf("%w: user id is required", ErrValidation)
++	}
++
++	affected, err := s.repository.MarkAllRead(ctx, userID)
++	if err != nil {
++		return 0, fmt.Errorf("mark all notifications read: %w", err)
++	}
++	return affected, nil
++}
+diff --git a/internal/notification/service/service_test.go b/internal/notification/service/service_test.go
+new file mode 100644
+index 0000000..9ea818f
+--- /dev/null
++++ b/internal/notification/service/service_test.go
+@@ -0,0 +1,130 @@
++package service
++
++import (
++	"context"
++	"errors"
++	"testing"
++
++	"github.com/google/uuid"
++
++	notificationmodel "github.com/sweetlife999/chain-of-trades-avito/internal/notification/model"
++)
++
++type fakeRepository struct {
++	list          []notificationmodel.Notification
++	unreadCount   int64
++	markReadFound bool
++	markAllCount  int64
++	err           error
++	lastFilter    notificationmodel.Filter
++}
++
++func (f *fakeRepository) List(
++	_ context.Context,
++	_ uuid.UUID,
++	filter notificationmodel.Filter,
++) ([]notificationmodel.Notification, error) {
++	f.lastFilter = filter
++	return f.list, f.err
++}
++
++func (f *fakeRepository) CountUnread(context.Context, uuid.UUID) (int64, error) {
++	return f.unreadCount, f.err
++}
++
++func (f *fakeRepository) MarkRead(context.Context, uuid.UUID, uuid.UUID) (bool, error) {
++	return f.markReadFound, f.err
++}
++
++func (f *fakeRepository) MarkAllRead(context.Context, uuid.UUID) (int64, error) {
++	return f.markAllCount, f.err
++}
++
++func TestListReturnsPageAndUnreadCount(t *testing.T) {
++	t.Parallel()
++
++	want := []notificationmodel.Notification{{ID: uuid.New(), Kind: "exchange_proposed"}}
++	repository := &fakeRepository{list: want, unreadCount: 7}
++	filter := notificationmodel.Filter{UnreadOnly: true, Limit: 25, Offset: 50}
++
++	page, err := New(repository).List(context.Background(), uuid.New(), filter)
++	if err != nil {
++		t.Fatalf("List() error = %v", err)
++	}
++	if len(page.Notifications) != 1 || page.Notifications[0].ID != want[0].ID {
++		t.Fatalf("List() notifications = %+v, want %+v", page.Notifications, want)
++	}
++	if page.UnreadCount != 7 || page.Limit != 25 || page.Offset != 50 {
++		t.Fatalf("List() page = %+v", page)
++	}
++	if repository.lastFilter != filter {
++		t.Fatalf("List() filter = %+v, want %+v", repository.lastFilter, filter)
++	}
++}
++
++func TestListValidatesPagination(t *testing.T) {
++	t.Parallel()
++
++	tests := []struct {
++		name   string
++		userID uuid.UUID
++		filter notificationmodel.Filter
++	}{
++		{name: "empty user", filter: notificationmodel.Filter{Limit: 50}},
++		{name: "zero limit", userID: uuid.New()},
++		{name: "too large limit", userID: uuid.New(), filter: notificationmodel.Filter{Limit: 101}},
++		{name: "negative offset", userID: uuid.New(), filter: notificationmodel.Filter{Limit: 50, Offset: -1}},
++	}
++
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			t.Parallel()
++			_, err := New(&fakeRepository{}).List(context.Background(), test.userID, test.filter)
++			if !errors.Is(err, ErrValidation) {
++				t.Fatalf("List() error = %v, want %v", err, ErrValidation)
++			}
++		})
++	}
++}
++
++func TestMarkReadRequiresOwnedNotification(t *testing.T) {
++	t.Parallel()
++
++	service := New(&fakeRepository{markReadFound: false})
++	err := service.MarkRead(context.Background(), uuid.New(), uuid.New())
++	if !errors.Is(err, ErrNotFound) {
++		t.Fatalf("MarkRead() error = %v, want %v", err, ErrNotFound)
++	}
++
++	service = New(&fakeRepository{markReadFound: true})
++	if err := service.MarkRead(context.Background(), uuid.New(), uuid.New()); err != nil {
++		t.Fatalf("MarkRead() error = %v", err)
++	}
++}
++
++func TestMarkAllReadReturnsAffectedCount(t *testing.T) {
++	t.Parallel()
++
++	count, err := New(&fakeRepository{markAllCount: 4}).MarkAllRead(context.Background(), uuid.New())
++	if err != nil {
++		t.Fatalf("MarkAllRead() error = %v", err)
++	}
++	if count != 4 {
++		t.Fatalf("MarkAllRead() count = %d, want 4", count)
++	}
++}
++
++func TestRepositoryErrorsAreWrapped(t *testing.T) {
++	t.Parallel()
++
++	databaseErr := errors.New("database unavailable")
++	service := New(&fakeRepository{err: databaseErr})
++	_, err := service.List(
++		context.Background(),
++		uuid.New(),
++		notificationmodel.Filter{Limit: 50},
++	)
++	if !errors.Is(err, databaseErr) {
++		t.Fatalf("List() error = %v, want wrapped %v", err, databaseErr)
++	}
++}

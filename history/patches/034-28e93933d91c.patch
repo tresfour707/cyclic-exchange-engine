@@ -1,0 +1,956 @@
+From 28e93933d91ca7bd778573aa212c757e8d896cf5 Mon Sep 17 00:00:00 2001
+From: tresfour707 <businessqq34@outlook.com>
+Date: Sun, 9 Aug 2026 20:07:57 +0300
+Subject: [PATCH] feat(admin): add exchange delivery completion
+
+
+diff --git a/docs/swagger/docs.go b/docs/swagger/docs.go
+index 8a97ddb..9a01dc6 100644
+--- a/docs/swagger/docs.go
++++ b/docs/swagger/docs.go
+@@ -205,6 +205,70 @@ const docTemplate = `{
+                 }
+             }
+         },
++        "/admin/exchanges/{id}/mark-delivered": {
++            "post": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Переводит обмен из delivering в delivered после доставки всех вещей в ПВЗ. После этого участники могут подтвердить получение. Повторный запрос для delivered безопасен.",
++                "tags": [
++                    "admin"
++                ],
++                "summary": "Завершить доставку обмена",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID обмена",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    }
++                ],
++                "responses": {
++                    "204": {
++                        "description": "Обмен переведён к получению"
++                    },
++                    "400": {
++                        "description": "ID не является UUID",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse"
++                        }
++                    },
++                    "401": {
++                        "description": "Пользователь не авторизован",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse"
++                        }
++                    },
++                    "403": {
++                        "description": "Недостаточно прав",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse"
++                        }
++                    },
++                    "404": {
++                        "description": "Обмен не найден",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse"
++                        }
++                    },
++                    "409": {
++                        "description": "Обмен не доставляется или не все вещи находятся в ПВЗ",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse"
++                        }
++                    }
++                }
++            }
++        },
+         "/admin/pickup-points": {
+             "get": {
+                 "security": [
+diff --git a/docs/swagger/swagger.json b/docs/swagger/swagger.json
+index e3c8177..668f9c1 100644
+--- a/docs/swagger/swagger.json
++++ b/docs/swagger/swagger.json
+@@ -198,6 +198,70 @@
+                 }
+             }
+         },
++        "/admin/exchanges/{id}/mark-delivered": {
++            "post": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Переводит обмен из delivering в delivered после доставки всех вещей в ПВЗ. После этого участники могут подтвердить получение. Повторный запрос для delivered безопасен.",
++                "tags": [
++                    "admin"
++                ],
++                "summary": "Завершить доставку обмена",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID обмена",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    }
++                ],
++                "responses": {
++                    "204": {
++                        "description": "Обмен переведён к получению"
++                    },
++                    "400": {
++                        "description": "ID не является UUID",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse"
++                        }
++                    },
++                    "401": {
++                        "description": "Пользователь не авторизован",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse"
++                        }
++                    },
++                    "403": {
++                        "description": "Недостаточно прав",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse"
++                        }
++                    },
++                    "404": {
++                        "description": "Обмен не найден",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse"
++                        }
++                    },
++                    "409": {
++                        "description": "Обмен не доставляется или не все вещи находятся в ПВЗ",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse"
++                        }
++                    }
++                }
++            }
++        },
+         "/admin/pickup-points": {
+             "get": {
+                 "security": [
+diff --git a/docs/swagger/swagger.yaml b/docs/swagger/swagger.yaml
+index 806cb8c..b76837b 100644
+--- a/docs/swagger/swagger.yaml
++++ b/docs/swagger/swagger.yaml
+@@ -765,6 +765,49 @@ paths:
+       summary: Принудительно отменить обмен
+       tags:
+       - admin
++  /admin/exchanges/{id}/mark-delivered:
++    post:
++      description: Переводит обмен из delivering в delivered после доставки всех вещей
++        в ПВЗ. После этого участники могут подтвердить получение. Повторный запрос
++        для delivered безопасен.
++      parameters:
++      - description: UUID обмена
++        in: path
++        name: id
++        required: true
++        type: string
++      responses:
++        "204":
++          description: Обмен переведён к получению
++        "400":
++          description: ID не является UUID
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse'
++        "401":
++          description: Пользователь не авторизован
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse'
++        "403":
++          description: Недостаточно прав
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse'
++        "404":
++          description: Обмен не найден
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse'
++        "409":
++          description: Обмен не доставляется или не все вещи находятся в ПВЗ
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse'
++        "500":
++          description: Внутренняя ошибка
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse'
++      security:
++      - CookieAuth: []
++      summary: Завершить доставку обмена
++      tags:
++      - admin
+   /admin/pickup-points:
+     get:
+       description: |-
+diff --git a/internal/adminaudit/model/model.go b/internal/adminaudit/model/model.go
+index 56c8cb7..ad2c1fb 100644
+--- a/internal/adminaudit/model/model.go
++++ b/internal/adminaudit/model/model.go
+@@ -15,12 +15,13 @@ const (
+ 	ActionUserBlocked          = "user_blocked"
+ 	ActionUserUnblocked        = "user_unblocked"
+ 	ActionExchangeCancelled    = "exchange_cancelled"
++	ActionExchangeDelivered    = "exchange_delivered"
+ )
+ 
+ var Actions = []string{
+ 	ActionReportAssigned, ActionReportResolved, ActionReportRejected,
+ 	ActionReportMessagesViewed, ActionUserBlocked, ActionUserUnblocked,
+-	ActionExchangeCancelled,
++	ActionExchangeCancelled, ActionExchangeDelivered,
+ }
+ 
+ type UserBlockState struct {
+diff --git a/internal/db/exchange_decision.sql.go b/internal/db/exchange_decision.sql.go
+index 72ebd87..6f2cade 100644
+--- a/internal/db/exchange_decision.sql.go
++++ b/internal/db/exchange_decision.sql.go
+@@ -267,6 +267,31 @@ func (q *Queries) LockExchangeParticipant(ctx context.Context, arg LockExchangeP
+ 	return i, err
+ }
+ 
++const markExchangeDelivered = `-- name: MarkExchangeDelivered :execrows
++UPDATE chains
++SET status = 'delivered'
++WHERE chains.id = $1
++  AND chains.status = 'delivering'
++  AND NOT EXISTS (
++      SELECT 1
++      FROM chain_participants AS participant
++      JOIN items AS item ON item.id = participant.gives_item_id
++      WHERE participant.chain_id = $1
++        AND item.pickup_point_id IS NULL
++  )
++`
++
++// Администратор завершает физическую доставку всей цепочки одной командой. Проверка
++// пунктов продублирована намеренно: status = 'delivering' уже означает, что все вещи
++// сданы, но это условие не даст некорректным старым данным перейти к получению.
++func (q *Queries) MarkExchangeDelivered(ctx context.Context, exchangeID pgtype.UUID) (int64, error) {
++	result, err := q.db.Exec(ctx, markExchangeDelivered, exchangeID)
++	if err != nil {
++		return 0, err
++	}
++	return result.RowsAffected(), nil
++}
++
+ const promoteExchangeToDelivering = `-- name: PromoteExchangeToDelivering :execrows
+ UPDATE chains
+ SET status = 'delivering'
+diff --git a/internal/db/models.go b/internal/db/models.go
+index e3a9afe..7a8d8fe 100644
+--- a/internal/db/models.go
++++ b/internal/db/models.go
+@@ -21,6 +21,7 @@ const (
+ 	AdminAuditActionUserBlocked          AdminAuditAction = "user_blocked"
+ 	AdminAuditActionUserUnblocked        AdminAuditAction = "user_unblocked"
+ 	AdminAuditActionExchangeCancelled    AdminAuditAction = "exchange_cancelled"
++	AdminAuditActionExchangeDelivered    AdminAuditAction = "exchange_delivered"
+ )
+ 
+ func (e *AdminAuditAction) Scan(src interface{}) error {
+diff --git a/internal/exchange/handler/admin_test.go b/internal/exchange/handler/admin_test.go
+index 540f44f..c521e5c 100644
+--- a/internal/exchange/handler/admin_test.go
++++ b/internal/exchange/handler/admin_test.go
+@@ -65,6 +65,57 @@ func TestAdminCancelExchangeErrorStatuses(t *testing.T) {
+ 	}
+ }
+ 
++func TestAdminMarksExchangeDelivered(t *testing.T) {
++	t.Parallel()
++
++	exchangeID := uuid.New()
++	service := &fakeService{adminDeliver: func(_ context.Context, actualID, adminID uuid.UUID) error {
++		if actualID != exchangeID {
++			t.Fatalf("MarkDeliveredByAdmin() exchange ID = %s, want %s", actualID, exchangeID)
++		}
++		if adminID == uuid.Nil {
++			t.Fatal("MarkDeliveredByAdmin() admin ID is empty")
++		}
++		return nil
++	}}
++
++	response := performAdminRequest(service, "/exchanges/"+exchangeID.String()+"/mark-delivered")
++	if response.Code != http.StatusNoContent {
++		t.Fatalf("status = %d, want %d; body = %s", response.Code, http.StatusNoContent, response.Body.String())
++	}
++}
++
++func TestAdminMarkDeliveredErrorStatuses(t *testing.T) {
++	t.Parallel()
++
++	tests := []struct {
++		name       string
++		pathID     string
++		serviceErr error
++		wantStatus int
++	}{
++		{name: "invalid UUID", pathID: "not-a-uuid", wantStatus: http.StatusBadRequest},
++		{name: "not found", pathID: uuid.New().String(), serviceErr: exchangeservice.ErrNotFound, wantStatus: http.StatusNotFound},
++		{name: "conflict", pathID: uuid.New().String(), serviceErr: exchangeservice.ErrConflict, wantStatus: http.StatusConflict},
++		{name: "internal", pathID: uuid.New().String(), serviceErr: errors.New("database unavailable"), wantStatus: http.StatusInternalServerError},
++	}
++
++	for _, test := range tests {
++		test := test
++		t.Run(test.name, func(t *testing.T) {
++			t.Parallel()
++
++			service := &fakeService{adminDeliver: func(context.Context, uuid.UUID, uuid.UUID) error {
++				return test.serviceErr
++			}}
++			response := performAdminRequest(service, "/exchanges/"+test.pathID+"/mark-delivered")
++			if response.Code != test.wantStatus {
++				t.Fatalf("status = %d, want %d; body = %s", response.Code, test.wantStatus, response.Body.String())
++			}
++		})
++	}
++}
++
+ func performAdminRequest(service Service, path string) *httptest.ResponseRecorder {
+ 	router := chi.NewRouter()
+ 	New(service).RegisterAdminRoutes(router)
+diff --git a/internal/exchange/handler/decision_integration_test.go b/internal/exchange/handler/decision_integration_test.go
+index 2d9c123..3cad125 100644
+--- a/internal/exchange/handler/decision_integration_test.go
++++ b/internal/exchange/handler/decision_integration_test.go
+@@ -200,7 +200,7 @@ func TestExchangeDecisionsIntegration(t *testing.T) {
+ 	}
+ 
+ 	// Подтвердить получение можно только после того, как пункты выдали вещи.
+-	deliverExchange(ctx, t, pool, confirmedExchangeID)
++	deliverExchange(ctx, t, pool, service, confirmedExchangeID, users[0])
+ 
+ 	for index := 0; index < len(participants)-1; index++ {
+ 		if err := service.CompleteParticipation(ctx, confirmedExchangeID, participants[index].UserID); err != nil {
+diff --git a/internal/exchange/handler/delivery_integration_test.go b/internal/exchange/handler/delivery_integration_test.go
+index 304ade9..3ca8d22 100644
+--- a/internal/exchange/handler/delivery_integration_test.go
++++ b/internal/exchange/handler/delivery_integration_test.go
+@@ -18,8 +18,7 @@ import (
+ 
+ // TestExchangeDeliveryIntegration гоняет узел доставки на живой БД: вещи уезжают в пункт,
+ // последняя сдача уводит обмен в delivering, «Товар получен» до выдачи не проходит, а после
+-// завершения пункт с вещей снимается. Перевод delivering -> delivered делает администратор,
+-// его ручка живёт вне этой задачи и здесь заменена запросом.
++// завершения пункт с вещей снимается. Перевод delivering -> delivered выполняет администратор.
+ func TestExchangeDeliveryIntegration(t *testing.T) {
+ 	databaseURL := os.Getenv("DATABASE_URL")
+ 	if databaseURL == "" {
+@@ -74,13 +73,11 @@ func TestExchangeDeliveryIntegration(t *testing.T) {
+ 		t.Fatalf("complete before delivery error = %v, want ErrConflict", err)
+ 	}
+ 
+-	if _, err := pool.Exec(
+-		ctx,
+-		"UPDATE chains SET status = 'delivered' WHERE id = $1",
+-		exchangeID,
+-	); err != nil {
++	if err := service.MarkDeliveredByAdmin(ctx, exchangeID, users[0]); err != nil {
+ 		t.Fatalf("mark exchange delivered: %v", err)
+ 	}
++	assertChainStatus(t, ctx, pool, exchangeID, "delivered")
++	assertThreadTail(t, ctx, repository, exchangeID, "exchange_delivering", "exchange_delivered")
+ 
+ 	for index, userID := range users[:2] {
+ 		if err := service.CompleteParticipation(ctx, exchangeID, userID); err != nil {
+diff --git a/internal/exchange/handler/handler.go b/internal/exchange/handler/handler.go
+index 6b7fb16..4b7c936 100644
+--- a/internal/exchange/handler/handler.go
++++ b/internal/exchange/handler/handler.go
+@@ -24,6 +24,7 @@ type Service interface {
+ 	ConfirmParticipation(context.Context, uuid.UUID, uuid.UUID) error
+ 	DeclineParticipation(context.Context, uuid.UUID, uuid.UUID) error
+ 	CancelByAdmin(context.Context, uuid.UUID, uuid.UUID) error
++	MarkDeliveredByAdmin(context.Context, uuid.UUID, uuid.UUID) error
+ 	CompleteParticipation(context.Context, uuid.UUID, uuid.UUID) error
+ 	PostMessage(context.Context, uuid.UUID, uuid.UUID, string) (exchangemodel.Message, error)
+ 	ListMessages(context.Context, uuid.UUID, uuid.UUID) ([]exchangemodel.Message, error)
+@@ -53,6 +54,39 @@ func (h *Handler) RegisterRoutes(router chi.Router, requireAuth func(http.Handle
+ // middleware аутентификации и проверки роли администратора.
+ func (h *Handler) RegisterAdminRoutes(router chi.Router) {
+ 	router.Post("/exchanges/{id}/cancel", h.cancelByAdmin)
++	router.Post("/exchanges/{id}/mark-delivered", h.markDeliveredByAdmin)
++}
++
++// @Summary     Завершить доставку обмена
++// @Description Переводит обмен из delivering в delivered после доставки всех вещей в ПВЗ. После этого участники могут подтвердить получение. Повторный запрос для delivered безопасен.
++// @Tags        admin
++// @Param       id path string true "UUID обмена"
++// @Success     204 "Обмен переведён к получению"
++// @Failure     400 {object} exchangedto.ErrorResponse "ID не является UUID"
++// @Failure     401 {object} exchangedto.ErrorResponse "Пользователь не авторизован"
++// @Failure     403 {object} exchangedto.ErrorResponse "Недостаточно прав"
++// @Failure     404 {object} exchangedto.ErrorResponse "Обмен не найден"
++// @Failure     409 {object} exchangedto.ErrorResponse "Обмен не доставляется или не все вещи находятся в ПВЗ"
++// @Failure     500 {object} exchangedto.ErrorResponse "Внутренняя ошибка"
++// @Security    CookieAuth
++// @Router      /admin/exchanges/{id}/mark-delivered [post]
++func (h *Handler) markDeliveredByAdmin(w http.ResponseWriter, r *http.Request) {
++	exchangeID, err := uuid.Parse(chi.URLParam(r, "id"))
++	if err != nil {
++		writeError(w, http.StatusBadRequest, "invalid exchange id")
++		return
++	}
++	adminID, ok := currentUserID(w, r)
++	if !ok {
++		return
++	}
++
++	if err := h.service.MarkDeliveredByAdmin(r.Context(), exchangeID, adminID); err != nil {
++		handleServiceError(w, err)
++		return
++	}
++
++	w.WriteHeader(http.StatusNoContent)
+ }
+ 
+ // @Summary     Принудительно отменить обмен
+diff --git a/internal/exchange/handler/handler_test.go b/internal/exchange/handler/handler_test.go
+index a861622..d554288 100644
+--- a/internal/exchange/handler/handler_test.go
++++ b/internal/exchange/handler/handler_test.go
+@@ -560,6 +560,7 @@ type fakeService struct {
+ 	listMessages func(context.Context, uuid.UUID, uuid.UUID) ([]exchangemodel.Message, error)
+ 	markRead     func(context.Context, uuid.UUID, uuid.UUID, uuid.UUID) error
+ 	adminCancel  func(context.Context, uuid.UUID, uuid.UUID) error
++	adminDeliver func(context.Context, uuid.UUID, uuid.UUID) error
+ }
+ 
+ func (f *fakeService) MarkThreadRead(
+@@ -641,6 +642,17 @@ func (f *fakeService) CancelByAdmin(ctx context.Context, exchangeID, adminID uui
+ 	return f.adminCancel(ctx, exchangeID, adminID)
+ }
+ 
++func (f *fakeService) MarkDeliveredByAdmin(
++	ctx context.Context,
++	exchangeID uuid.UUID,
++	adminID uuid.UUID,
++) error {
++	if f.adminDeliver == nil {
++		return nil
++	}
++	return f.adminDeliver(ctx, exchangeID, adminID)
++}
++
+ func (f *fakeService) CompleteParticipation(
+ 	ctx context.Context,
+ 	exchangeID uuid.UUID,
+diff --git a/internal/exchange/handler/integration_test.go b/internal/exchange/handler/integration_test.go
+index 2a62389..032527e 100644
+--- a/internal/exchange/handler/integration_test.go
++++ b/internal/exchange/handler/integration_test.go
+@@ -118,29 +118,42 @@ func createPickupPoint(ctx context.Context, t *testing.T, pool *pgxpool.Pool) uu
+ }
+ 
+ // deliverExchange доводит подтверждённый обмен до состояния, из которого участники могут
+-// подтверждать получение: вещи уезжают в пункт, а перевод «доставка -> доставлено» делает
+-// администратор. Его ручка живёт вне этой задачи, поэтому здесь она заменена запросом.
+-func deliverExchange(ctx context.Context, t *testing.T, pool *pgxpool.Pool, exchangeID uuid.UUID) {
++// подтверждать получение: владельцы сдают вещи в пункт, затем администратор завершает доставку.
++func deliverExchange(
++	ctx context.Context,
++	t *testing.T,
++	pool *pgxpool.Pool,
++	service *exchangeservice.Service,
++	exchangeID uuid.UUID,
++	adminID uuid.UUID,
++) {
+ 	t.Helper()
+ 
+ 	pointID := createPickupPoint(ctx, t, pool)
+-
+-	_, err := pool.Exec(ctx, `
+-		UPDATE items
+-		SET pickup_point_id = $2
+-		WHERE id IN (SELECT gives_item_id FROM chain_participants WHERE chain_id = $1)`,
+-		exchangeID,
+-		pointID,
+-	)
++	rows, err := pool.Query(ctx, `
++		SELECT gives_item_id, user_id
++		FROM chain_participants
++		WHERE chain_id = $1
++		ORDER BY position`, exchangeID)
+ 	if err != nil {
+-		t.Fatalf("move exchange items to pickup point: %v", err)
++		t.Fatalf("list exchange items for delivery: %v", err)
+ 	}
++	defer rows.Close()
+ 
+-	if _, err := pool.Exec(
+-		ctx,
+-		"UPDATE chains SET status = 'delivered' WHERE id = $1",
+-		exchangeID,
+-	); err != nil {
++	for rows.Next() {
++		var itemID, ownerID uuid.UUID
++		if err := rows.Scan(&itemID, &ownerID); err != nil {
++			t.Fatalf("scan exchange item for delivery: %v", err)
++		}
++		if err := service.RecordItemPickup(ctx, itemID, ownerID, pointID); err != nil {
++			t.Fatalf("move exchange item %s to pickup point: %v", itemID, err)
++		}
++	}
++	if err := rows.Err(); err != nil {
++		t.Fatalf("iterate exchange items for delivery: %v", err)
++	}
++
++	if err := service.MarkDeliveredByAdmin(ctx, exchangeID, adminID); err != nil {
+ 		t.Fatalf("mark exchange delivered: %v", err)
+ 	}
+ }
+@@ -151,6 +164,9 @@ func cleanupIntegrationData(
+ 	users []uuid.UUID,
+ 	items []uuid.UUID,
+ ) {
++	// Аудит ссылается на администратора через RESTRICT и должен уйти до пользователей.
++	_, _ = pool.Exec(ctx, "DELETE FROM admin_audit_log WHERE admin_id = ANY($1::uuid[])", users)
++
+ 	for _, userID := range users {
+ 		_, _ = pool.Exec(ctx, `
+ 			DELETE FROM chains
+diff --git a/internal/exchange/repository/admin.go b/internal/exchange/repository/admin.go
+index 01eeb0d..03ec83a 100644
+--- a/internal/exchange/repository/admin.go
++++ b/internal/exchange/repository/admin.go
+@@ -8,11 +8,86 @@ import (
+ 
+ 	"github.com/google/uuid"
+ 	"github.com/jackc/pgx/v5"
++	"github.com/jackc/pgx/v5/pgtype"
+ 
+ 	db "github.com/sweetlife999/chain-of-trades-avito/internal/db"
+ 	exchangemodel "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/model"
+ )
+ 
++// MarkDeliveredByAdmin переводит физически доставленный обмен к этапу получения.
++// Статус, системное сообщение и аудит фиксируются одной транзакцией: пользователи не
++// увидят кнопку подтверждения получения без соответствующего события в треде.
++func (r *Repository) MarkDeliveredByAdmin(
++	ctx context.Context,
++	exchangeID uuid.UUID,
++	adminID uuid.UUID,
++) error {
++	err := r.transactions.WithinTransaction(ctx, func(queries exchangeWriteQueries) error {
++		// Сохраняем общий порядок блокировок с confirm/decline/complete/cancel.
++		if err := queries.LockExchangeDecisionItems(ctx, pgUUID(exchangeID)); err != nil {
++			return fmt.Errorf("lock admin delivery items: %w", err)
++		}
++
++		exchange, err := queries.LockExchange(ctx, pgUUID(exchangeID))
++		if errors.Is(err, pgx.ErrNoRows) {
++			return ErrNotFound
++		}
++		if err != nil {
++			return fmt.Errorf("lock exchange for admin delivery: %w", err)
++		}
++
++		// Повтор доставки безопасен: не создаём второй event и audit.
++		if exchange.Status == db.ChainStatusDelivered {
++			return nil
++		}
++		if exchange.Status != db.ChainStatusDelivering {
++			return ErrConflict
++		}
++
++		updated, err := queries.MarkExchangeDelivered(ctx, pgUUID(exchangeID))
++		if err != nil {
++			return fmt.Errorf("mark exchange delivered: %w", err)
++		}
++		if updated != 1 {
++			return ErrConflict
++		}
++
++		if err := recordExchangeEvent(
++			ctx,
++			queries,
++			exchangeID,
++			pgtype.UUID{},
++			db.ChainMessageKindExchangeDelivered,
++		); err != nil {
++			return err
++		}
++
++		metadata, err := json.Marshal(map[string]string{
++			"previous_status": string(db.ChainStatusDelivering),
++			"new_status":      string(db.ChainStatusDelivered),
++		})
++		if err != nil {
++			return fmt.Errorf("encode admin delivery audit: %w", err)
++		}
++		if _, err := queries.CreateAdminAuditLog(ctx, db.CreateAdminAuditLogParams{
++			AdminID:    pgUUID(adminID),
++			Action:     db.AdminAuditActionExchangeDelivered,
++			TargetType: db.AdminAuditTargetExchange,
++			TargetID:   pgUUID(exchangeID),
++			Metadata:   metadata,
++		}); err != nil {
++			return fmt.Errorf("record admin delivery audit: %w", err)
++		}
++
++		return nil
++	})
++	if err != nil {
++		return fmt.Errorf("admin deliver exchange: %w", err)
++	}
++
++	return nil
++}
++
+ // CancelByAdmin принудительно закрывает proposed или confirmed обмен одной
+ // транзакцией. Для confirmed объявления освобождаются; пользовательские решения и
+ // счётчики не меняются, потому что отмену инициировал администратор.
+diff --git a/internal/exchange/repository/admin_test.go b/internal/exchange/repository/admin_test.go
+index f4971c8..d56892b 100644
+--- a/internal/exchange/repository/admin_test.go
++++ b/internal/exchange/repository/admin_test.go
+@@ -2,6 +2,7 @@ package repository
+ 
+ import (
+ 	"context"
++	"encoding/json"
+ 	"errors"
+ 	"testing"
+ 
+@@ -11,6 +12,128 @@ import (
+ 	db "github.com/sweetlife999/chain-of-trades-avito/internal/db"
+ )
+ 
++func TestAdminMarksExchangeDelivered(t *testing.T) {
++	t.Parallel()
++
++	queries := pendingDecisionQueries()
++	queries.chainStatus = db.ChainStatusDelivering
++	queries.delivered = 1
++	transactions := &fakeTransactionManager{queries: queries}
++	repository := newRepository(&fakeNeighborQueries{}, transactions)
++	exchangeID := uuid.New()
++	adminID := uuid.New()
++
++	if err := repository.MarkDeliveredByAdmin(context.Background(), exchangeID, adminID); err != nil {
++		t.Fatalf("MarkDeliveredByAdmin() error = %v", err)
++	}
++	if !queries.decisionItemsLocked || !queries.deliverCalled || queries.delivered != 1 || !transactions.committed {
++		t.Fatalf(
++			"locked=%v deliverCalled=%v delivered=%d committed=%v",
++			queries.decisionItemsLocked,
++			queries.deliverCalled,
++			queries.delivered,
++			transactions.committed,
++		)
++	}
++	if len(queries.systemMessages) != 1 ||
++		queries.systemMessages[0].Kind != db.ChainMessageKindExchangeDelivered ||
++		queries.systemMessages[0].AuthorID.Valid {
++		t.Fatalf("system messages = %+v, want one authorless exchange_delivered", queries.systemMessages)
++	}
++	if len(queries.adminAudit) != 1 {
++		t.Fatalf("admin audit entries = %d, want 1", len(queries.adminAudit))
++	}
++	audit := queries.adminAudit[0]
++	if uuid.UUID(audit.AdminID.Bytes) != adminID ||
++		audit.Action != db.AdminAuditActionExchangeDelivered ||
++		audit.TargetType != db.AdminAuditTargetExchange ||
++		uuid.UUID(audit.TargetID.Bytes) != exchangeID {
++		t.Fatalf("admin audit = %+v", audit)
++	}
++	var metadata map[string]string
++	if err := json.Unmarshal(audit.Metadata, &metadata); err != nil {
++		t.Fatalf("decode audit metadata: %v", err)
++	}
++	if metadata["previous_status"] != "delivering" || metadata["new_status"] != "delivered" {
++		t.Fatalf("audit metadata = %+v", metadata)
++	}
++}
++
++func TestAdminMarkDeliveredIsIdempotent(t *testing.T) {
++	t.Parallel()
++
++	queries := pendingDecisionQueries()
++	queries.chainStatus = db.ChainStatusDelivered
++	transactions := &fakeTransactionManager{queries: queries}
++	repository := newRepository(&fakeNeighborQueries{}, transactions)
++
++	if err := repository.MarkDeliveredByAdmin(context.Background(), uuid.New(), uuid.New()); err != nil {
++		t.Fatalf("MarkDeliveredByAdmin() repeated call error = %v", err)
++	}
++	if len(queries.systemMessages) != 0 || len(queries.adminAudit) != 0 {
++		t.Fatal("repeated delivery created another event or audit entry")
++	}
++	if queries.deliverCalled {
++		t.Fatal("repeated delivery executed another status update")
++	}
++	if !transactions.committed {
++		t.Fatal("idempotent admin delivery transaction was not committed")
++	}
++}
++
++func TestAdminMarkDeliveredErrors(t *testing.T) {
++	t.Parallel()
++
++	tests := []struct {
++		name    string
++		prepare func(*fakeExchangeWriteQueries)
++		want    error
++	}{
++		{
++			name: "not found",
++			prepare: func(queries *fakeExchangeWriteQueries) {
++				queries.lockExchangeErr = pgx.ErrNoRows
++			},
++			want: ErrNotFound,
++		},
++		{
++			name: "wrong status",
++			prepare: func(queries *fakeExchangeWriteQueries) {
++				queries.chainStatus = db.ChainStatusConfirmed
++			},
++			want: ErrConflict,
++		},
++		{
++			name: "incomplete pickup data",
++			prepare: func(queries *fakeExchangeWriteQueries) {
++				queries.chainStatus = db.ChainStatusDelivering
++				queries.delivered = 0
++			},
++			want: ErrConflict,
++		},
++	}
++
++	for _, test := range tests {
++		test := test
++		t.Run(test.name, func(t *testing.T) {
++			t.Parallel()
++
++			queries := pendingDecisionQueries()
++			test.prepare(queries)
++			transactions := &fakeTransactionManager{queries: queries}
++			repository := newRepository(&fakeNeighborQueries{}, transactions)
++
++			err := repository.MarkDeliveredByAdmin(context.Background(), uuid.New(), uuid.New())
++			if !errors.Is(err, test.want) {
++				t.Fatalf("MarkDeliveredByAdmin() error = %v, want %v", err, test.want)
++			}
++			if transactions.committed {
++				t.Fatal("failed admin delivery transaction was committed")
++			}
++		})
++	}
++}
++
+ func TestAdminCancelProposedExchange(t *testing.T) {
+ 	t.Parallel()
+ 
+diff --git a/internal/exchange/repository/repository_test.go b/internal/exchange/repository/repository_test.go
+index e833374..fcdeae9 100644
+--- a/internal/exchange/repository/repository_test.go
++++ b/internal/exchange/repository/repository_test.go
+@@ -339,6 +339,9 @@ type fakeExchangeWriteQueries struct {
+ 	setPickupErr                 error
+ 	promoted                     int64
+ 	promoteErr                   error
++	delivered                    int64
++	deliverErr                   error
++	deliverCalled                bool
+ 	pickupCleared                bool
+ 	clearPickupErr               error
+ 	adminAudit                   []db.CreateAdminAuditLogParams
+@@ -517,6 +520,14 @@ func (f *fakeExchangeWriteQueries) ConfirmExchange(context.Context, pgtype.UUID)
+ 	return f.confirmErr
+ }
+ 
++func (f *fakeExchangeWriteQueries) MarkExchangeDelivered(
++	context.Context,
++	pgtype.UUID,
++) (int64, error) {
++	f.deliverCalled = true
++	return f.delivered, f.deliverErr
++}
++
+ func (f *fakeExchangeWriteQueries) CancelCompetingProposedExchanges(
+ 	context.Context,
+ 	pgtype.UUID,
+diff --git a/internal/exchange/repository/transaction.go b/internal/exchange/repository/transaction.go
+index 4cbceff..9969ef3 100644
+--- a/internal/exchange/repository/transaction.go
++++ b/internal/exchange/repository/transaction.go
+@@ -30,6 +30,7 @@ type exchangeWriteQueries interface {
+ 	FindConfirmedExchangeForItem(context.Context, pgtype.UUID) (pgtype.UUID, error)
+ 	SetItemPickupPoint(context.Context, db.SetItemPickupPointParams) (int64, error)
+ 	PromoteExchangeToDelivering(context.Context, pgtype.UUID) (int64, error)
++	MarkExchangeDelivered(context.Context, pgtype.UUID) (int64, error)
+ 	CancelCompetingProposedExchanges(context.Context, pgtype.UUID) (int64, error)
+ 	CancelExchange(context.Context, pgtype.UUID) error
+ 	CreateChainSystemMessage(context.Context, db.CreateChainSystemMessageParams) error
+diff --git a/internal/exchange/service/admin_test.go b/internal/exchange/service/admin_test.go
+index 719995f..40acae1 100644
+--- a/internal/exchange/service/admin_test.go
++++ b/internal/exchange/service/admin_test.go
+@@ -71,3 +71,28 @@ func TestCancelByAdminWrapsRepositoryError(t *testing.T) {
+ 		t.Fatalf("CancelByAdmin() error = %v, want wrapped %v", err, databaseError)
+ 	}
+ }
++
++func TestMarkDeliveredByAdmin(t *testing.T) {
++	t.Parallel()
++
++	repository := &fakeRepository{}
++	exchangeID := uuid.New()
++	adminID := uuid.New()
++	if err := New(repository).MarkDeliveredByAdmin(context.Background(), exchangeID, adminID); err != nil {
++		t.Fatalf("MarkDeliveredByAdmin() error = %v", err)
++	}
++	if repository.adminDelivery.exchangeID != exchangeID || repository.adminDelivery.adminID != adminID {
++		t.Fatalf("admin delivery = %+v", repository.adminDelivery)
++	}
++}
++
++func TestMarkDeliveredByAdminWrapsRepositoryError(t *testing.T) {
++	t.Parallel()
++
++	databaseError := errors.New("database unavailable")
++	repository := &fakeRepository{adminDelivery: fakeAdminDelivery{err: databaseError}}
++	err := New(repository).MarkDeliveredByAdmin(context.Background(), uuid.New(), uuid.New())
++	if !errors.Is(err, databaseError) {
++		t.Fatalf("MarkDeliveredByAdmin() error = %v, want wrapped %v", err, databaseError)
++	}
++}
+diff --git a/internal/exchange/service/service.go b/internal/exchange/service/service.go
+index 229783b..9a4fd6c 100644
+--- a/internal/exchange/service/service.go
++++ b/internal/exchange/service/service.go
+@@ -40,6 +40,7 @@ type Repository interface {
+ 	ConfirmParticipation(context.Context, uuid.UUID, uuid.UUID) error
+ 	DeclineParticipation(context.Context, uuid.UUID, uuid.UUID) ([]exchangemodel.Node, string, error)
+ 	CancelByAdmin(context.Context, uuid.UUID, uuid.UUID) ([]exchangemodel.Node, string, error)
++	MarkDeliveredByAdmin(context.Context, uuid.UUID, uuid.UUID) error
+ 	CompleteParticipation(context.Context, uuid.UUID, uuid.UUID) error
+ 	RecordItemPickup(context.Context, uuid.UUID, uuid.UUID, uuid.UUID) error
+ 	ExchangeAccess(context.Context, uuid.UUID, uuid.UUID) (string, bool, error)
+@@ -306,6 +307,15 @@ func (s *Service) CancelByAdmin(ctx context.Context, exchangeID, adminID uuid.UU
+ 	return nil
+ }
+ 
++// MarkDeliveredByAdmin открывает участникам этап подтверждения получения.
++func (s *Service) MarkDeliveredByAdmin(ctx context.Context, exchangeID, adminID uuid.UUID) error {
++	if err := s.repository.MarkDeliveredByAdmin(ctx, exchangeID, adminID); err != nil {
++		return fmt.Errorf("mark exchange delivered by admin: %w", err)
++	}
++
++	return nil
++}
++
+ func (s *Service) recoverExchanges(
+ 	ctx context.Context,
+ 	nodes []exchangemodel.Node,
+diff --git a/internal/exchange/service/service_test.go b/internal/exchange/service/service_test.go
+index 54f5cbe..01bca92 100644
+--- a/internal/exchange/service/service_test.go
++++ b/internal/exchange/service/service_test.go
+@@ -1028,6 +1028,7 @@ type fakeRepository struct {
+ 	declineSignature    string
+ 	declineErr          error
+ 	adminCancel         fakeAdminCancellation
++	adminDelivery       fakeAdminDelivery
+ 	blockConflicts      map[uuid.UUID]bool
+ 	blockConflictErrors map[uuid.UUID]error
+ 	blockChecks         map[uuid.UUID][]uuid.UUID
+@@ -1199,6 +1200,16 @@ func (f *fakeRepository) CancelByAdmin(
+ 		f.adminCancel.err
+ }
+ 
++func (f *fakeRepository) MarkDeliveredByAdmin(
++	_ context.Context,
++	exchangeID uuid.UUID,
++	adminID uuid.UUID,
++) error {
++	f.adminDelivery.exchangeID = exchangeID
++	f.adminDelivery.adminID = adminID
++	return f.adminDelivery.err
++}
++
+ type fakeAdminCancellation struct {
+ 	exchangeID uuid.UUID
+ 	adminID    uuid.UUID
+@@ -1207,6 +1218,12 @@ type fakeAdminCancellation struct {
+ 	err        error
+ }
+ 
++type fakeAdminDelivery struct {
++	exchangeID uuid.UUID
++	adminID    uuid.UUID
++	err        error
++}
++
+ func (f *fakeRepository) RecordItemPickup(
+ 	_ context.Context,
+ 	itemID uuid.UUID,
+diff --git a/migrations/00017_admin_exchange_delivery_audit.sql b/migrations/00017_admin_exchange_delivery_audit.sql
+new file mode 100644
+index 0000000..def678d
+--- /dev/null
++++ b/migrations/00017_admin_exchange_delivery_audit.sql
+@@ -0,0 +1,8 @@
++-- +goose Up
++
++ALTER TYPE admin_audit_action ADD VALUE IF NOT EXISTS 'exchange_delivered';
++
++-- +goose Down
++
++-- PostgreSQL не умеет безопасно удалять отдельное значение ENUM без пересоздания типа.
++-- При откате приложения лишнее неиспользуемое значение не влияет на старый код.
+diff --git a/queries/exchange_decision.sql b/queries/exchange_decision.sql
+index daf6e5e..962320c 100644
+--- a/queries/exchange_decision.sql
++++ b/queries/exchange_decision.sql
+@@ -114,6 +114,22 @@ WHERE chains.id = sqlc.arg(exchange_id)
+         AND item.pickup_point_id IS NULL
+   );
+ 
++-- Администратор завершает физическую доставку всей цепочки одной командой. Проверка
++-- пунктов продублирована намеренно: status = 'delivering' уже означает, что все вещи
++-- сданы, но это условие не даст некорректным старым данным перейти к получению.
++-- name: MarkExchangeDelivered :execrows
++UPDATE chains
++SET status = 'delivered'
++WHERE chains.id = sqlc.arg(exchange_id)
++  AND chains.status = 'delivering'
++  AND NOT EXISTS (
++      SELECT 1
++      FROM chain_participants AS participant
++      JOIN items AS item ON item.id = participant.gives_item_id
++      WHERE participant.chain_id = sqlc.arg(exchange_id)
++        AND item.pickup_point_id IS NULL
++  );
++
+ -- После победы одного обмена все ещё открытые предложения с любым общим
+ -- объявлением больше не выполнимы и сразу закрываются для frontend. Отмена и запись
+ -- события в тред каждой отменённой цепочки — одно выражение: участник не может

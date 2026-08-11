@@ -1,0 +1,1950 @@
+From 7b448c810880c801724b06ffb5123088d51a8039 Mon Sep 17 00:00:00 2001
+From: Samir Shaidullin <srshaydullin@edu.hse.ru>
+Date: Wed, 5 Aug 2026 15:35:57 +0300
+Subject: [PATCH] feat(exchange): add exchange read API
+
+
+diff --git a/Makefile b/Makefile
+index d5259f9..14b9a1a 100644
+--- a/Makefile
++++ b/Makefile
+@@ -1,7 +1,7 @@
+ -include .env
+ export
+ 
+-.PHONY: run up down reset migrate-up migrate-down migrate-status sqlc smoke
++.PHONY: run up down reset migrate-up migrate-down migrate-status sqlc smoke test-exchange-integration
+ 
+ run:
+ 	go run ./cmd/api
+@@ -33,3 +33,7 @@ sqlc:
+ # Проверка схемы: констрейнты, индексы и триггер на живой БД. Ничего не оставляет после себя.
+ smoke:
+ 	docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U $(POSTGRES_USER) -d $(POSTGRES_DB) < db/smoke.sql
++
++# Живой сценарий: три пользователя и три объявления -> поиск -> сохранение -> HTTP API.
++test-exchange-integration:
++	go test -tags=integration ./internal/exchange/handler -run TestThreeUserExchangeIntegration -count=1
+diff --git a/cmd/api/main.go b/cmd/api/main.go
+index 276de86..2842f79 100644
+--- a/cmd/api/main.go
++++ b/cmd/api/main.go
+@@ -16,6 +16,9 @@ import (
+ 	"github.com/sweetlife999/chain-of-trades-avito/internal/config"
+ 	"github.com/sweetlife999/chain-of-trades-avito/internal/database"
+ 	db "github.com/sweetlife999/chain-of-trades-avito/internal/db"
++	exchangehandler "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/handler"
++	exchangerepository "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/repository"
++	exchangeservice "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/service"
+ 	userhandler "github.com/sweetlife999/chain-of-trades-avito/internal/user/handler"
+ 	userrepository "github.com/sweetlife999/chain-of-trades-avito/internal/user/repository"
+ 	userservice "github.com/sweetlife999/chain-of-trades-avito/internal/user/service"
+@@ -48,10 +51,13 @@ func main() {
+ 	tokens := authtoken.NewManager(cfg.JWTSecret, authTokenTTL)
+ 	authenticator := authmiddleware.New(tokens)
+ 	auth := authservice.New(usersRepository, tokens)
++	exchangesRepository := exchangerepository.New(pool)
++	exchanges := exchangeservice.New(exchangesRepository)
+ 
+ 	userhandler.New(users).RegisterRoutes(router, authenticator.RequireAuthentication)
+ 	authhandler.New(auth, cfg.CookieSecure, authTokenTTL).
+ 		RegisterRoutes(router, authenticator.RequireAuthentication)
++	exchangehandler.New(exchanges).RegisterRoutes(router, authenticator.RequireAuthentication)
+ 
+ 	router.Get("/health", func(w http.ResponseWriter, _ *http.Request) {
+ 		w.Header().Set("Content-Type", "application/json")
+diff --git a/docs/exchanges.md b/docs/exchanges.md
+new file mode 100644
+index 0000000..113be10
+--- /dev/null
++++ b/docs/exchanges.md
+@@ -0,0 +1,82 @@
++# API обменов
++
++Этот модуль позволяет авторизованному пользователю посмотреть обмены, которые нашла
++система. Во внешнем API используется только слово «обмен». Внутреннее устройство графа
++и названия таблиц клиенту знать не нужно.
++
++## Маршруты
++
++### `GET /exchanges`
++
++Возвращает все обмены, в которых участвует текущий пользователь. Авторизация берётся из
++cookie `access_token`.
++
++Если обменов пока нет, сервер отвечает кодом `200` и пустым JSON-массивом:
++
++```json
++[]
++```
++
++### `GET /exchanges/{id}`
++
++Возвращает один обмен по UUID. Посмотреть его может только участник этого обмена.
++
++- `400` — в адресе передан не UUID;
++- `401` — пользователь не авторизован;
++- `403` — обмен существует, но текущий пользователь в нём не участвует;
++- `404` — обмен с таким ID не существует;
++- `500` — внутренняя ошибка backend.
++
++## Формат ответа
++
++```json
++{
++  "id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
++  "status": "proposed",
++  "participants": [
++    {
++      "user": {
++        "id": "11111111-1111-1111-1111-111111111111",
++        "nickname": "samir",
++        "photo_url": null
++      },
++      "gives_item": {
++        "id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
++        "title": "Настольная игра",
++        "description": "Полный комплект",
++        "status": "available",
++        "category": {
++          "slug": "hobby",
++          "name": "Хобби"
++        }
++      },
++      "receives_item": {
++        "id": "cccccccc-cccc-cccc-cccc-cccccccccccc",
++        "title": "Книга",
++        "description": "В хорошем состоянии",
++        "status": "available",
++        "category": {
++          "slug": "books",
++          "name": "Книги"
++        }
++      },
++      "position": 0,
++      "status": "pending",
++      "decided_at": null
++    }
++  ],
++  "created_at": "2026-08-05T12:00:00Z",
++  "updated_at": "2026-08-05T12:00:00Z",
++  "closed_at": null
++}
++```
++
++`position` задаёт порядок участников. У каждого участника отдельно указаны объявление,
++которое он отдаёт (`gives_item`), и объявление, которое он получает (`receives_item`).
++
++## Разделение ответственности
++
++- handler занимается маршрутом, авторизацией, UUID и HTTP-кодами;
++- service проверяет, что пользователь участвует в запрошенном обмене;
++- repository только читает данные из PostgreSQL;
++- DTO формирует безопасный JSON для frontend.
+diff --git a/internal/db/exchange_read.sql.go b/internal/db/exchange_read.sql.go
+new file mode 100644
+index 0000000..5c7e813
+--- /dev/null
++++ b/internal/db/exchange_read.sql.go
+@@ -0,0 +1,243 @@
++// Code generated by sqlc. DO NOT EDIT.
++// versions:
++//   sqlc v1.31.1
++// source: exchange_read.sql
++
++package db
++
++import (
++	"context"
++
++	"github.com/jackc/pgx/v5/pgtype"
++)
++
++const getExchangeByID = `-- name: GetExchangeByID :many
++SELECT
++    exchange.id          AS exchange_id,
++    exchange.status      AS exchange_status,
++    exchange.created_at  AS exchange_created_at,
++    exchange.updated_at  AS exchange_updated_at,
++    exchange.closed_at   AS exchange_closed_at,
++    participant.user_id,
++    participant.position,
++    participant.status   AS participant_status,
++    participant.decided_at,
++    exchange_user.nickname,
++    exchange_user.photo_url AS user_photo_url,
++    gives_item.id          AS gives_item_id,
++    gives_item.title       AS gives_item_title,
++    gives_item.description AS gives_item_description,
++    gives_item.status      AS gives_item_status,
++    gives_category.slug    AS gives_category_slug,
++    gives_category.name    AS gives_category_name,
++    receives_item.id          AS receives_item_id,
++    receives_item.title       AS receives_item_title,
++    receives_item.description AS receives_item_description,
++    receives_item.status      AS receives_item_status,
++    receives_category.slug    AS receives_category_slug,
++    receives_category.name    AS receives_category_name
++FROM chains AS exchange
++JOIN chain_participants AS participant
++    ON participant.chain_id = exchange.id
++JOIN users AS exchange_user
++    ON exchange_user.id = participant.user_id
++JOIN items AS gives_item
++    ON gives_item.id = participant.gives_item_id
++JOIN categories AS gives_category
++    ON gives_category.id = gives_item.category_id
++JOIN items AS receives_item
++    ON receives_item.id = participant.receives_item_id
++JOIN categories AS receives_category
++    ON receives_category.id = receives_item.category_id
++WHERE exchange.id = $1
++ORDER BY participant.position
++`
++
++type GetExchangeByIDRow struct {
++	ExchangeID              pgtype.UUID
++	ExchangeStatus          ChainStatus
++	ExchangeCreatedAt       pgtype.Timestamptz
++	ExchangeUpdatedAt       pgtype.Timestamptz
++	ExchangeClosedAt        pgtype.Timestamptz
++	UserID                  pgtype.UUID
++	Position                int32
++	ParticipantStatus       ParticipantStatus
++	DecidedAt               pgtype.Timestamptz
++	Nickname                string
++	UserPhotoUrl            pgtype.Text
++	GivesItemID             pgtype.UUID
++	GivesItemTitle          string
++	GivesItemDescription    string
++	GivesItemStatus         ItemStatus
++	GivesCategorySlug       string
++	GivesCategoryName       string
++	ReceivesItemID          pgtype.UUID
++	ReceivesItemTitle       string
++	ReceivesItemDescription string
++	ReceivesItemStatus      ItemStatus
++	ReceivesCategorySlug    string
++	ReceivesCategoryName    string
++}
++
++func (q *Queries) GetExchangeByID(ctx context.Context, exchangeID pgtype.UUID) ([]GetExchangeByIDRow, error) {
++	rows, err := q.db.Query(ctx, getExchangeByID, exchangeID)
++	if err != nil {
++		return nil, err
++	}
++	defer rows.Close()
++	var items []GetExchangeByIDRow
++	for rows.Next() {
++		var i GetExchangeByIDRow
++		if err := rows.Scan(
++			&i.ExchangeID,
++			&i.ExchangeStatus,
++			&i.ExchangeCreatedAt,
++			&i.ExchangeUpdatedAt,
++			&i.ExchangeClosedAt,
++			&i.UserID,
++			&i.Position,
++			&i.ParticipantStatus,
++			&i.DecidedAt,
++			&i.Nickname,
++			&i.UserPhotoUrl,
++			&i.GivesItemID,
++			&i.GivesItemTitle,
++			&i.GivesItemDescription,
++			&i.GivesItemStatus,
++			&i.GivesCategorySlug,
++			&i.GivesCategoryName,
++			&i.ReceivesItemID,
++			&i.ReceivesItemTitle,
++			&i.ReceivesItemDescription,
++			&i.ReceivesItemStatus,
++			&i.ReceivesCategorySlug,
++			&i.ReceivesCategoryName,
++		); err != nil {
++			return nil, err
++		}
++		items = append(items, i)
++	}
++	if err := rows.Err(); err != nil {
++		return nil, err
++	}
++	return items, nil
++}
++
++const listExchangesByUser = `-- name: ListExchangesByUser :many
++SELECT
++    exchange.id          AS exchange_id,
++    exchange.status      AS exchange_status,
++    exchange.created_at  AS exchange_created_at,
++    exchange.updated_at  AS exchange_updated_at,
++    exchange.closed_at   AS exchange_closed_at,
++    participant.user_id,
++    participant.position,
++    participant.status   AS participant_status,
++    participant.decided_at,
++    exchange_user.nickname,
++    exchange_user.photo_url AS user_photo_url,
++    gives_item.id          AS gives_item_id,
++    gives_item.title       AS gives_item_title,
++    gives_item.description AS gives_item_description,
++    gives_item.status      AS gives_item_status,
++    gives_category.slug    AS gives_category_slug,
++    gives_category.name    AS gives_category_name,
++    receives_item.id          AS receives_item_id,
++    receives_item.title       AS receives_item_title,
++    receives_item.description AS receives_item_description,
++    receives_item.status      AS receives_item_status,
++    receives_category.slug    AS receives_category_slug,
++    receives_category.name    AS receives_category_name
++FROM chains AS exchange
++JOIN chain_participants AS participant
++    ON participant.chain_id = exchange.id
++JOIN users AS exchange_user
++    ON exchange_user.id = participant.user_id
++JOIN items AS gives_item
++    ON gives_item.id = participant.gives_item_id
++JOIN categories AS gives_category
++    ON gives_category.id = gives_item.category_id
++JOIN items AS receives_item
++    ON receives_item.id = participant.receives_item_id
++JOIN categories AS receives_category
++    ON receives_category.id = receives_item.category_id
++WHERE EXISTS (
++    SELECT 1
++    FROM chain_participants AS current_participant
++    WHERE current_participant.chain_id = exchange.id
++      AND current_participant.user_id = $1
++)
++ORDER BY exchange.created_at DESC, exchange.id, participant.position
++`
++
++type ListExchangesByUserRow struct {
++	ExchangeID              pgtype.UUID
++	ExchangeStatus          ChainStatus
++	ExchangeCreatedAt       pgtype.Timestamptz
++	ExchangeUpdatedAt       pgtype.Timestamptz
++	ExchangeClosedAt        pgtype.Timestamptz
++	UserID                  pgtype.UUID
++	Position                int32
++	ParticipantStatus       ParticipantStatus
++	DecidedAt               pgtype.Timestamptz
++	Nickname                string
++	UserPhotoUrl            pgtype.Text
++	GivesItemID             pgtype.UUID
++	GivesItemTitle          string
++	GivesItemDescription    string
++	GivesItemStatus         ItemStatus
++	GivesCategorySlug       string
++	GivesCategoryName       string
++	ReceivesItemID          pgtype.UUID
++	ReceivesItemTitle       string
++	ReceivesItemDescription string
++	ReceivesItemStatus      ItemStatus
++	ReceivesCategorySlug    string
++	ReceivesCategoryName    string
++}
++
++// Все участники нужны frontend, поэтому пользователя фильтруем через EXISTS,
++// а не через основной JOIN: иначе в ответе осталась бы только его строка.
++func (q *Queries) ListExchangesByUser(ctx context.Context, userID pgtype.UUID) ([]ListExchangesByUserRow, error) {
++	rows, err := q.db.Query(ctx, listExchangesByUser, userID)
++	if err != nil {
++		return nil, err
++	}
++	defer rows.Close()
++	var items []ListExchangesByUserRow
++	for rows.Next() {
++		var i ListExchangesByUserRow
++		if err := rows.Scan(
++			&i.ExchangeID,
++			&i.ExchangeStatus,
++			&i.ExchangeCreatedAt,
++			&i.ExchangeUpdatedAt,
++			&i.ExchangeClosedAt,
++			&i.UserID,
++			&i.Position,
++			&i.ParticipantStatus,
++			&i.DecidedAt,
++			&i.Nickname,
++			&i.UserPhotoUrl,
++			&i.GivesItemID,
++			&i.GivesItemTitle,
++			&i.GivesItemDescription,
++			&i.GivesItemStatus,
++			&i.GivesCategorySlug,
++			&i.GivesCategoryName,
++			&i.ReceivesItemID,
++			&i.ReceivesItemTitle,
++			&i.ReceivesItemDescription,
++			&i.ReceivesItemStatus,
++			&i.ReceivesCategorySlug,
++			&i.ReceivesCategoryName,
++		); err != nil {
++			return nil, err
++		}
++		items = append(items, i)
++	}
++	if err := rows.Err(); err != nil {
++		return nil, err
++	}
++	return items, nil
++}
+diff --git a/internal/exchange/dto/dto.go b/internal/exchange/dto/dto.go
+new file mode 100644
+index 0000000..d0e849c
+--- /dev/null
++++ b/internal/exchange/dto/dto.go
+@@ -0,0 +1,97 @@
++package dto
++
++import (
++	"time"
++
++	exchangemodel "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/model"
++)
++
++type ExchangeResponse struct {
++	ID           string                `json:"id"`
++	Status       string                `json:"status"`
++	Participants []ParticipantResponse `json:"participants"`
++	CreatedAt    time.Time             `json:"created_at"`
++	UpdatedAt    time.Time             `json:"updated_at"`
++	ClosedAt     *time.Time            `json:"closed_at"`
++}
++
++type ParticipantResponse struct {
++	User         ParticipantUserResponse `json:"user"`
++	GivesItem    ParticipantItemResponse `json:"gives_item"`
++	ReceivesItem ParticipantItemResponse `json:"receives_item"`
++	Position     int32                   `json:"position"`
++	Status       string                  `json:"status"`
++	DecidedAt    *time.Time              `json:"decided_at"`
++}
++
++type ParticipantUserResponse struct {
++	ID       string  `json:"id"`
++	Nickname string  `json:"nickname"`
++	PhotoURL *string `json:"photo_url"`
++}
++
++type ParticipantItemResponse struct {
++	ID          string           `json:"id"`
++	Title       string           `json:"title"`
++	Description string           `json:"description"`
++	Status      string           `json:"status"`
++	Category    CategoryResponse `json:"category"`
++}
++
++type CategoryResponse struct {
++	Slug string `json:"slug"`
++	Name string `json:"name"`
++}
++
++type ErrorResponse struct {
++	Error string `json:"error"`
++}
++
++func FromModel(exchange exchangemodel.Details) ExchangeResponse {
++	participants := make([]ParticipantResponse, len(exchange.Participants))
++	for index, participant := range exchange.Participants {
++		participants[index] = ParticipantResponse{
++			User: ParticipantUserResponse{
++				ID:       participant.User.ID.String(),
++				Nickname: participant.User.Nickname,
++				PhotoURL: participant.User.PhotoURL,
++			},
++			GivesItem:    itemFromModel(participant.GivesItem),
++			ReceivesItem: itemFromModel(participant.ReceivesItem),
++			Position:     participant.Position,
++			Status:       participant.Status,
++			DecidedAt:    participant.DecidedAt,
++		}
++	}
++
++	return ExchangeResponse{
++		ID:           exchange.ID.String(),
++		Status:       exchange.Status,
++		Participants: participants,
++		CreatedAt:    exchange.CreatedAt,
++		UpdatedAt:    exchange.UpdatedAt,
++		ClosedAt:     exchange.ClosedAt,
++	}
++}
++
++func FromModels(exchanges []exchangemodel.Details) []ExchangeResponse {
++	responses := make([]ExchangeResponse, len(exchanges))
++	for index, exchange := range exchanges {
++		responses[index] = FromModel(exchange)
++	}
++
++	return responses
++}
++
++func itemFromModel(item exchangemodel.ParticipantItem) ParticipantItemResponse {
++	return ParticipantItemResponse{
++		ID:          item.ID.String(),
++		Title:       item.Title,
++		Description: item.Description,
++		Status:      item.Status,
++		Category: CategoryResponse{
++			Slug: item.Category.Slug,
++			Name: item.Category.Name,
++		},
++	}
++}
+diff --git a/internal/exchange/handler/handler.go b/internal/exchange/handler/handler.go
+new file mode 100644
+index 0000000..a57599c
+--- /dev/null
++++ b/internal/exchange/handler/handler.go
+@@ -0,0 +1,125 @@
++package handler
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"log"
++	"net/http"
++
++	"github.com/go-chi/chi/v5"
++	"github.com/google/uuid"
++
++	authcontext "github.com/sweetlife999/chain-of-trades-avito/internal/auth/authcontext"
++	exchangedto "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/dto"
++	exchangemodel "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/model"
++	exchangeservice "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/service"
++)
++
++type Service interface {
++	ListForUser(context.Context, uuid.UUID) ([]exchangemodel.Details, error)
++	GetForUser(context.Context, uuid.UUID, uuid.UUID) (exchangemodel.Details, error)
++}
++
++type Handler struct {
++	service Service
++}
++
++func New(service Service) *Handler {
++	return &Handler{service: service}
++}
++
++func (h *Handler) RegisterRoutes(router chi.Router, requireAuth func(http.Handler) http.Handler) {
++	router.With(requireAuth).Get("/exchanges", h.list)
++	router.With(requireAuth).Get("/exchanges/{id}", h.getByID)
++}
++
++// @Summary     Получить свои обмены
++// @Description Возвращает все найденные обмены текущего пользователя вместе с участниками и объявлениями.
++// @Tags        exchanges
++// @Produce     json
++// @Success     200 {array}  exchangedto.ExchangeResponse "Список обменов; если обменов нет, возвращается []"
++// @Failure     401 {object} exchangedto.ErrorResponse    "Пользователь не авторизован"
++// @Failure     500 {object} exchangedto.ErrorResponse    "Внутренняя ошибка"
++// @Router      /exchanges [get]
++func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
++	userID, ok := currentUserID(w, r)
++	if !ok {
++		return
++	}
++
++	exchanges, err := h.service.ListForUser(r.Context(), userID)
++	if err != nil {
++		handleServiceError(w, err)
++		return
++	}
++
++	writeJSON(w, http.StatusOK, exchangedto.FromModels(exchanges))
++}
++
++// @Summary     Получить обмен по ID
++// @Description Доступен только участнику этого обмена.
++// @Tags        exchanges
++// @Produce     json
++// @Param       id path string true "UUID обмена" example(8db9f3e2-8a45-4a70-b3d1-167b4f97e121)
++// @Success     200 {object} exchangedto.ExchangeResponse "Обмен"
++// @Failure     400 {object} exchangedto.ErrorResponse    "ID не является UUID"
++// @Failure     401 {object} exchangedto.ErrorResponse    "Пользователь не авторизован"
++// @Failure     403 {object} exchangedto.ErrorResponse    "Пользователь не участвует в обмене"
++// @Failure     404 {object} exchangedto.ErrorResponse    "Обмен не найден"
++// @Failure     500 {object} exchangedto.ErrorResponse    "Внутренняя ошибка"
++// @Router      /exchanges/{id} [get]
++func (h *Handler) getByID(w http.ResponseWriter, r *http.Request) {
++	userID, ok := currentUserID(w, r)
++	if !ok {
++		return
++	}
++
++	exchangeID, err := uuid.Parse(chi.URLParam(r, "id"))
++	if err != nil {
++		writeError(w, http.StatusBadRequest, "invalid exchange id")
++		return
++	}
++
++	exchange, err := h.service.GetForUser(r.Context(), exchangeID, userID)
++	if err != nil {
++		handleServiceError(w, err)
++		return
++	}
++
++	writeJSON(w, http.StatusOK, exchangedto.FromModel(exchange))
++}
++
++func currentUserID(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
++	userID, ok := authcontext.UserID(r.Context())
++	if !ok {
++		writeError(w, http.StatusUnauthorized, "unauthorized")
++		return uuid.Nil, false
++	}
++
++	return userID, true
++}
++
++func handleServiceError(w http.ResponseWriter, err error) {
++	switch {
++	case errors.Is(err, exchangeservice.ErrForbidden):
++		writeError(w, http.StatusForbidden, "forbidden")
++	case errors.Is(err, exchangeservice.ErrNotFound):
++		writeError(w, http.StatusNotFound, "exchange not found")
++	default:
++		log.Printf("exchange handler: %v", err)
++		writeError(w, http.StatusInternalServerError, "internal server error")
++	}
++}
++
++func writeError(w http.ResponseWriter, status int, message string) {
++	writeJSON(w, status, exchangedto.ErrorResponse{Error: message})
++}
++
++func writeJSON(w http.ResponseWriter, status int, value any) {
++	w.Header().Set("Content-Type", "application/json")
++	w.WriteHeader(status)
++	if err := json.NewEncoder(w).Encode(value); err != nil {
++		log.Printf("encode JSON response: %v", err)
++	}
++}
+diff --git a/internal/exchange/handler/handler_test.go b/internal/exchange/handler/handler_test.go
+new file mode 100644
+index 0000000..4f4ddc0
+--- /dev/null
++++ b/internal/exchange/handler/handler_test.go
+@@ -0,0 +1,252 @@
++package handler
++
++import (
++	"context"
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/go-chi/chi/v5"
++	"github.com/google/uuid"
++
++	authcontext "github.com/sweetlife999/chain-of-trades-avito/internal/auth/authcontext"
++	exchangemodel "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/model"
++	exchangeservice "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/service"
++)
++
++func TestListReturnsExchanges(t *testing.T) {
++	t.Parallel()
++
++	userID := uuid.New()
++	want := exchangeDetails(userID)
++	service := &fakeService{list: func(_ context.Context, actualUserID uuid.UUID) ([]exchangemodel.Details, error) {
++		if actualUserID != userID {
++			t.Fatalf("ListForUser() user ID = %s, want %s", actualUserID, userID)
++		}
++		return []exchangemodel.Details{want}, nil
++	}}
++
++	response := performRequest(service, http.MethodGet, "/exchanges", authenticateAs(userID))
++	if response.Code != http.StatusOK {
++		t.Fatalf("status = %d, want %d; body = %s", response.Code, http.StatusOK, response.Body.String())
++	}
++
++	body := response.Body.String()
++	for _, field := range []string{"participants", "gives_item", "receives_item", "nickname"} {
++		if !strings.Contains(body, `"`+field+`"`) {
++			t.Fatalf("response does not contain %q: %s", field, body)
++		}
++	}
++
++	if strings.Contains(body, `"chain`) {
++		t.Fatalf("response exposes internal chain terminology: %s", body)
++	}
++}
++
++func TestListReturnsEmptyArray(t *testing.T) {
++	t.Parallel()
++
++	service := &fakeService{list: func(context.Context, uuid.UUID) ([]exchangemodel.Details, error) {
++		return nil, nil
++	}}
++
++	response := performRequest(service, http.MethodGet, "/exchanges", authenticateAs(uuid.New()))
++	if response.Code != http.StatusOK {
++		t.Fatalf("status = %d, want %d", response.Code, http.StatusOK)
++	}
++
++	if response.Body.String() != "[]\n" {
++		t.Fatalf("body = %q, want []", response.Body.String())
++	}
++}
++
++func TestGetByIDReturnsExchange(t *testing.T) {
++	t.Parallel()
++
++	userID := uuid.New()
++	want := exchangeDetails(userID)
++	service := &fakeService{get: func(
++		_ context.Context,
++		exchangeID uuid.UUID,
++		actualUserID uuid.UUID,
++	) (exchangemodel.Details, error) {
++		if exchangeID != want.ID {
++			t.Fatalf("GetForUser() exchange ID = %s, want %s", exchangeID, want.ID)
++		}
++		if actualUserID != userID {
++			t.Fatalf("GetForUser() user ID = %s, want %s", actualUserID, userID)
++		}
++		return want, nil
++	}}
++
++	response := performRequest(
++		service,
++		http.MethodGet,
++		"/exchanges/"+want.ID.String(),
++		authenticateAs(userID),
++	)
++	if response.Code != http.StatusOK {
++		t.Fatalf("status = %d, want %d; body = %s", response.Code, http.StatusOK, response.Body.String())
++	}
++
++	if !strings.Contains(response.Body.String(), want.ID.String()) {
++		t.Fatalf("response does not contain exchange ID: %s", response.Body.String())
++	}
++}
++
++func TestRoutesRequireAuthentication(t *testing.T) {
++	t.Parallel()
++
++	service := &fakeService{
++		list: func(context.Context, uuid.UUID) ([]exchangemodel.Details, error) {
++			t.Fatal("ListForUser() must not be called")
++			return nil, nil
++		},
++		get: func(context.Context, uuid.UUID, uuid.UUID) (exchangemodel.Details, error) {
++			t.Fatal("GetForUser() must not be called")
++			return exchangemodel.Details{}, nil
++		},
++	}
++
++	for _, path := range []string{"/exchanges", "/exchanges/" + uuid.New().String()} {
++		response := performRequest(service, http.MethodGet, path, passThroughAuth)
++		if response.Code != http.StatusUnauthorized {
++			t.Fatalf("path %s: status = %d, want %d", path, response.Code, http.StatusUnauthorized)
++		}
++	}
++}
++
++func TestGetByIDErrorStatuses(t *testing.T) {
++	t.Parallel()
++
++	tests := []struct {
++		name       string
++		path       string
++		serviceErr error
++		wantStatus int
++	}{
++		{name: "invalid UUID", path: "/exchanges/not-a-uuid", wantStatus: http.StatusBadRequest},
++		{name: "forbidden", path: "/exchanges/" + uuid.New().String(), serviceErr: exchangeservice.ErrForbidden, wantStatus: http.StatusForbidden},
++		{name: "not found", path: "/exchanges/" + uuid.New().String(), serviceErr: exchangeservice.ErrNotFound, wantStatus: http.StatusNotFound},
++		{name: "internal error", path: "/exchanges/" + uuid.New().String(), serviceErr: errors.New("database unavailable"), wantStatus: http.StatusInternalServerError},
++	}
++
++	for _, test := range tests {
++		test := test
++		t.Run(test.name, func(t *testing.T) {
++			t.Parallel()
++
++			service := &fakeService{get: func(
++				context.Context,
++				uuid.UUID,
++				uuid.UUID,
++			) (exchangemodel.Details, error) {
++				return exchangemodel.Details{}, test.serviceErr
++			}}
++
++			response := performRequest(service, http.MethodGet, test.path, authenticateAs(uuid.New()))
++			if response.Code != test.wantStatus {
++				t.Fatalf("status = %d, want %d; body = %s", response.Code, test.wantStatus, response.Body.String())
++			}
++		})
++	}
++}
++
++func TestListInternalError(t *testing.T) {
++	t.Parallel()
++
++	service := &fakeService{list: func(context.Context, uuid.UUID) ([]exchangemodel.Details, error) {
++		return nil, errors.New("database unavailable")
++	}}
++
++	response := performRequest(service, http.MethodGet, "/exchanges", authenticateAs(uuid.New()))
++	if response.Code != http.StatusInternalServerError {
++		t.Fatalf("status = %d, want %d; body = %s", response.Code, http.StatusInternalServerError, response.Body.String())
++	}
++}
++
++type fakeService struct {
++	list func(context.Context, uuid.UUID) ([]exchangemodel.Details, error)
++	get  func(context.Context, uuid.UUID, uuid.UUID) (exchangemodel.Details, error)
++}
++
++func (f *fakeService) ListForUser(
++	ctx context.Context,
++	userID uuid.UUID,
++) ([]exchangemodel.Details, error) {
++	return f.list(ctx, userID)
++}
++
++func (f *fakeService) GetForUser(
++	ctx context.Context,
++	exchangeID uuid.UUID,
++	userID uuid.UUID,
++) (exchangemodel.Details, error) {
++	return f.get(ctx, exchangeID, userID)
++}
++
++func performRequest(
++	service Service,
++	method string,
++	path string,
++	requireAuth func(http.Handler) http.Handler,
++) *httptest.ResponseRecorder {
++	router := chi.NewRouter()
++	New(service).RegisterRoutes(router, requireAuth)
++
++	request := httptest.NewRequest(method, path, nil)
++	response := httptest.NewRecorder()
++	router.ServeHTTP(response, request)
++	return response
++}
++
++func authenticateAs(userID uuid.UUID) func(http.Handler) http.Handler {
++	return func(next http.Handler) http.Handler {
++		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			next.ServeHTTP(w, r.WithContext(authcontext.WithUserID(r.Context(), userID)))
++		})
++	}
++}
++
++func passThroughAuth(next http.Handler) http.Handler {
++	return next
++}
++
++func exchangeDetails(userID uuid.UUID) exchangemodel.Details {
++	now := time.Date(2026, 8, 5, 12, 0, 0, 0, time.UTC)
++	return exchangemodel.Details{
++		ID:        uuid.New(),
++		Status:    "proposed",
++		CreatedAt: now,
++		UpdatedAt: now,
++		Participants: []exchangemodel.DetailsParticipant{{
++			User: exchangemodel.ParticipantUser{
++				ID:       userID,
++				Nickname: "samir",
++			},
++			GivesItem: exchangemodel.ParticipantItem{
++				ID:     uuid.New(),
++				Title:  "Book",
++				Status: "available",
++				Category: exchangemodel.ParticipantCategory{
++					Slug: "books",
++					Name: "Books",
++				},
++			},
++			ReceivesItem: exchangemodel.ParticipantItem{
++				ID:     uuid.New(),
++				Title:  "Game",
++				Status: "available",
++				Category: exchangemodel.ParticipantCategory{
++					Slug: "hobby",
++					Name: "Hobby",
++				},
++			},
++			Position: 0,
++			Status:   "pending",
++		}},
++	}
++}
+diff --git a/internal/exchange/handler/integration_test.go b/internal/exchange/handler/integration_test.go
+new file mode 100644
+index 0000000..9cb2316
+--- /dev/null
++++ b/internal/exchange/handler/integration_test.go
+@@ -0,0 +1,189 @@
++//go:build integration
++
++package handler
++
++import (
++	"context"
++	"fmt"
++	"net/http"
++	"os"
++	"strings"
++	"testing"
++
++	"github.com/google/uuid"
++	"github.com/jackc/pgx/v5/pgxpool"
++
++	exchangemodel "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/model"
++	exchangerepository "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/repository"
++	exchangeservice "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/service"
++)
++
++func TestThreeUserExchangeIntegration(t *testing.T) {
++	databaseURL := os.Getenv("DATABASE_URL")
++	if databaseURL == "" {
++		t.Skip("DATABASE_URL is not set")
++	}
++
++	ctx := context.Background()
++	pool, err := pgxpool.New(ctx, databaseURL)
++	if err != nil {
++		t.Fatalf("open database: %v", err)
++	}
++	defer pool.Close()
++
++	users := []uuid.UUID{uuid.New(), uuid.New(), uuid.New()}
++	items := []uuid.UUID{uuid.New(), uuid.New(), uuid.New()}
++	t.Cleanup(func() {
++		cleanupIntegrationData(context.Background(), pool, users, items)
++	})
++
++	categorySlugs := []string{"books", "hobby", "sports"}
++	categories := make([]int16, len(categorySlugs))
++	for index, slug := range categorySlugs {
++		if err := pool.QueryRow(ctx, "SELECT id FROM categories WHERE slug = $1", slug).
++			Scan(&categories[index]); err != nil {
++			t.Fatalf("get category %q: %v", slug, err)
++		}
++	}
++
++	for index, userID := range users {
++		_, err := pool.Exec(
++			ctx,
++			"INSERT INTO users (id, nickname, password_hash) VALUES ($1, $2, $3)",
++			userID,
++			"exchange-"+userID.String()[:8],
++			"not-used-in-integration-test",
++		)
++		if err != nil {
++			t.Fatalf("create user %d: %v", index, err)
++		}
++	}
++
++	hasPhotoURLs := false
++	if err := pool.QueryRow(ctx, `
++		SELECT EXISTS (
++			SELECT 1
++			FROM information_schema.columns
++			WHERE table_schema = 'public'
++			  AND table_name = 'items'
++			  AND column_name = 'photo_urls'
++		)`).Scan(&hasPhotoURLs); err != nil {
++		t.Fatalf("inspect item photo schema: %v", err)
++	}
++
++	for index, itemID := range items {
++		if err := insertIntegrationItem(
++			ctx,
++			pool,
++			hasPhotoURLs,
++			itemID,
++			users[index],
++			categories[index],
++			fmt.Sprintf("Integration item %d", index+1),
++		); err != nil {
++			t.Fatalf("create item %d: %v", index, err)
++		}
++
++		wantedCategory := categories[(index+1)%len(categories)]
++		if _, err := pool.Exec(
++			ctx,
++			"INSERT INTO item_wants (item_id, category_id) VALUES ($1, $2)",
++			itemID,
++			wantedCategory,
++		); err != nil {
++			t.Fatalf("create item want %d: %v", index, err)
++		}
++	}
++
++	repository := exchangerepository.New(pool)
++	service := exchangeservice.New(repository)
++	result, err := service.FindAndSave(ctx, exchangemodel.Node{
++		ItemID:  items[0],
++		OwnerID: users[0],
++	})
++	if err != nil {
++		t.Fatalf("find and save exchange: %v", err)
++	}
++	if !result.Found {
++		t.Fatal("exchange was not found")
++	}
++
++	listResponse := performRequest(service, http.MethodGet, "/exchanges", authenticateAs(users[0]))
++	if listResponse.Code != http.StatusOK {
++		t.Fatalf("list status = %d; body = %s", listResponse.Code, listResponse.Body.String())
++	}
++	if !strings.Contains(listResponse.Body.String(), result.ExchangeID.String()) {
++		t.Fatalf("list does not contain exchange %s: %s", result.ExchangeID, listResponse.Body.String())
++	}
++	if strings.Count(listResponse.Body.String(), `"position"`) != 3 {
++		t.Fatalf("list must contain 3 participants: %s", listResponse.Body.String())
++	}
++
++	detailResponse := performRequest(
++		service,
++		http.MethodGet,
++		"/exchanges/"+result.ExchangeID.String(),
++		authenticateAs(users[1]),
++	)
++	if detailResponse.Code != http.StatusOK {
++		t.Fatalf("detail status = %d; body = %s", detailResponse.Code, detailResponse.Body.String())
++	}
++}
++
++func insertIntegrationItem(
++	ctx context.Context,
++	pool *pgxpool.Pool,
++	hasPhotoURLs bool,
++	itemID uuid.UUID,
++	ownerID uuid.UUID,
++	categoryID int16,
++	title string,
++) error {
++	if hasPhotoURLs {
++		_, err := pool.Exec(ctx, `
++			INSERT INTO items (id, owner_id, category_id, title, photo_urls)
++			VALUES ($1, $2, $3, $4, ARRAY[$5]::text[])`,
++			itemID,
++			ownerID,
++			categoryID,
++			title,
++			"https://example.com/integration.jpg",
++		)
++		return err
++	}
++
++	_, err := pool.Exec(ctx, `
++		INSERT INTO items (id, owner_id, category_id, title)
++		VALUES ($1, $2, $3, $4)`,
++		itemID,
++		ownerID,
++		categoryID,
++		title,
++	)
++	return err
++}
++
++func cleanupIntegrationData(
++	ctx context.Context,
++	pool *pgxpool.Pool,
++	users []uuid.UUID,
++	items []uuid.UUID,
++) {
++	for _, userID := range users {
++		_, _ = pool.Exec(ctx, `
++			DELETE FROM chains
++			WHERE id IN (
++				SELECT chain_id
++				FROM chain_participants
++				WHERE user_id = $1
++			)`, userID)
++	}
++
++	for _, itemID := range items {
++		_, _ = pool.Exec(ctx, "DELETE FROM items WHERE id = $1", itemID)
++	}
++
++	for _, userID := range users {
++		_, _ = pool.Exec(ctx, "DELETE FROM users WHERE id = $1", userID)
++	}
++}
+diff --git a/internal/exchange/model/details.go b/internal/exchange/model/details.go
+new file mode 100644
+index 0000000..8553b8d
+--- /dev/null
++++ b/internal/exchange/model/details.go
+@@ -0,0 +1,44 @@
++package model
++
++import (
++	"time"
++
++	"github.com/google/uuid"
++)
++
++type Details struct {
++	ID           uuid.UUID
++	Status       string
++	Participants []DetailsParticipant
++	CreatedAt    time.Time
++	UpdatedAt    time.Time
++	ClosedAt     *time.Time
++}
++
++type DetailsParticipant struct {
++	User         ParticipantUser
++	GivesItem    ParticipantItem
++	ReceivesItem ParticipantItem
++	Position     int32
++	Status       string
++	DecidedAt    *time.Time
++}
++
++type ParticipantUser struct {
++	ID       uuid.UUID
++	Nickname string
++	PhotoURL *string
++}
++
++type ParticipantItem struct {
++	ID          uuid.UUID
++	Title       string
++	Description string
++	Status      string
++	Category    ParticipantCategory
++}
++
++type ParticipantCategory struct {
++	Slug string
++	Name string
++}
+diff --git a/internal/exchange/repository/read.go b/internal/exchange/repository/read.go
+new file mode 100644
+index 0000000..b525977
+--- /dev/null
++++ b/internal/exchange/repository/read.go
+@@ -0,0 +1,216 @@
++package repository
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"time"
++
++	"github.com/google/uuid"
++	"github.com/jackc/pgx/v5/pgtype"
++
++	db "github.com/sweetlife999/chain-of-trades-avito/internal/db"
++	exchangemodel "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/model"
++)
++
++var ErrNotFound = errors.New("exchange not found")
++
++type exchangeReadQueries interface {
++	ListExchangesByUser(context.Context, pgtype.UUID) ([]db.ListExchangesByUserRow, error)
++	GetExchangeByID(context.Context, pgtype.UUID) ([]db.GetExchangeByIDRow, error)
++}
++
++type exchangeRecord struct {
++	ExchangeID              pgtype.UUID
++	ExchangeStatus          db.ChainStatus
++	ExchangeCreatedAt       pgtype.Timestamptz
++	ExchangeUpdatedAt       pgtype.Timestamptz
++	ExchangeClosedAt        pgtype.Timestamptz
++	UserID                  pgtype.UUID
++	Position                int32
++	ParticipantStatus       db.ParticipantStatus
++	DecidedAt               pgtype.Timestamptz
++	Nickname                string
++	UserPhotoURL            pgtype.Text
++	GivesItemID             pgtype.UUID
++	GivesItemTitle          string
++	GivesItemDescription    string
++	GivesItemStatus         db.ItemStatus
++	GivesCategorySlug       string
++	GivesCategoryName       string
++	ReceivesItemID          pgtype.UUID
++	ReceivesItemTitle       string
++	ReceivesItemDescription string
++	ReceivesItemStatus      db.ItemStatus
++	ReceivesCategorySlug    string
++	ReceivesCategoryName    string
++}
++
++func (r *Repository) ListByUser(ctx context.Context, userID uuid.UUID) ([]exchangemodel.Details, error) {
++	rows, err := r.reads.ListExchangesByUser(ctx, pgUUID(userID))
++	if err != nil {
++		return nil, fmt.Errorf("list exchanges by user: %w", err)
++	}
++
++	records := make([]exchangeRecord, len(rows))
++	for index, row := range rows {
++		records[index] = recordFromListRow(row)
++	}
++
++	return groupExchangeRecords(records), nil
++}
++
++func (r *Repository) GetByID(ctx context.Context, exchangeID uuid.UUID) (exchangemodel.Details, error) {
++	rows, err := r.reads.GetExchangeByID(ctx, pgUUID(exchangeID))
++	if err != nil {
++		return exchangemodel.Details{}, fmt.Errorf("get exchange by ID: %w", err)
++	}
++
++	if len(rows) == 0 {
++		return exchangemodel.Details{}, ErrNotFound
++	}
++
++	records := make([]exchangeRecord, len(rows))
++	for index, row := range rows {
++		records[index] = recordFromGetRow(row)
++	}
++
++	exchanges := groupExchangeRecords(records)
++	return exchanges[0], nil
++}
++
++func groupExchangeRecords(records []exchangeRecord) []exchangemodel.Details {
++	exchanges := make([]exchangemodel.Details, 0)
++	indexes := make(map[uuid.UUID]int)
++
++	for _, record := range records {
++		exchangeID := uuid.UUID(record.ExchangeID.Bytes)
++		index, exists := indexes[exchangeID]
++		if !exists {
++			index = len(exchanges)
++			indexes[exchangeID] = index
++			exchanges = append(exchanges, exchangemodel.Details{
++				ID:           exchangeID,
++				Status:       string(record.ExchangeStatus),
++				Participants: make([]exchangemodel.DetailsParticipant, 0),
++				CreatedAt:    record.ExchangeCreatedAt.Time,
++				UpdatedAt:    record.ExchangeUpdatedAt.Time,
++				ClosedAt:     optionalTime(record.ExchangeClosedAt),
++			})
++		}
++
++		exchanges[index].Participants = append(
++			exchanges[index].Participants,
++			participantFromRecord(record),
++		)
++	}
++
++	return exchanges
++}
++
++func participantFromRecord(record exchangeRecord) exchangemodel.DetailsParticipant {
++	return exchangemodel.DetailsParticipant{
++		User: exchangemodel.ParticipantUser{
++			ID:       uuid.UUID(record.UserID.Bytes),
++			Nickname: record.Nickname,
++			PhotoURL: optionalText(record.UserPhotoURL),
++		},
++		GivesItem: exchangemodel.ParticipantItem{
++			ID:          uuid.UUID(record.GivesItemID.Bytes),
++			Title:       record.GivesItemTitle,
++			Description: record.GivesItemDescription,
++			Status:      string(record.GivesItemStatus),
++			Category: exchangemodel.ParticipantCategory{
++				Slug: record.GivesCategorySlug,
++				Name: record.GivesCategoryName,
++			},
++		},
++		ReceivesItem: exchangemodel.ParticipantItem{
++			ID:          uuid.UUID(record.ReceivesItemID.Bytes),
++			Title:       record.ReceivesItemTitle,
++			Description: record.ReceivesItemDescription,
++			Status:      string(record.ReceivesItemStatus),
++			Category: exchangemodel.ParticipantCategory{
++				Slug: record.ReceivesCategorySlug,
++				Name: record.ReceivesCategoryName,
++			},
++		},
++		Position:  record.Position,
++		Status:    string(record.ParticipantStatus),
++		DecidedAt: optionalTime(record.DecidedAt),
++	}
++}
++
++func recordFromListRow(row db.ListExchangesByUserRow) exchangeRecord {
++	return exchangeRecord{
++		ExchangeID:              row.ExchangeID,
++		ExchangeStatus:          row.ExchangeStatus,
++		ExchangeCreatedAt:       row.ExchangeCreatedAt,
++		ExchangeUpdatedAt:       row.ExchangeUpdatedAt,
++		ExchangeClosedAt:        row.ExchangeClosedAt,
++		UserID:                  row.UserID,
++		Position:                row.Position,
++		ParticipantStatus:       row.ParticipantStatus,
++		DecidedAt:               row.DecidedAt,
++		Nickname:                row.Nickname,
++		UserPhotoURL:            row.UserPhotoUrl,
++		GivesItemID:             row.GivesItemID,
++		GivesItemTitle:          row.GivesItemTitle,
++		GivesItemDescription:    row.GivesItemDescription,
++		GivesItemStatus:         row.GivesItemStatus,
++		GivesCategorySlug:       row.GivesCategorySlug,
++		GivesCategoryName:       row.GivesCategoryName,
++		ReceivesItemID:          row.ReceivesItemID,
++		ReceivesItemTitle:       row.ReceivesItemTitle,
++		ReceivesItemDescription: row.ReceivesItemDescription,
++		ReceivesItemStatus:      row.ReceivesItemStatus,
++		ReceivesCategorySlug:    row.ReceivesCategorySlug,
++		ReceivesCategoryName:    row.ReceivesCategoryName,
++	}
++}
++
++func recordFromGetRow(row db.GetExchangeByIDRow) exchangeRecord {
++	return exchangeRecord{
++		ExchangeID:              row.ExchangeID,
++		ExchangeStatus:          row.ExchangeStatus,
++		ExchangeCreatedAt:       row.ExchangeCreatedAt,
++		ExchangeUpdatedAt:       row.ExchangeUpdatedAt,
++		ExchangeClosedAt:        row.ExchangeClosedAt,
++		UserID:                  row.UserID,
++		Position:                row.Position,
++		ParticipantStatus:       row.ParticipantStatus,
++		DecidedAt:               row.DecidedAt,
++		Nickname:                row.Nickname,
++		UserPhotoURL:            row.UserPhotoUrl,
++		GivesItemID:             row.GivesItemID,
++		GivesItemTitle:          row.GivesItemTitle,
++		GivesItemDescription:    row.GivesItemDescription,
++		GivesItemStatus:         row.GivesItemStatus,
++		GivesCategorySlug:       row.GivesCategorySlug,
++		GivesCategoryName:       row.GivesCategoryName,
++		ReceivesItemID:          row.ReceivesItemID,
++		ReceivesItemTitle:       row.ReceivesItemTitle,
++		ReceivesItemDescription: row.ReceivesItemDescription,
++		ReceivesItemStatus:      row.ReceivesItemStatus,
++		ReceivesCategorySlug:    row.ReceivesCategorySlug,
++		ReceivesCategoryName:    row.ReceivesCategoryName,
++	}
++}
++
++func optionalTime(value pgtype.Timestamptz) *time.Time {
++	if !value.Valid {
++		return nil
++	}
++
++	result := value.Time
++	return &result
++}
++
++func optionalText(value pgtype.Text) *string {
++	if !value.Valid {
++		return nil
++	}
++
++	result := value.String
++	return &result
++}
+diff --git a/internal/exchange/repository/read_test.go b/internal/exchange/repository/read_test.go
+new file mode 100644
+index 0000000..6435880
+--- /dev/null
++++ b/internal/exchange/repository/read_test.go
+@@ -0,0 +1,242 @@
++package repository
++
++import (
++	"context"
++	"errors"
++	"reflect"
++	"testing"
++	"time"
++
++	"github.com/google/uuid"
++	"github.com/jackc/pgx/v5/pgtype"
++
++	db "github.com/sweetlife999/chain-of-trades-avito/internal/db"
++)
++
++func TestListByUserGroupsParticipants(t *testing.T) {
++	t.Parallel()
++
++	userID := uuid.New()
++	firstExchangeID := uuid.New()
++	secondExchangeID := uuid.New()
++	firstParticipant := listExchangeRow(firstExchangeID, uuid.New(), 0)
++	secondParticipant := listExchangeRow(firstExchangeID, uuid.New(), 1)
++	thirdParticipant := listExchangeRow(secondExchangeID, userID, 0)
++
++	queries := &fakeExchangeReadQueries{listRows: []db.ListExchangesByUserRow{
++		firstParticipant,
++		secondParticipant,
++		thirdParticipant,
++	}}
++	repository := newRepositoryWithReads(queries)
++
++	exchanges, err := repository.ListByUser(context.Background(), userID)
++	if err != nil {
++		t.Fatalf("ListByUser() error = %v", err)
++	}
++
++	if queries.listUserID != pgUUID(userID) {
++		t.Fatalf("ListExchangesByUser() user ID = %v, want %v", queries.listUserID, pgUUID(userID))
++	}
++
++	if len(exchanges) != 2 {
++		t.Fatalf("exchange count = %d, want 2", len(exchanges))
++	}
++
++	if exchanges[0].ID != firstExchangeID || len(exchanges[0].Participants) != 2 {
++		t.Fatalf("first exchange = %+v, want ID %s with 2 participants", exchanges[0], firstExchangeID)
++	}
++
++	if exchanges[1].ID != secondExchangeID || len(exchanges[1].Participants) != 1 {
++		t.Fatalf("second exchange = %+v, want ID %s with 1 participant", exchanges[1], secondExchangeID)
++	}
++
++	participant := exchanges[0].Participants[0]
++	if participant.User.ID != uuid.UUID(firstParticipant.UserID.Bytes) ||
++		participant.GivesItem.ID != uuid.UUID(firstParticipant.GivesItemID.Bytes) ||
++		participant.ReceivesItem.ID != uuid.UUID(firstParticipant.ReceivesItemID.Bytes) {
++		t.Fatalf("mapped participant = %+v", participant)
++	}
++
++	if participant.GivesItem.Category.Slug != "books" ||
++		participant.ReceivesItem.Category.Slug != "hobby" {
++		t.Fatalf("mapped categories = %+v / %+v", participant.GivesItem.Category, participant.ReceivesItem.Category)
++	}
++}
++
++func TestListByUserReturnsEmptySlice(t *testing.T) {
++	t.Parallel()
++
++	repository := newRepositoryWithReads(&fakeExchangeReadQueries{})
++	exchanges, err := repository.ListByUser(context.Background(), uuid.New())
++	if err != nil {
++		t.Fatalf("ListByUser() error = %v", err)
++	}
++
++	if exchanges == nil {
++		t.Fatal("ListByUser() returned nil, want []")
++	}
++}
++
++func TestListByUserError(t *testing.T) {
++	t.Parallel()
++
++	databaseError := errors.New("database unavailable")
++	repository := newRepositoryWithReads(&fakeExchangeReadQueries{listErr: databaseError})
++
++	_, err := repository.ListByUser(context.Background(), uuid.New())
++	if !errors.Is(err, databaseError) {
++		t.Fatalf("ListByUser() error = %v, want wrapped %v", err, databaseError)
++	}
++}
++
++func TestGetByID(t *testing.T) {
++	t.Parallel()
++
++	exchangeID := uuid.New()
++	rows := []db.GetExchangeByIDRow{
++		getExchangeRow(exchangeID, uuid.New(), 0),
++		getExchangeRow(exchangeID, uuid.New(), 1),
++	}
++	queries := &fakeExchangeReadQueries{getRows: rows}
++	repository := newRepositoryWithReads(queries)
++
++	exchange, err := repository.GetByID(context.Background(), exchangeID)
++	if err != nil {
++		t.Fatalf("GetByID() error = %v", err)
++	}
++
++	if queries.getExchangeID != pgUUID(exchangeID) {
++		t.Fatalf("GetExchangeByID() ID = %v, want %v", queries.getExchangeID, pgUUID(exchangeID))
++	}
++
++	if exchange.ID != exchangeID || len(exchange.Participants) != 2 {
++		t.Fatalf("GetByID() = %+v, want ID %s with 2 participants", exchange, exchangeID)
++	}
++
++	closedAt := rows[0].ExchangeClosedAt.Time
++	if exchange.ClosedAt == nil || !exchange.ClosedAt.Equal(closedAt) {
++		t.Fatalf("ClosedAt = %v, want %v", exchange.ClosedAt, closedAt)
++	}
++}
++
++func TestGetByIDNotFound(t *testing.T) {
++	t.Parallel()
++
++	repository := newRepositoryWithReads(&fakeExchangeReadQueries{})
++	_, err := repository.GetByID(context.Background(), uuid.New())
++	if !errors.Is(err, ErrNotFound) {
++		t.Fatalf("GetByID() error = %v, want %v", err, ErrNotFound)
++	}
++}
++
++func TestGetByIDError(t *testing.T) {
++	t.Parallel()
++
++	databaseError := errors.New("database unavailable")
++	repository := newRepositoryWithReads(&fakeExchangeReadQueries{getErr: databaseError})
++
++	_, err := repository.GetByID(context.Background(), uuid.New())
++	if !errors.Is(err, databaseError) {
++		t.Fatalf("GetByID() error = %v, want wrapped %v", err, databaseError)
++	}
++}
++
++func TestOptionalValues(t *testing.T) {
++	t.Parallel()
++
++	if optionalTime(pgtype.Timestamptz{}) != nil {
++		t.Fatal("optionalTime() for NULL must return nil")
++	}
++	if optionalText(pgtype.Text{}) != nil {
++		t.Fatal("optionalText() for NULL must return nil")
++	}
++
++	now := time.Now().UTC()
++	text := "photo"
++	if !reflect.DeepEqual(optionalTime(pgtype.Timestamptz{Time: now, Valid: true}), &now) {
++		t.Fatal("optionalTime() lost a valid value")
++	}
++	if !reflect.DeepEqual(optionalText(pgtype.Text{String: text, Valid: true}), &text) {
++		t.Fatal("optionalText() lost a valid value")
++	}
++}
++
++type fakeExchangeReadQueries struct {
++	listRows      []db.ListExchangesByUserRow
++	listErr       error
++	listUserID    pgtype.UUID
++	getRows       []db.GetExchangeByIDRow
++	getErr        error
++	getExchangeID pgtype.UUID
++}
++
++func (f *fakeExchangeReadQueries) ListExchangesByUser(
++	_ context.Context,
++	userID pgtype.UUID,
++) ([]db.ListExchangesByUserRow, error) {
++	f.listUserID = userID
++	return f.listRows, f.listErr
++}
++
++func (f *fakeExchangeReadQueries) GetExchangeByID(
++	_ context.Context,
++	exchangeID pgtype.UUID,
++) ([]db.GetExchangeByIDRow, error) {
++	f.getExchangeID = exchangeID
++	return f.getRows, f.getErr
++}
++
++func listExchangeRow(exchangeID, userID uuid.UUID, position int32) db.ListExchangesByUserRow {
++	createdAt := time.Date(2026, 8, 5, 12, 0, 0, 0, time.UTC)
++	return db.ListExchangesByUserRow{
++		ExchangeID:              pgUUID(exchangeID),
++		ExchangeStatus:          db.ChainStatusProposed,
++		ExchangeCreatedAt:       pgtype.Timestamptz{Time: createdAt, Valid: true},
++		ExchangeUpdatedAt:       pgtype.Timestamptz{Time: createdAt, Valid: true},
++		UserID:                  pgUUID(userID),
++		Position:                position,
++		ParticipantStatus:       db.ParticipantStatusPending,
++		Nickname:                "user",
++		GivesItemID:             pgUUID(uuid.New()),
++		GivesItemTitle:          "Book",
++		GivesItemDescription:    "Description",
++		GivesItemStatus:         db.ItemStatusAvailable,
++		GivesCategorySlug:       "books",
++		GivesCategoryName:       "Books",
++		ReceivesItemID:          pgUUID(uuid.New()),
++		ReceivesItemTitle:       "Game",
++		ReceivesItemDescription: "Description",
++		ReceivesItemStatus:      db.ItemStatusAvailable,
++		ReceivesCategorySlug:    "hobby",
++		ReceivesCategoryName:    "Hobby",
++	}
++}
++
++func getExchangeRow(exchangeID, userID uuid.UUID, position int32) db.GetExchangeByIDRow {
++	listRow := listExchangeRow(exchangeID, userID, position)
++	closedAt := time.Date(2026, 8, 6, 12, 0, 0, 0, time.UTC)
++	return db.GetExchangeByIDRow{
++		ExchangeID:              listRow.ExchangeID,
++		ExchangeStatus:          listRow.ExchangeStatus,
++		ExchangeCreatedAt:       listRow.ExchangeCreatedAt,
++		ExchangeUpdatedAt:       listRow.ExchangeUpdatedAt,
++		ExchangeClosedAt:        pgtype.Timestamptz{Time: closedAt, Valid: true},
++		UserID:                  listRow.UserID,
++		Position:                listRow.Position,
++		ParticipantStatus:       listRow.ParticipantStatus,
++		Nickname:                listRow.Nickname,
++		GivesItemID:             listRow.GivesItemID,
++		GivesItemTitle:          listRow.GivesItemTitle,
++		GivesItemDescription:    listRow.GivesItemDescription,
++		GivesItemStatus:         listRow.GivesItemStatus,
++		GivesCategorySlug:       listRow.GivesCategorySlug,
++		GivesCategoryName:       listRow.GivesCategoryName,
++		ReceivesItemID:          listRow.ReceivesItemID,
++		ReceivesItemTitle:       listRow.ReceivesItemTitle,
++		ReceivesItemDescription: listRow.ReceivesItemDescription,
++		ReceivesItemStatus:      listRow.ReceivesItemStatus,
++		ReceivesCategorySlug:    listRow.ReceivesCategorySlug,
++		ReceivesCategoryName:    listRow.ReceivesCategoryName,
++	}
++}
+diff --git a/internal/exchange/repository/repository.go b/internal/exchange/repository/repository.go
+index 3f6f46b..5360859 100644
+--- a/internal/exchange/repository/repository.go
++++ b/internal/exchange/repository/repository.go
+@@ -18,11 +18,17 @@ type neighborQueries interface {
+ 
+ type Repository struct {
+ 	queries      neighborQueries
++	reads        exchangeReadQueries
+ 	transactions transactionManager
+ }
+ 
+ func New(pool *pgxpool.Pool) *Repository {
+-	return newRepository(db.New(pool), &pgxTransactionManager{pool: pool})
++	queries := db.New(pool)
++	return &Repository{
++		queries:      queries,
++		reads:        queries,
++		transactions: &pgxTransactionManager{pool: pool},
++	}
+ }
+ 
+ func newRepository(queries neighborQueries, transactions transactionManager) *Repository {
+@@ -32,6 +38,10 @@ func newRepository(queries neighborQueries, transactions transactionManager) *Re
+ 	}
+ }
+ 
++func newRepositoryWithReads(reads exchangeReadQueries) *Repository {
++	return &Repository{reads: reads}
++}
++
+ func (r *Repository) FindNeighbors(ctx context.Context, itemID uuid.UUID) ([]exchangemodel.Node, error) {
+ 	rows, err := r.queries.FindExchangeNeighbors(ctx, pgUUID(itemID))
+ 	if err != nil {
+diff --git a/internal/exchange/service/service.go b/internal/exchange/service/service.go
+index e937cb0..9c89d21 100644
+--- a/internal/exchange/service/service.go
++++ b/internal/exchange/service/service.go
+@@ -8,15 +8,22 @@ import (
+ 	"github.com/google/uuid"
+ 
+ 	exchangemodel "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/model"
++	exchangerepository "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/repository"
+ )
+ 
+ const maxParticipants = 5
+ 
+-var ErrInvalidCycle = errors.New("invalid exchange cycle")
++var (
++	ErrInvalidCycle = errors.New("invalid exchange cycle")
++	ErrForbidden    = errors.New("exchange belongs to other users")
++	ErrNotFound     = exchangerepository.ErrNotFound
++)
+ 
+ type Repository interface {
+ 	FindNeighbors(context.Context, uuid.UUID) ([]exchangemodel.Node, error)
+ 	SaveExchange(context.Context, exchangemodel.Exchange) (uuid.UUID, error)
++	ListByUser(context.Context, uuid.UUID) ([]exchangemodel.Details, error)
++	GetByID(context.Context, uuid.UUID) (exchangemodel.Details, error)
+ }
+ 
+ type Service struct {
+@@ -160,6 +167,38 @@ func (s *Service) FindAndSave(
+ 	}, nil
+ }
+ 
++func (s *Service) ListForUser(ctx context.Context, userID uuid.UUID) ([]exchangemodel.Details, error) {
++	exchanges, err := s.repository.ListByUser(ctx, userID)
++	if err != nil {
++		return nil, fmt.Errorf("list exchanges for user: %w", err)
++	}
++
++	if exchanges == nil {
++		return []exchangemodel.Details{}, nil
++	}
++
++	return exchanges, nil
++}
++
++func (s *Service) GetForUser(
++	ctx context.Context,
++	exchangeID uuid.UUID,
++	userID uuid.UUID,
++) (exchangemodel.Details, error) {
++	exchange, err := s.repository.GetByID(ctx, exchangeID)
++	if err != nil {
++		return exchangemodel.Details{}, fmt.Errorf("get exchange for user: %w", err)
++	}
++
++	for _, participant := range exchange.Participants {
++		if participant.User.ID == userID {
++			return exchange, nil
++		}
++	}
++
++	return exchangemodel.Details{}, ErrForbidden
++}
++
+ func validateCycle(cycle []exchangemodel.Node) error {
+ 	if len(cycle) < 2 || len(cycle) > maxParticipants {
+ 		return fmt.Errorf("%w: participant count must be between 2 and %d", ErrInvalidCycle, maxParticipants)
+diff --git a/internal/exchange/service/service_test.go b/internal/exchange/service/service_test.go
+index 232fb31..8ed7ba9 100644
+--- a/internal/exchange/service/service_test.go
++++ b/internal/exchange/service/service_test.go
+@@ -376,14 +376,121 @@ func TestFindAndSaveSaveError(t *testing.T) {
+ 	}
+ }
+ 
++func TestListForUser(t *testing.T) {
++	t.Parallel()
++
++	userID := uuid.New()
++	want := []exchangemodel.Details{{ID: uuid.New(), Status: "proposed"}}
++	repository := &fakeRepository{listedExchanges: want}
++
++	actual, err := New(repository).ListForUser(context.Background(), userID)
++	if err != nil {
++		t.Fatalf("ListForUser() error = %v", err)
++	}
++
++	if repository.listedUserID != userID {
++		t.Fatalf("ListByUser() user ID = %s, want %s", repository.listedUserID, userID)
++	}
++
++	if !reflect.DeepEqual(actual, want) {
++		t.Fatalf("ListForUser() = %+v, want %+v", actual, want)
++	}
++}
++
++func TestListForUserReturnsEmptySlice(t *testing.T) {
++	t.Parallel()
++
++	exchanges, err := New(&fakeRepository{}).ListForUser(context.Background(), uuid.New())
++	if err != nil {
++		t.Fatalf("ListForUser() error = %v", err)
++	}
++
++	if exchanges == nil {
++		t.Fatal("ListForUser() returned nil, want []")
++	}
++}
++
++func TestListForUserRepositoryError(t *testing.T) {
++	t.Parallel()
++
++	databaseError := errors.New("database unavailable")
++	repository := &fakeRepository{listErr: databaseError}
++
++	_, err := New(repository).ListForUser(context.Background(), uuid.New())
++	if !errors.Is(err, databaseError) {
++		t.Fatalf("ListForUser() error = %v, want wrapped %v", err, databaseError)
++	}
++}
++
++func TestGetForUserAllowsParticipant(t *testing.T) {
++	t.Parallel()
++
++	userID := uuid.New()
++	exchangeID := uuid.New()
++	want := exchangemodel.Details{
++		ID: exchangeID,
++		Participants: []exchangemodel.DetailsParticipant{{
++			User: exchangemodel.ParticipantUser{ID: userID},
++		}},
++	}
++	repository := &fakeRepository{exchangeDetails: want}
++
++	actual, err := New(repository).GetForUser(context.Background(), exchangeID, userID)
++	if err != nil {
++		t.Fatalf("GetForUser() error = %v", err)
++	}
++
++	if repository.requestedExchangeID != exchangeID {
++		t.Fatalf("GetByID() exchange ID = %s, want %s", repository.requestedExchangeID, exchangeID)
++	}
++
++	if !reflect.DeepEqual(actual, want) {
++		t.Fatalf("GetForUser() = %+v, want %+v", actual, want)
++	}
++}
++
++func TestGetForUserRejectsNonParticipant(t *testing.T) {
++	t.Parallel()
++
++	repository := &fakeRepository{exchangeDetails: exchangemodel.Details{
++		ID: uuid.New(),
++		Participants: []exchangemodel.DetailsParticipant{{
++			User: exchangemodel.ParticipantUser{ID: uuid.New()},
++		}},
++	}}
++
++	_, err := New(repository).GetForUser(context.Background(), repository.exchangeDetails.ID, uuid.New())
++	if !errors.Is(err, ErrForbidden) {
++		t.Fatalf("GetForUser() error = %v, want %v", err, ErrForbidden)
++	}
++}
++
++func TestGetForUserRepositoryError(t *testing.T) {
++	t.Parallel()
++
++	databaseError := errors.New("database unavailable")
++	repository := &fakeRepository{getErr: databaseError}
++
++	_, err := New(repository).GetForUser(context.Background(), uuid.New(), uuid.New())
++	if !errors.Is(err, databaseError) {
++		t.Fatalf("GetForUser() error = %v, want wrapped %v", err, databaseError)
++	}
++}
++
+ type fakeRepository struct {
+-	neighbors       map[uuid.UUID][]exchangemodel.Node
+-	errors          map[uuid.UUID]error
+-	calls           int
+-	savedExchange   exchangemodel.Exchange
+-	savedExchangeID uuid.UUID
+-	saveErr         error
+-	saveCalls       int
++	neighbors           map[uuid.UUID][]exchangemodel.Node
++	errors              map[uuid.UUID]error
++	calls               int
++	savedExchange       exchangemodel.Exchange
++	savedExchangeID     uuid.UUID
++	saveErr             error
++	saveCalls           int
++	listedExchanges     []exchangemodel.Details
++	listedUserID        uuid.UUID
++	listErr             error
++	exchangeDetails     exchangemodel.Details
++	requestedExchangeID uuid.UUID
++	getErr              error
+ }
+ 
+ func (f *fakeRepository) FindNeighbors(
+@@ -408,6 +515,22 @@ func (f *fakeRepository) SaveExchange(
+ 	return f.savedExchangeID, f.saveErr
+ }
+ 
++func (f *fakeRepository) ListByUser(
++	_ context.Context,
++	userID uuid.UUID,
++) ([]exchangemodel.Details, error) {
++	f.listedUserID = userID
++	return f.listedExchanges, f.listErr
++}
++
++func (f *fakeRepository) GetByID(
++	_ context.Context,
++	exchangeID uuid.UUID,
++) (exchangemodel.Details, error) {
++	f.requestedExchangeID = exchangeID
++	return f.exchangeDetails, f.getErr
++}
++
+ func cycleGraph(nodes []exchangemodel.Node) map[uuid.UUID][]exchangemodel.Node {
+ 	graph := make(map[uuid.UUID][]exchangemodel.Node, len(nodes))
+ 	for index, node := range nodes {
+diff --git a/queries/exchange_read.sql b/queries/exchange_read.sql
+new file mode 100644
+index 0000000..4cee7fc
+--- /dev/null
++++ b/queries/exchange_read.sql
+@@ -0,0 +1,88 @@
++-- Все участники нужны frontend, поэтому пользователя фильтруем через EXISTS,
++-- а не через основной JOIN: иначе в ответе осталась бы только его строка.
++-- name: ListExchangesByUser :many
++SELECT
++    exchange.id          AS exchange_id,
++    exchange.status      AS exchange_status,
++    exchange.created_at  AS exchange_created_at,
++    exchange.updated_at  AS exchange_updated_at,
++    exchange.closed_at   AS exchange_closed_at,
++    participant.user_id,
++    participant.position,
++    participant.status   AS participant_status,
++    participant.decided_at,
++    exchange_user.nickname,
++    exchange_user.photo_url AS user_photo_url,
++    gives_item.id          AS gives_item_id,
++    gives_item.title       AS gives_item_title,
++    gives_item.description AS gives_item_description,
++    gives_item.status      AS gives_item_status,
++    gives_category.slug    AS gives_category_slug,
++    gives_category.name    AS gives_category_name,
++    receives_item.id          AS receives_item_id,
++    receives_item.title       AS receives_item_title,
++    receives_item.description AS receives_item_description,
++    receives_item.status      AS receives_item_status,
++    receives_category.slug    AS receives_category_slug,
++    receives_category.name    AS receives_category_name
++FROM chains AS exchange
++JOIN chain_participants AS participant
++    ON participant.chain_id = exchange.id
++JOIN users AS exchange_user
++    ON exchange_user.id = participant.user_id
++JOIN items AS gives_item
++    ON gives_item.id = participant.gives_item_id
++JOIN categories AS gives_category
++    ON gives_category.id = gives_item.category_id
++JOIN items AS receives_item
++    ON receives_item.id = participant.receives_item_id
++JOIN categories AS receives_category
++    ON receives_category.id = receives_item.category_id
++WHERE EXISTS (
++    SELECT 1
++    FROM chain_participants AS current_participant
++    WHERE current_participant.chain_id = exchange.id
++      AND current_participant.user_id = sqlc.arg(user_id)
++)
++ORDER BY exchange.created_at DESC, exchange.id, participant.position;
++
++-- name: GetExchangeByID :many
++SELECT
++    exchange.id          AS exchange_id,
++    exchange.status      AS exchange_status,
++    exchange.created_at  AS exchange_created_at,
++    exchange.updated_at  AS exchange_updated_at,
++    exchange.closed_at   AS exchange_closed_at,
++    participant.user_id,
++    participant.position,
++    participant.status   AS participant_status,
++    participant.decided_at,
++    exchange_user.nickname,
++    exchange_user.photo_url AS user_photo_url,
++    gives_item.id          AS gives_item_id,
++    gives_item.title       AS gives_item_title,
++    gives_item.description AS gives_item_description,
++    gives_item.status      AS gives_item_status,
++    gives_category.slug    AS gives_category_slug,
++    gives_category.name    AS gives_category_name,
++    receives_item.id          AS receives_item_id,
++    receives_item.title       AS receives_item_title,
++    receives_item.description AS receives_item_description,
++    receives_item.status      AS receives_item_status,
++    receives_category.slug    AS receives_category_slug,
++    receives_category.name    AS receives_category_name
++FROM chains AS exchange
++JOIN chain_participants AS participant
++    ON participant.chain_id = exchange.id
++JOIN users AS exchange_user
++    ON exchange_user.id = participant.user_id
++JOIN items AS gives_item
++    ON gives_item.id = participant.gives_item_id
++JOIN categories AS gives_category
++    ON gives_category.id = gives_item.category_id
++JOIN items AS receives_item
++    ON receives_item.id = participant.receives_item_id
++JOIN categories AS receives_category
++    ON receives_category.id = receives_item.category_id
++WHERE exchange.id = sqlc.arg(exchange_id)
++ORDER BY participant.position;

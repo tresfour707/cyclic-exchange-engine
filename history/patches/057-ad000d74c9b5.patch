@@ -1,0 +1,690 @@
+From ad000d74c9b54e76b358a5d07d17ac696ec2f7ac Mon Sep 17 00:00:00 2001
+From: tresfour707 <businessqq34@outlook.com>
+Date: Mon, 10 Aug 2026 09:21:22 +0300
+Subject: [PATCH] feat(frontend): add notifications page
+
+
+diff --git a/frontend/src/Api/notifications/notifications.ts b/frontend/src/Api/notifications/notifications.ts
+new file mode 100644
+index 0000000..d9366c1
+--- /dev/null
++++ b/frontend/src/Api/notifications/notifications.ts
+@@ -0,0 +1,38 @@
++import api from "../client";
++
++import {
++  MarkAllNotificationsSchema,
++  NotificationsPageSchema,
++  type TNotificationsPage,
++} from "./notifications.types";
++
++type TGetNotificationsParams = {
++  unreadOnly?: boolean;
++  limit?: number;
++  offset?: number;
++};
++
++export const getNotifications = async ({
++  unreadOnly = false,
++  limit = 30,
++  offset = 0,
++}: TGetNotificationsParams = {}): Promise<TNotificationsPage> => {
++  const { data } = await api.get("/notifications", {
++    params: {
++      unread_only: unreadOnly,
++      limit,
++      offset,
++    },
++  });
++
++  return NotificationsPageSchema.parse(data);
++};
++
++export const markNotificationRead = async (id: string): Promise<void> => {
++  await api.post(`/notifications/${id}/read`);
++};
++
++export const markAllNotificationsRead = async (): Promise<number> => {
++  const { data } = await api.post("/notifications/read-all");
++  return MarkAllNotificationsSchema.parse(data).marked_count;
++};
+diff --git a/frontend/src/Api/notifications/notifications.types.ts b/frontend/src/Api/notifications/notifications.types.ts
+new file mode 100644
+index 0000000..42a9121
+--- /dev/null
++++ b/frontend/src/Api/notifications/notifications.types.ts
+@@ -0,0 +1,51 @@
++import { z } from "zod";
++
++export const NotificationKindSchema = z.enum([
++  "exchange_proposed",
++  "text",
++  "participant_accepted",
++  "participant_declined",
++  "participant_completed",
++  "participant_delivered_item",
++  "exchange_confirmed",
++  "exchange_delivering",
++  "exchange_delivered",
++  "exchange_completed",
++  "exchange_superseded",
++  "exchange_item_withdrawn",
++]);
++
++export const NotificationActorSchema = z.object({
++  id: z.string(),
++  nickname: z.string(),
++  photo_url: z.string().nullable().optional(),
++});
++
++export const NotificationSchema = z.object({
++  id: z.string(),
++  kind: NotificationKindSchema,
++  exchange_id: z.string(),
++  message_id: z.string().nullable(),
++  actor: NotificationActorSchema.nullable(),
++  exchange_status: z.string(),
++  gives_item_title: z.string(),
++  receives_item_title: z.string(),
++  is_read: z.boolean(),
++  read_at: z.string().nullable(),
++  created_at: z.string(),
++});
++
++export const NotificationsPageSchema = z.object({
++  notifications: z.array(NotificationSchema),
++  unread_count: z.number().int().nonnegative(),
++  limit: z.number().int().positive(),
++  offset: z.number().int().nonnegative(),
++});
++
++export const MarkAllNotificationsSchema = z.object({
++  marked_count: z.number().int().nonnegative(),
++});
++
++export type TNotificationKind = z.infer<typeof NotificationKindSchema>;
++export type TNotification = z.infer<typeof NotificationSchema>;
++export type TNotificationsPage = z.infer<typeof NotificationsPageSchema>;
+diff --git a/frontend/src/App/App.tsx b/frontend/src/App/App.tsx
+index 2a5ce85..d241b2f 100644
+--- a/frontend/src/App/App.tsx
++++ b/frontend/src/App/App.tsx
+@@ -90,6 +90,14 @@ const AdminRoute = lazy(() =>
+   ),
+ );
+ 
++const NotificationsPage = lazy(() =>
++  import("../Components/Pages/Notifications/NotificationsPage").then(
++    (module) => ({
++      default: module.NotificationsPage,
++    }),
++  ),
++);
++
+ function App() {
+   return (
+     <QueryClientProvider client={queryClient}>
+@@ -114,6 +122,7 @@ function App() {
+                   <Route path="/exchanges" element={<MyChains />} />
+                   <Route path="/exchanges/create" element={<CreateChain />} />
+                   <Route path="/exchanges/:id" element={<ExchangeDetails />} />
++                  <Route path="/notifications" element={<NotificationsPage />} />
+                   <Route path="/admin" element={<AdminRoute />} />
+                 </Route>
+               </Routes>
+diff --git a/frontend/src/Components/Pages/Notifications/NotificationsPage.tsx b/frontend/src/Components/Pages/Notifications/NotificationsPage.tsx
+new file mode 100644
+index 0000000..b3b0120
+--- /dev/null
++++ b/frontend/src/Components/Pages/Notifications/NotificationsPage.tsx
+@@ -0,0 +1,267 @@
++import { memo, useMemo, useState } from "react";
++import {
++  useInfiniteQuery,
++  useMutation,
++  useQueryClient,
++} from "@tanstack/react-query";
++import clsx from "clsx";
++import {
++  Bell,
++  CheckCheck,
++  CheckCircle2,
++  MessageCircle,
++  PackageCheck,
++  Sparkles,
++  Truck,
++  XCircle,
++} from "lucide-react";
++import { Link, useNavigate } from "react-router-dom";
++
++import styles from "./Styles.module.scss";
++import {
++  getNotifications,
++  markAllNotificationsRead,
++  markNotificationRead,
++} from "../../../Api/notifications/notifications";
++import type {
++  TNotification,
++  TNotificationKind,
++} from "../../../Api/notifications/notifications.types";
++import { useAuthSelector } from "../../../Hooks/useAuthDispatch";
++import { Button } from "../../UI/Button/Button";
++import {
++  formatNotificationTime,
++  getNotificationDescription,
++  getNotificationTitle,
++} from "../../Widgets/Notifications/notificationPresentation";
++
++type TFilter = "all" | "unread";
++
++const pageSize = 30;
++
++const iconByKind = (kind: TNotificationKind) => {
++  switch (kind) {
++    case "exchange_proposed":
++      return Sparkles;
++    case "text":
++      return MessageCircle;
++    case "exchange_delivering":
++      return Truck;
++    case "exchange_delivered":
++    case "participant_delivered_item":
++      return PackageCheck;
++    case "exchange_superseded":
++    case "exchange_item_withdrawn":
++    case "participant_declined":
++      return XCircle;
++    default:
++      return CheckCircle2;
++  }
++};
++
++const NotificationsPageComponent = () => {
++  const navigate = useNavigate();
++  const queryClient = useQueryClient();
++  const { isAuth } = useAuthSelector();
++  const [filter, setFilter] = useState<TFilter>("all");
++  const unreadOnly = filter === "unread";
++
++  const notificationsQuery = useInfiniteQuery({
++    queryKey: ["notifications", { unreadOnly }],
++    queryFn: ({ pageParam }) =>
++      getNotifications({ unreadOnly, limit: pageSize, offset: pageParam }),
++    initialPageParam: 0,
++    enabled: isAuth,
++    getNextPageParam: (lastPage) =>
++      lastPage.notifications.length < lastPage.limit
++        ? undefined
++        : lastPage.offset + lastPage.limit,
++    refetchInterval: 5000,
++    refetchIntervalInBackground: false,
++  });
++
++  const notifications = useMemo(
++    () =>
++      notificationsQuery.data?.pages.flatMap(
++        (page) => page.notifications,
++      ) ?? [],
++    [notificationsQuery.data],
++  );
++  const unreadCount = notificationsQuery.data?.pages[0]?.unread_count ?? 0;
++
++  const invalidateNotifications = () =>
++    queryClient.invalidateQueries({ queryKey: ["notifications"] });
++
++  const markReadMutation = useMutation({
++    mutationFn: markNotificationRead,
++    onSuccess: invalidateNotifications,
++  });
++  const markAllMutation = useMutation({
++    mutationFn: markAllNotificationsRead,
++    onSuccess: invalidateNotifications,
++  });
++
++  const openNotification = (notification: TNotification) => {
++    if (!notification.is_read) {
++      markReadMutation.mutate(notification.id);
++    }
++    navigate(`/exchanges/${notification.exchange_id}`);
++  };
++
++  if (!isAuth) {
++    return (
++      <section className={styles.page}>
++        <div className={styles.page__empty}>
++          <Bell aria-hidden="true" size={34} strokeWidth={1.6} />
++          <h1 className={styles.page__emptyTitle}>Войдите в аккаунт</h1>
++          <p className={styles.page__emptyDescription}>
++            Уведомления доступны только авторизованным пользователям.
++          </p>
++          <Link className={styles.page__login} to="/login">
++            Войти
++          </Link>
++        </div>
++      </section>
++    );
++  }
++
++  return (
++    <section className={styles.page}>
++      <div className={styles.page__header}>
++        <div className={styles.page__heading}>
++          <h1 className={styles.page__title}>Уведомления</h1>
++          <p className={styles.page__description}>
++            Новые цепочки, сообщения и изменения статусов обмена.
++          </p>
++        </div>
++        <Button
++          className={styles.page__markAll}
++          color="light"
++          disabled={unreadCount === 0 || markAllMutation.isPending}
++          onClick={() => markAllMutation.mutate()}
++        >
++          <CheckCheck aria-hidden="true" size={18} />
++          {markAllMutation.isPending ? "Отмечаем..." : "Прочитать все"}
++        </Button>
++      </div>
++
++      <div className={styles.page__toolbar}>
++        <div className={styles.page__filters} aria-label="Фильтр уведомлений">
++          <button
++            className={clsx(
++              styles.page__filter,
++              filter === "all" && styles.page__filter_active,
++            )}
++            type="button"
++            onClick={() => setFilter("all")}
++          >
++            Все
++          </button>
++          <button
++            className={clsx(
++              styles.page__filter,
++              filter === "unread" && styles.page__filter_active,
++            )}
++            type="button"
++            onClick={() => setFilter("unread")}
++          >
++            Непрочитанные
++            {unreadCount > 0 && (
++              <span className={styles.page__filterCount}>{unreadCount}</span>
++            )}
++          </button>
++        </div>
++      </div>
++
++      {notificationsQuery.isPending && (
++        <p className={styles.page__state}>Загружаем уведомления...</p>
++      )}
++      {notificationsQuery.isError && (
++        <div className={styles.page__state_error}>
++          <p>Не удалось загрузить уведомления.</p>
++          <Button color="light" onClick={() => notificationsQuery.refetch()}>
++            Повторить
++          </Button>
++        </div>
++      )}
++
++      {!notificationsQuery.isPending &&
++        !notificationsQuery.isError &&
++        notifications.length === 0 && (
++          <div className={styles.page__empty}>
++            <Bell aria-hidden="true" size={34} strokeWidth={1.6} />
++            <h2 className={styles.page__emptyTitle}>
++              {unreadOnly
++                ? "Все уведомления прочитаны"
++                : "Уведомлений пока нет"}
++            </h2>
++            <p className={styles.page__emptyDescription}>
++              Здесь появятся найденные цепочки, сообщения и этапы обмена.
++            </p>
++          </div>
++        )}
++
++      {notifications.length > 0 && (
++        <div className={styles.page__list}>
++          {notifications.map((notification) => {
++            const Icon = iconByKind(notification.kind);
++
++            return (
++              <button
++                className={clsx(
++                  styles.page__item,
++                  !notification.is_read && styles.page__item_unread,
++                )}
++                key={notification.id}
++                type="button"
++                onClick={() => openNotification(notification)}
++              >
++                <span className={styles.page__icon}>
++                  <Icon aria-hidden="true" size={21} strokeWidth={1.8} />
++                </span>
++                <span className={styles.page__content}>
++                  <span className={styles.page__itemHeader}>
++                    <strong className={styles.page__itemTitle}>
++                      {getNotificationTitle(notification)}
++                    </strong>
++                    <time
++                      className={styles.page__time}
++                      dateTime={notification.created_at}
++                    >
++                      {formatNotificationTime(notification.created_at)}
++                    </time>
++                  </span>
++                  <span className={styles.page__itemDescription}>
++                    {getNotificationDescription(notification)}
++                  </span>
++                </span>
++                {!notification.is_read && (
++                  <span
++                    aria-label="Непрочитанное уведомление"
++                    className={styles.page__unreadDot}
++                  />
++                )}
++              </button>
++            );
++          })}
++        </div>
++      )}
++
++      {notificationsQuery.hasNextPage && (
++        <Button
++          centered
++          className={styles.page__loadMore}
++          color="light"
++          disabled={notificationsQuery.isFetchingNextPage}
++          onClick={() => notificationsQuery.fetchNextPage()}
++        >
++          {notificationsQuery.isFetchingNextPage
++            ? "Загружаем..."
++            : "Показать ещё"}
++        </Button>
++      )}
++    </section>
++  );
++};
++
++export const NotificationsPage = memo(NotificationsPageComponent);
+diff --git a/frontend/src/Components/Pages/Notifications/Styles.module.scss b/frontend/src/Components/Pages/Notifications/Styles.module.scss
+new file mode 100644
+index 0000000..774acd7
+--- /dev/null
++++ b/frontend/src/Components/Pages/Notifications/Styles.module.scss
+@@ -0,0 +1,210 @@
++.page {
++  width: min(100%, 980px);
++  margin: 0 auto;
++
++  &__header {
++    display: flex;
++    align-items: flex-start;
++    justify-content: space-between;
++    gap: 24px;
++    margin-bottom: 24px;
++  }
++
++  &__heading {
++    display: grid;
++    min-width: 0;
++    gap: 6px;
++  }
++
++  &__title { @include page-title; }
++  &__description { @include page-description; }
++
++  &__markAll {
++    display: inline-flex;
++    align-items: center;
++    flex: 0 0 auto;
++    gap: 8px;
++  }
++
++  &__toolbar { margin-bottom: 18px; }
++
++  &__filters {
++    display: flex;
++    gap: 8px;
++  }
++
++  &__filter {
++    display: inline-flex;
++    align-items: center;
++    gap: 7px;
++    padding: 8px 14px;
++    color: #454a50;
++    background: #f1f3f2;
++    border: 1px solid transparent;
++    border-radius: 999px;
++    transition: color .2s ease, background-color .2s ease, border-color .2s ease;
++
++    &:hover { border-color: #a9cdb9; }
++    &:focus-visible { outline: 3px solid rgba($green-button, .18); }
++
++    &_active {
++      color: #fff;
++      background: $green-button;
++    }
++  }
++
++  &__filterCount {
++    min-width: 20px;
++    padding: 2px 6px;
++    color: $green-button;
++    font-size: 11px;
++    font-weight: 700;
++    background: #fff;
++    border-radius: 999px;
++  }
++
++  &__list {
++    overflow: hidden;
++    background: #fff;
++    border: 1px solid #dfe3e1;
++    border-radius: 16px;
++    box-shadow: 0 8px 28px rgba(17, 24, 39, .04);
++  }
++
++  &__item {
++    position: relative;
++    width: 100%;
++    display: grid;
++    grid-template-columns: auto minmax(0, 1fr) auto;
++    align-items: center;
++    gap: 16px;
++    padding: 18px 20px;
++    color: #111827;
++    text-align: left;
++    background: #fff;
++    border: 0;
++    border-bottom: 1px solid #edf0ee;
++    transition: background-color .18s ease;
++
++    &:last-child { border-bottom: 0; }
++    &:hover { background: #f8faf9; }
++    &:focus-visible {
++      z-index: 1;
++      outline: 3px solid rgba($green-button, .22);
++      outline-offset: -3px;
++    }
++
++    &_unread { background: #f2faf5; }
++  }
++
++  &__icon {
++    width: 42px;
++    height: 42px;
++    display: inline-flex;
++    align-items: center;
++    justify-content: center;
++    color: $green-button;
++    background: rgba($green-button, .1);
++    border-radius: 12px;
++  }
++
++  &__content {
++    display: grid;
++    min-width: 0;
++    gap: 6px;
++  }
++
++  &__itemHeader {
++    display: flex;
++    align-items: baseline;
++    justify-content: space-between;
++    gap: 16px;
++  }
++
++  &__itemTitle {
++    min-width: 0;
++    font-size: 15px;
++    line-height: 1.35;
++  }
++
++  &__time {
++    flex: 0 0 auto;
++    color: #747b82;
++    font-size: 12px;
++  }
++
++  &__itemDescription {
++    overflow: hidden;
++    color: #5d646b;
++    font-size: 13px;
++    line-height: 1.45;
++    text-overflow: ellipsis;
++    white-space: nowrap;
++  }
++
++  &__unreadDot {
++    width: 9px;
++    height: 9px;
++    background: $green-button;
++    border-radius: 50%;
++  }
++
++  &__state,
++  &__empty {
++    display: grid;
++    justify-items: center;
++    gap: 10px;
++    padding: 48px 24px;
++    color: #7a8188;
++    text-align: center;
++    background: #fff;
++    border: 1px dashed #d6dbd8;
++    border-radius: 16px;
++  }
++
++  &__state_error {
++    @extend .page__state;
++    color: #991b1b;
++    background: #fff7f7;
++  }
++
++  &__emptyTitle {
++    margin: 0;
++    color: #25292d;
++    font-size: 20px;
++  }
++
++  &__emptyDescription {
++    max-width: 480px;
++    margin: 0;
++    line-height: 1.5;
++  }
++
++  &__login {
++    margin-top: 6px;
++    padding: 10px 24px;
++    color: #fff;
++    background: $green-button;
++    border-radius: $border-radius;
++  }
++
++  &__loadMore { margin-top: 20px; }
++}
++
++@media (max-width: 680px) {
++  .page {
++    &__header { flex-direction: column; }
++    &__markAll { width: 100%; justify-content: center; }
++    &__filters { overflow-x: auto; }
++    &__filter { flex: 0 0 auto; }
++    &__item {
++      grid-template-columns: auto minmax(0, 1fr);
++      align-items: start;
++      gap: 12px;
++      padding: 16px;
++    }
++    &__itemHeader { align-items: flex-start; flex-direction: column; gap: 4px; }
++    &__itemDescription { white-space: normal; }
++    &__unreadDot { position: absolute; top: 18px; right: 16px; }
++  }
++}
+diff --git a/frontend/src/Components/Widgets/Notifications/notificationPresentation.ts b/frontend/src/Components/Widgets/Notifications/notificationPresentation.ts
+new file mode 100644
+index 0000000..d0a461a
+--- /dev/null
++++ b/frontend/src/Components/Widgets/Notifications/notificationPresentation.ts
+@@ -0,0 +1,61 @@
++import type {
++  TNotification,
++  TNotificationKind,
++} from "../../../Api/notifications/notifications.types";
++
++const kindTitles: Record<TNotificationKind, string> = {
++  exchange_proposed: "Найдена новая цепочка",
++  text: "Новое сообщение",
++  participant_accepted: "Участник подтвердил обмен",
++  participant_declined: "Участник отказался от обмена",
++  participant_completed: "Участник подтвердил получение",
++  participant_delivered_item: "Товар передан в ПВЗ",
++  exchange_confirmed: "Обмен подтверждён",
++  exchange_delivering: "Вещи отправлены между ПВЗ",
++  exchange_delivered: "Вещь доставлена в ПВЗ",
++  exchange_completed: "Обмен завершён",
++  exchange_superseded: "Предложение обмена закрыто",
++  exchange_item_withdrawn: "Объявление снято с поиска",
++};
++
++export const getNotificationTitle = (notification: TNotification) => {
++  if (notification.kind === "text" && notification.actor) {
++    return `Сообщение от ${notification.actor.nickname}`;
++  }
++  if (
++    notification.actor &&
++    notification.kind.startsWith("participant_")
++  ) {
++    return `${kindTitles[notification.kind]}: ${notification.actor.nickname}`;
++  }
++  return kindTitles[notification.kind];
++};
++
++export const getNotificationDescription = (notification: TNotification) => {
++  const exchange = `${notification.gives_item_title} → ${notification.receives_item_title}`;
++
++  if (notification.kind === "text") {
++    return `${exchange}. Откройте цепочку, чтобы прочитать сообщение.`;
++  }
++  return exchange;
++};
++
++export const formatNotificationTime = (value: string) => {
++  const date = new Date(value);
++  const now = new Date();
++  const sameDay = date.toDateString() === now.toDateString();
++
++  if (sameDay) {
++    return `Сегодня, ${new Intl.DateTimeFormat("ru-RU", {
++      hour: "2-digit",
++      minute: "2-digit",
++    }).format(date)}`;
++  }
++
++  return new Intl.DateTimeFormat("ru-RU", {
++    day: "2-digit",
++    month: "long",
++    hour: "2-digit",
++    minute: "2-digit",
++  }).format(date);
++};

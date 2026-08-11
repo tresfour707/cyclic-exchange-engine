@@ -1,0 +1,1016 @@
+From 8d0e59255665369aeb09e6205052f24f6ae4776b Mon Sep 17 00:00:00 2001
+From: tresfour707 <businessqq34@outlook.com>
+Date: Thu, 6 Aug 2026 16:05:58 +0300
+Subject: [PATCH] feat(exchange): recover search after cancellation
+
+
+diff --git a/Makefile b/Makefile
+index 931659c..6c4f5e5 100644
+--- a/Makefile
++++ b/Makefile
+@@ -1,7 +1,7 @@
+ -include .env
+ export
+ 
+-.PHONY: run up down reset migrate-up migrate-down migrate-status sqlc smoke swagger test-exchange-integration test-user-blocks-integration
++.PHONY: run up down reset migrate-up migrate-down migrate-status sqlc smoke swagger test-exchange-integration test-user-blocks-integration test-exchange-recovery-integration
+ 
+ run:
+ 	go run ./cmd/api
+@@ -52,3 +52,8 @@ test-exchange-integration:
+ test-user-blocks-integration:
+ 	go test -tags=integration ./internal/user/handler \
+ 		-run TestUserBlocksIntegration -count=1
++
++# Живой сценарий восстановления: отказ, освобождение reserved-вещей и новый DFS.
++test-exchange-recovery-integration:
++	go test -tags=integration ./internal/exchange/handler \
++		-run TestExchangeRecoveryIntegration -count=1
+diff --git a/docs/exchange-recovery.md b/docs/exchange-recovery.md
+new file mode 100644
+index 0000000..4ef6124
+--- /dev/null
++++ b/docs/exchange-recovery.md
+@@ -0,0 +1,46 @@
++# Восстановление после отмены обмена
++
++Пользователь может отказаться не только от нового предложения, но и от уже
++подтверждённого обмена, если передача вещей сорвалась. Для обоих случаев используется
++`POST /exchanges/{id}/decline`.
++
++## Что происходит при отказе
++
++Все обязательные изменения выполняются одной транзакцией PostgreSQL:
++
++1. блокируются обмен и его объявления;
++2. отказавшийся участник получает статус `declined`;
++3. обмен получает статус `cancelled` и `closed_at`;
++4. если обмен уже был подтверждён, его объявления переходят из `reserved` обратно в
++   `available`;
++5. у отказавшегося пользователя увеличивается `deals_broken`.
++
++Отказ от ещё не подтверждённого предложения не увеличивает `deals_broken`: на этом
++этапе участники ещё не договорились о передаче вещей.
++
++Участник, который уже подтвердил получение вещи через `complete`, не может после этого
++отказаться от обмена. Backend вернёт `409 Conflict`.
++
++## Повторный поиск
++
++После успешного коммита сервис запускает DFS от каждого объявления отменённого обмена.
++Саму только что отменённую комбинацию он в этом запуске пропускает, но продолжает обход
++и может сохранить обмен с другим составом объявлений.
++
++Одинаковый найденный цикл не сохраняется несколько раз при старте DFS с разных его
++объявлений: сервис сравнивает наборы ID без учёта порядка обхода.
++
++Повторный поиск — дополнительная операция. Если база уже сохранила отказ, а поиск нового
++варианта завершился ошибкой, HTTP-запрос всё равно возвращает успех, а ошибка попадает в
++лог. Иначе повтор запроса столкнулся бы с уже отменённым обменом.
++
++Исключение действует только на текущий запуск восстановления. Если пользователь вообще
++не хочет больше обмениваться с конкретным человеком, для этого существует отдельная
++блокировка из `user_blocks`.
++
++## Проверка
++
++```bash
++go test ./...
++make test-exchange-recovery-integration
++```
+diff --git a/docs/exchanges.md b/docs/exchanges.md
+index 0baaa44..7367ff5 100644
+--- a/docs/exchanges.md
++++ b/docs/exchanges.md
+@@ -29,6 +29,13 @@ cookie `access_token`.
+ - `404` — обмен с таким ID не существует;
+ - `500` — внутренняя ошибка backend.
+ 
++### `POST /exchanges/{id}/decline`
++
++Отменяет предложенный или уже подтверждённый обмен. При отмене подтверждённого обмена
++зарезервированные объявления снова становятся доступными, после чего backend запускает
++поиск новых обменов. Подробный сценарий описан в
++[документе о восстановлении](exchange-recovery.md).
++
+ ## Формат ответа
+ 
+ ```json
+diff --git a/internal/db/exchange_decision.sql.go b/internal/db/exchange_decision.sql.go
+index aba37d2..c648b54 100644
+--- a/internal/db/exchange_decision.sql.go
++++ b/internal/db/exchange_decision.sql.go
+@@ -119,6 +119,22 @@ func (q *Queries) DeclineExchangeParticipant(ctx context.Context, arg DeclineExc
+ 	return err
+ }
+ 
++const incrementUserDealsBroken = `-- name: IncrementUserDealsBroken :execrows
++UPDATE users
++SET deals_broken = deals_broken + 1
++WHERE id = $1
++`
++
++// deals_broken показывает, сколько уже подтверждённых обменов сорвал пользователь.
++// Отказ от ещё не подтверждённого предложения в этот счётчик не входит.
++func (q *Queries) IncrementUserDealsBroken(ctx context.Context, userID pgtype.UUID) (int64, error) {
++	result, err := q.db.Exec(ctx, incrementUserDealsBroken, userID)
++	if err != nil {
++		return 0, err
++	}
++	return result.RowsAffected(), nil
++}
++
+ const lockExchange = `-- name: LockExchange :one
+ SELECT status
+ FROM chains
+@@ -159,7 +175,7 @@ func (q *Queries) LockExchangeDecisionItems(ctx context.Context, exchangeID pgty
+ }
+ 
+ const lockExchangeItems = `-- name: LockExchangeItems :many
+-SELECT item.id, item.status
++SELECT item.id, item.owner_id, item.status
+ FROM items AS item
+ JOIN chain_participants AS participant
+   ON participant.gives_item_id = item.id
+@@ -169,8 +185,9 @@ FOR UPDATE OF item
+ `
+ 
+ type LockExchangeItemsRow struct {
+-	ID     pgtype.UUID
+-	Status ItemStatus
++	ID      pgtype.UUID
++	OwnerID pgtype.UUID
++	Status  ItemStatus
+ }
+ 
+ // Вещи блокируются в одинаковом порядке UUID. Это защищает конкурирующие обмены
+@@ -184,7 +201,7 @@ func (q *Queries) LockExchangeItems(ctx context.Context, exchangeID pgtype.UUID)
+ 	var items []LockExchangeItemsRow
+ 	for rows.Next() {
+ 		var i LockExchangeItemsRow
+-		if err := rows.Scan(&i.ID, &i.Status); err != nil {
++		if err := rows.Scan(&i.ID, &i.OwnerID, &i.Status); err != nil {
+ 			return nil, err
+ 		}
+ 		items = append(items, i)
+@@ -196,7 +213,7 @@ func (q *Queries) LockExchangeItems(ctx context.Context, exchangeID pgtype.UUID)
+ }
+ 
+ const lockExchangeParticipant = `-- name: LockExchangeParticipant :one
+-SELECT status
++SELECT status, completion_confirmed_at
+ FROM chain_participants
+ WHERE chain_id = $1
+   AND user_id = $2
+@@ -208,11 +225,37 @@ type LockExchangeParticipantParams struct {
+ 	UserID     pgtype.UUID
+ }
+ 
+-func (q *Queries) LockExchangeParticipant(ctx context.Context, arg LockExchangeParticipantParams) (ParticipantStatus, error) {
++type LockExchangeParticipantRow struct {
++	Status                ParticipantStatus
++	CompletionConfirmedAt pgtype.Timestamptz
++}
++
++func (q *Queries) LockExchangeParticipant(ctx context.Context, arg LockExchangeParticipantParams) (LockExchangeParticipantRow, error) {
+ 	row := q.db.QueryRow(ctx, lockExchangeParticipant, arg.ExchangeID, arg.UserID)
+-	var status ParticipantStatus
+-	err := row.Scan(&status)
+-	return status, err
++	var i LockExchangeParticipantRow
++	err := row.Scan(&i.Status, &i.CompletionConfirmedAt)
++	return i, err
++}
++
++const releaseExchangeItems = `-- name: ReleaseExchangeItems :execrows
++UPDATE items
++SET status = 'available'
++WHERE id IN (
++    SELECT gives_item_id
++    FROM chain_participants
++    WHERE chain_id = $1
++)
++  AND status = 'reserved'
++`
++
++// Подтверждённый обмен уже зарезервировал вещи. При его отмене освобождаем только
++// вещи этого обмена и только из reserved: чужое параллельное изменение не затирается.
++func (q *Queries) ReleaseExchangeItems(ctx context.Context, exchangeID pgtype.UUID) (int64, error) {
++	result, err := q.db.Exec(ctx, releaseExchangeItems, exchangeID)
++	if err != nil {
++		return 0, err
++	}
++	return result.RowsAffected(), nil
+ }
+ 
+ const reserveExchangeItems = `-- name: ReserveExchangeItems :execrows
+diff --git a/internal/exchange/handler/handler.go b/internal/exchange/handler/handler.go
+index 52cecad..16575b9 100644
+--- a/internal/exchange/handler/handler.go
++++ b/internal/exchange/handler/handler.go
+@@ -113,15 +113,15 @@ func (h *Handler) confirm(w http.ResponseWriter, r *http.Request) {
+ }
+ 
+ // @Summary     Отказаться от участия в обмене
+-// @Description Сохраняет отказ текущего участника и отменяет предложенный обмен.
++// @Description Отменяет предложенный или подтверждённый обмен. Для подтверждённого обмена освобождает объявления, увеличивает счётчик сорванных обменов отказавшегося пользователя и запускает поиск новых вариантов.
+ // @Tags        exchanges
+ // @Param       id path string true "UUID обмена"
+-// @Success     204 "Отказ сохранён, обмен отменён"
++// @Success     204 "Обмен отменён, доступные объявления возвращены в поиск"
+ // @Failure     400 {object} exchangedto.ErrorResponse "ID не является UUID"
+ // @Failure     401 {object} exchangedto.ErrorResponse "Пользователь не авторизован"
+ // @Failure     403 {object} exchangedto.ErrorResponse "Пользователь не участвует в обмене"
+ // @Failure     404 {object} exchangedto.ErrorResponse "Обмен не найден"
+-// @Failure     409 {object} exchangedto.ErrorResponse "Решение уже принято или обмен закрыт"
++// @Failure     409 {object} exchangedto.ErrorResponse "Обмен уже закрыт, объявление недоступно или получение уже подтверждено"
+ // @Failure     500 {object} exchangedto.ErrorResponse "Внутренняя ошибка"
+ // @Router      /exchanges/{id}/decline [post]
+ func (h *Handler) decline(w http.ResponseWriter, r *http.Request) {
+diff --git a/internal/exchange/handler/recovery_integration_test.go b/internal/exchange/handler/recovery_integration_test.go
+new file mode 100644
+index 0000000..895a4f2
+--- /dev/null
++++ b/internal/exchange/handler/recovery_integration_test.go
+@@ -0,0 +1,173 @@
++//go:build integration
++
++package handler
++
++import (
++	"context"
++	"os"
++	"testing"
++
++	"github.com/google/uuid"
++	"github.com/jackc/pgx/v5/pgxpool"
++
++	exchangemodel "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/model"
++	exchangerepository "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/repository"
++	exchangeservice "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/service"
++)
++
++func TestExchangeRecoveryIntegration(t *testing.T) {
++	databaseURL := os.Getenv("DATABASE_URL")
++	if databaseURL == "" {
++		t.Skip("DATABASE_URL is not set")
++	}
++
++	ctx := context.Background()
++	pool, err := pgxpool.New(ctx, databaseURL)
++	if err != nil {
++		t.Fatalf("open database: %v", err)
++	}
++
++	users := []uuid.UUID{uuid.New(), uuid.New(), uuid.New(), uuid.New()}
++	items := []uuid.UUID{uuid.New(), uuid.New(), uuid.New(), uuid.New()}
++	t.Cleanup(func() {
++		cleanupIntegrationData(context.Background(), pool, users, items)
++		pool.Close()
++	})
++
++	for index, userID := range users {
++		if _, err := pool.Exec(
++			ctx,
++			"INSERT INTO users (id, nickname, password_hash) VALUES ($1, $2, $3)",
++			userID,
++			"recovery-"+userID.String()[:8],
++			"not-used-in-integration-test",
++		); err != nil {
++			t.Fatalf("create user %d: %v", index, err)
++		}
++	}
++
++	categories := []string{"books", "hobby", "sports", "sports"}
++	wants := []string{"hobby", "sports", "books", "books"}
++	for index, itemID := range items {
++		if _, err := pool.Exec(ctx, `
++			INSERT INTO items (id, owner_id, category_id, title, photo_urls, created_at)
++			VALUES (
++				$1,
++				$2,
++				(SELECT id FROM categories WHERE slug = $3),
++				'Recovery integration item',
++				ARRAY['https://example.com/recovery.jpg'],
++				now() + ($4 * interval '1 second')
++			)`,
++			itemID,
++			users[index],
++			categories[index],
++			index,
++		); err != nil {
++			t.Fatalf("create item %d: %v", index, err)
++		}
++
++		if _, err := pool.Exec(ctx, `
++			INSERT INTO item_wants (item_id, category_id)
++			VALUES ($1, (SELECT id FROM categories WHERE slug = $2))`,
++			itemID,
++			wants[index],
++		); err != nil {
++			t.Fatalf("create item wants %d: %v", index, err)
++		}
++	}
++
++	repository := exchangerepository.New(pool)
++	service := exchangeservice.New(repository)
++	originalParticipants := []exchangemodel.Participant{
++		{UserID: users[0], GivesItemID: items[0], ReceivesItemID: items[1], Position: 0},
++		{UserID: users[1], GivesItemID: items[1], ReceivesItemID: items[2], Position: 1},
++		{UserID: users[2], GivesItemID: items[2], ReceivesItemID: items[0], Position: 2},
++	}
++	originalID, err := repository.SaveExchange(ctx, exchangemodel.Exchange{Participants: originalParticipants})
++	if err != nil {
++		t.Fatalf("create original exchange: %v", err)
++	}
++
++	if err := service.DeclineParticipation(ctx, originalID, users[2]); err != nil {
++		t.Fatalf("decline proposed exchange: %v", err)
++	}
++	assertChainStatus(t, ctx, pool, originalID, "cancelled")
++
++	var recoveredID uuid.UUID
++	if err := pool.QueryRow(ctx, `
++		SELECT chain.id
++		FROM chains AS chain
++		WHERE chain.status = 'proposed'
++		  AND chain.id <> $1
++		  AND NOT EXISTS (
++			SELECT 1
++			FROM unnest($2::uuid[]) AS expected(item_id)
++			WHERE NOT EXISTS (
++				SELECT 1
++				FROM chain_participants AS participant
++				WHERE participant.chain_id = chain.id
++				  AND participant.gives_item_id = expected.item_id
++			)
++		  )
++		  AND (SELECT count(*) FROM chain_participants WHERE chain_id = chain.id) = cardinality($2::uuid[])
++		LIMIT 1`,
++		originalID,
++		[]uuid.UUID{items[0], items[1], items[3]},
++	).Scan(&recoveredID); err != nil {
++		t.Fatalf("find recovered exchange with alternative item: %v", err)
++	}
++
++	for _, userID := range []uuid.UUID{users[0], users[1], users[3]} {
++		if err := service.ConfirmParticipation(ctx, recoveredID, userID); err != nil {
++			t.Fatalf("confirm recovered exchange for user %s: %v", userID, err)
++		}
++	}
++
++	if err := service.DeclineParticipation(ctx, recoveredID, users[3]); err != nil {
++		t.Fatalf("decline confirmed exchange: %v", err)
++	}
++	assertChainStatus(t, ctx, pool, recoveredID, "cancelled")
++
++	for _, itemID := range []uuid.UUID{items[0], items[1], items[3]} {
++		var status string
++		if err := pool.QueryRow(ctx, "SELECT status FROM items WHERE id = $1", itemID).Scan(&status); err != nil {
++			t.Fatalf("read released item %s: %v", itemID, err)
++		}
++		if status != "available" {
++			t.Fatalf("item %s status = %q, want available", itemID, status)
++		}
++	}
++
++	for index, userID := range users {
++		var dealsBroken int
++		if err := pool.QueryRow(ctx, "SELECT deals_broken FROM users WHERE id = $1", userID).Scan(&dealsBroken); err != nil {
++			t.Fatalf("read user %d deals_broken: %v", index, err)
++		}
++		want := 0
++		if userID == users[3] {
++			want = 1
++		}
++		if dealsBroken != want {
++			t.Fatalf("user %d deals_broken = %d, want %d", index, dealsBroken, want)
++		}
++	}
++}
++
++func assertChainStatus(
++	t *testing.T,
++	ctx context.Context,
++	pool *pgxpool.Pool,
++	exchangeID uuid.UUID,
++	want string,
++) {
++	t.Helper()
++
++	var status string
++	if err := pool.QueryRow(ctx, "SELECT status FROM chains WHERE id = $1", exchangeID).Scan(&status); err != nil {
++		t.Fatalf("read exchange %s status: %v", exchangeID, err)
++	}
++	if status != want {
++		t.Fatalf("exchange %s status = %q, want %q", exchangeID, status, want)
++	}
++}
+diff --git a/internal/exchange/repository/decision.go b/internal/exchange/repository/decision.go
+index 615e1bb..84dc8a2 100644
+--- a/internal/exchange/repository/decision.go
++++ b/internal/exchange/repository/decision.go
+@@ -9,6 +9,7 @@ import (
+ 	"github.com/jackc/pgx/v5"
+ 
+ 	db "github.com/sweetlife999/chain-of-trades-avito/internal/db"
++	exchangemodel "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/model"
+ )
+ 
+ var (
+@@ -28,8 +29,93 @@ func (r *Repository) DeclineParticipation(
+ 	ctx context.Context,
+ 	exchangeID uuid.UUID,
+ 	userID uuid.UUID,
+-) error {
+-	return r.decideParticipation(ctx, exchangeID, userID, db.ParticipantStatusDeclined)
++) ([]exchangemodel.Node, error) {
++	var recoveryNodes []exchangemodel.Node
++
++	err := r.transactions.WithinTransaction(ctx, func(queries exchangeWriteQueries) error {
++		if err := queries.LockExchangeDecisionItems(ctx, pgUUID(exchangeID)); err != nil {
++			return fmt.Errorf("lock exchange decline items: %w", err)
++		}
++
++		exchangeStatus, err := queries.LockExchange(ctx, pgUUID(exchangeID))
++		if errors.Is(err, pgx.ErrNoRows) {
++			return ErrNotFound
++		}
++		if err != nil {
++			return fmt.Errorf("lock exchange for decline: %w", err)
++		}
++		if exchangeStatus != db.ChainStatusProposed && exchangeStatus != db.ChainStatusConfirmed {
++			return ErrConflict
++		}
++
++		participant, err := queries.LockExchangeParticipant(ctx, db.LockExchangeParticipantParams{
++			ExchangeID: pgUUID(exchangeID),
++			UserID:     pgUUID(userID),
++		})
++		if errors.Is(err, pgx.ErrNoRows) {
++			return ErrNotParticipant
++		}
++		if err != nil {
++			return fmt.Errorf("lock exchange participant for decline: %w", err)
++		}
++		if participant.Status == db.ParticipantStatusDeclined || participant.CompletionConfirmedAt.Valid {
++			return ErrConflict
++		}
++		if exchangeStatus == db.ChainStatusConfirmed && participant.Status != db.ParticipantStatusAccepted {
++			return ErrConflict
++		}
++
++		items, err := queries.LockExchangeItems(ctx, pgUUID(exchangeID))
++		if err != nil {
++			return fmt.Errorf("lock exchange items for decline: %w", err)
++		}
++		if len(items) == 0 {
++			return ErrConflict
++		}
++
++		expectedItemStatus := db.ItemStatusAvailable
++		if exchangeStatus == db.ChainStatusConfirmed {
++			expectedItemStatus = db.ItemStatusReserved
++		}
++		for _, item := range items {
++			if item.Status != expectedItemStatus {
++				return ErrConflict
++			}
++			recoveryNodes = append(recoveryNodes, exchangemodel.Node{
++				ItemID:  uuid.UUID(item.ID.Bytes),
++				OwnerID: uuid.UUID(item.OwnerID.Bytes),
++			})
++		}
++
++		if err := declineParticipation(ctx, queries, exchangeID, userID); err != nil {
++			return err
++		}
++
++		if exchangeStatus == db.ChainStatusConfirmed {
++			released, err := queries.ReleaseExchangeItems(ctx, pgUUID(exchangeID))
++			if err != nil {
++				return fmt.Errorf("release exchange items: %w", err)
++			}
++			if released != int64(len(items)) {
++				return ErrConflict
++			}
++
++			updated, err := queries.IncrementUserDealsBroken(ctx, pgUUID(userID))
++			if err != nil {
++				return fmt.Errorf("increment user broken exchanges: %w", err)
++			}
++			if updated != 1 {
++				return ErrConflict
++			}
++		}
++
++		return nil
++	})
++	if err != nil {
++		return nil, fmt.Errorf("decline exchange participation: %w", err)
++	}
++
++	return recoveryNodes, nil
+ }
+ 
+ func (r *Repository) decideParticipation(
+@@ -58,22 +144,20 @@ func (r *Repository) decideParticipation(
+ 			ExchangeID: pgUUID(exchangeID),
+ 			UserID:     pgUUID(userID),
+ 		}
+-		participantStatus, err := queries.LockExchangeParticipant(ctx, participantParams)
++		participant, err := queries.LockExchangeParticipant(ctx, participantParams)
+ 		if errors.Is(err, pgx.ErrNoRows) {
+ 			return ErrNotParticipant
+ 		}
+ 		if err != nil {
+ 			return fmt.Errorf("lock exchange participant: %w", err)
+ 		}
+-		if participantStatus != db.ParticipantStatusPending {
++		if participant.Status != db.ParticipantStatusPending {
+ 			return ErrConflict
+ 		}
+ 
+ 		switch decision {
+ 		case db.ParticipantStatusAccepted:
+ 			return confirmParticipation(ctx, queries, exchangeID, userID)
+-		case db.ParticipantStatusDeclined:
+-			return declineParticipation(ctx, queries, exchangeID, userID)
+ 		default:
+ 			return fmt.Errorf("unsupported participant decision %q", decision)
+ 		}
+diff --git a/internal/exchange/repository/decision_test.go b/internal/exchange/repository/decision_test.go
+index 304ae70..73f0380 100644
+--- a/internal/exchange/repository/decision_test.go
++++ b/internal/exchange/repository/decision_test.go
+@@ -110,13 +110,23 @@ func TestDeclineParticipationCancelsExchange(t *testing.T) {
+ 	t.Parallel()
+ 
+ 	queries := pendingDecisionQueries()
++	itemID := uuid.New()
++	ownerID := uuid.New()
++	queries.items = []db.LockExchangeItemsRow{{
++		ID:      pgUUID(itemID),
++		OwnerID: pgUUID(ownerID),
++		Status:  db.ItemStatusAvailable,
++	}}
+ 	transactions := &fakeTransactionManager{queries: queries}
+ 	repository := newRepository(&fakeNeighborQueries{}, transactions)
+ 
+-	err := repository.DeclineParticipation(context.Background(), uuid.New(), uuid.New())
++	nodes, err := repository.DeclineParticipation(context.Background(), uuid.New(), uuid.New())
+ 	if err != nil {
+ 		t.Fatalf("DeclineParticipation() error = %v", err)
+ 	}
++	if len(nodes) != 1 || nodes[0].ItemID != itemID || nodes[0].OwnerID != ownerID {
++		t.Fatalf("recovery nodes = %+v, want item %s owned by %s", nodes, itemID, ownerID)
++	}
+ 	if !queries.declined || !queries.cancelled {
+ 		t.Fatalf(
+ 			"declined = %v, cancelled = %v; want both true",
+@@ -129,6 +139,64 @@ func TestDeclineParticipationCancelsExchange(t *testing.T) {
+ 	}
+ }
+ 
++func TestDeclineConfirmedExchangeReleasesItems(t *testing.T) {
++	t.Parallel()
++
++	itemID := uuid.New()
++	ownerID := uuid.New()
++	queries := pendingDecisionQueries()
++	queries.chainStatus = db.ChainStatusConfirmed
++	queries.participantStatus = db.ParticipantStatusAccepted
++	queries.items = []db.LockExchangeItemsRow{{
++		ID:      pgUUID(itemID),
++		OwnerID: pgUUID(ownerID),
++		Status:  db.ItemStatusReserved,
++	}}
++	queries.released = 1
++	queries.dealsBrokenUpdated = 1
++	transactions := &fakeTransactionManager{queries: queries}
++	repository := newRepository(&fakeNeighborQueries{}, transactions)
++
++	nodes, err := repository.DeclineParticipation(context.Background(), uuid.New(), uuid.New())
++	if err != nil {
++		t.Fatalf("DeclineParticipation() error = %v", err)
++	}
++	if len(nodes) != 1 || nodes[0].ItemID != itemID || nodes[0].OwnerID != ownerID {
++		t.Fatalf("recovery nodes = %+v, want item %s owned by %s", nodes, itemID, ownerID)
++	}
++	if !queries.declined || !queries.cancelled || !queries.releaseCalled || !queries.dealsBrokenCalled {
++		t.Fatalf(
++			"declined=%v cancelled=%v releaseCalled=%v dealsBrokenCalled=%v",
++			queries.declined,
++			queries.cancelled,
++			queries.releaseCalled,
++			queries.dealsBrokenCalled,
++		)
++	}
++	if !transactions.committed {
++		t.Fatal("confirmed decline transaction was not committed")
++	}
++}
++
++func TestDeclineConfirmedExchangeAfterCompletionConfirmationConflicts(t *testing.T) {
++	t.Parallel()
++
++	queries := pendingDecisionQueries()
++	queries.chainStatus = db.ChainStatusConfirmed
++	queries.participantStatus = db.ParticipantStatusAccepted
++	queries.participantCompletedAt.Valid = true
++	transactions := &fakeTransactionManager{queries: queries}
++	repository := newRepository(&fakeNeighborQueries{}, transactions)
++
++	_, err := repository.DeclineParticipation(context.Background(), uuid.New(), uuid.New())
++	if !errors.Is(err, ErrConflict) {
++		t.Fatalf("DeclineParticipation() error = %v, want %v", err, ErrConflict)
++	}
++	if transactions.committed {
++		t.Fatal("conflicting decline transaction was committed")
++	}
++}
++
+ func TestDecisionErrors(t *testing.T) {
+ 	t.Parallel()
+ 
+diff --git a/internal/exchange/repository/repository_test.go b/internal/exchange/repository/repository_test.go
+index a76c942..47172f6 100644
+--- a/internal/exchange/repository/repository_test.go
++++ b/internal/exchange/repository/repository_test.go
+@@ -263,6 +263,7 @@ type fakeExchangeWriteQueries struct {
+ 	chainStatus                  db.ChainStatus
+ 	lockExchangeErr              error
+ 	participantStatus            db.ParticipantStatus
++	participantCompletedAt       pgtype.Timestamptz
+ 	lockParticipantErr           error
+ 	decisionItemsLocked          bool
+ 	lockDecisionItemsErr         error
+@@ -280,6 +281,12 @@ type fakeExchangeWriteQueries struct {
+ 	confirmErr                   error
+ 	cancelled                    bool
+ 	cancelErr                    error
++	released                     int64
++	releaseErr                   error
++	releaseCalled                bool
++	dealsBrokenUpdated           int64
++	dealsBrokenErr               error
++	dealsBrokenCalled            bool
+ 	competingCancelled           int64
+ 	cancelCompetingErr           error
+ 	cancelCompetingCalled        bool
+@@ -327,8 +334,11 @@ func (f *fakeExchangeWriteQueries) LockExchangeDecisionItems(
+ func (f *fakeExchangeWriteQueries) LockExchangeParticipant(
+ 	context.Context,
+ 	db.LockExchangeParticipantParams,
+-) (db.ParticipantStatus, error) {
+-	return f.participantStatus, f.lockParticipantErr
++) (db.LockExchangeParticipantRow, error) {
++	return db.LockExchangeParticipantRow{
++		Status:                f.participantStatus,
++		CompletionConfirmedAt: f.participantCompletedAt,
++	}, f.lockParticipantErr
+ }
+ 
+ func (f *fakeExchangeWriteQueries) AcceptExchangeParticipant(
+@@ -386,6 +396,22 @@ func (f *fakeExchangeWriteQueries) CancelExchange(context.Context, pgtype.UUID)
+ 	return f.cancelErr
+ }
+ 
++func (f *fakeExchangeWriteQueries) ReleaseExchangeItems(
++	context.Context,
++	pgtype.UUID,
++) (int64, error) {
++	f.releaseCalled = true
++	return f.released, f.releaseErr
++}
++
++func (f *fakeExchangeWriteQueries) IncrementUserDealsBroken(
++	context.Context,
++	pgtype.UUID,
++) (int64, error) {
++	f.dealsBrokenCalled = true
++	return f.dealsBrokenUpdated, f.dealsBrokenErr
++}
++
+ func (f *fakeExchangeWriteQueries) LockExchangeCompletionParticipant(
+ 	context.Context,
+ 	db.LockExchangeCompletionParticipantParams,
+diff --git a/internal/exchange/repository/transaction.go b/internal/exchange/repository/transaction.go
+index 561b943..ad83284 100644
+--- a/internal/exchange/repository/transaction.go
++++ b/internal/exchange/repository/transaction.go
+@@ -18,7 +18,7 @@ type exchangeWriteQueries interface {
+ 	LockExchangeParticipant(
+ 		context.Context,
+ 		db.LockExchangeParticipantParams,
+-	) (db.ParticipantStatus, error)
++	) (db.LockExchangeParticipantRow, error)
+ 	AcceptExchangeParticipant(context.Context, db.AcceptExchangeParticipantParams) error
+ 	DeclineExchangeParticipant(context.Context, db.DeclineExchangeParticipantParams) error
+ 	CountPendingExchangeParticipants(context.Context, pgtype.UUID) (int64, error)
+@@ -27,6 +27,8 @@ type exchangeWriteQueries interface {
+ 	ConfirmExchange(context.Context, pgtype.UUID) error
+ 	CancelCompetingProposedExchanges(context.Context, pgtype.UUID) (int64, error)
+ 	CancelExchange(context.Context, pgtype.UUID) error
++	ReleaseExchangeItems(context.Context, pgtype.UUID) (int64, error)
++	IncrementUserDealsBroken(context.Context, pgtype.UUID) (int64, error)
+ 	LockExchangeCompletionParticipant(
+ 		context.Context,
+ 		db.LockExchangeCompletionParticipantParams,
+diff --git a/internal/exchange/service/service.go b/internal/exchange/service/service.go
+index 0e36780..3085a67 100644
+--- a/internal/exchange/service/service.go
++++ b/internal/exchange/service/service.go
+@@ -4,6 +4,9 @@ import (
+ 	"context"
+ 	"errors"
+ 	"fmt"
++	"log"
++	"sort"
++	"strings"
+ 
+ 	"github.com/google/uuid"
+ 
+@@ -27,21 +30,38 @@ type Repository interface {
+ 	ListByUser(context.Context, uuid.UUID) ([]exchangemodel.Details, error)
+ 	GetByID(context.Context, uuid.UUID) (exchangemodel.Details, error)
+ 	ConfirmParticipation(context.Context, uuid.UUID, uuid.UUID) error
+-	DeclineParticipation(context.Context, uuid.UUID, uuid.UUID) error
++	DeclineParticipation(context.Context, uuid.UUID, uuid.UUID) ([]exchangemodel.Node, error)
+ 	CompleteParticipation(context.Context, uuid.UUID, uuid.UUID) error
+ }
+ 
+ type Service struct {
+ 	repository Repository
++	logger     errorLogger
++}
++
++type errorLogger interface {
++	Printf(string, ...any)
+ }
+ 
+ func New(repository Repository) *Service {
+-	return &Service{repository: repository}
++	return newWithDependencies(repository, log.Default())
++}
++
++func newWithDependencies(repository Repository, logger errorLogger) *Service {
++	return &Service{repository: repository, logger: logger}
+ }
+ 
+ // FindCycle ищет первый обмен, который начинается со start и возвращается в него.
+ // Отсутствие подходящего обмена — нормальный результат: в этом случае возвращается nil, nil.
+ func (s *Service) FindCycle(ctx context.Context, start exchangemodel.Node) ([]exchangemodel.Node, error) {
++	return s.findCycle(ctx, start, nil)
++}
++
++func (s *Service) findCycle(
++	ctx context.Context,
++	start exchangemodel.Node,
++	excludedCycles map[string]struct{},
++) ([]exchangemodel.Node, error) {
+ 	path := []exchangemodel.Node{start}
+ 	visitedItems := map[uuid.UUID]struct{}{start.ItemID: {}}
+ 	visitedOwners := map[uuid.UUID]struct{}{start.OwnerID: {}}
+@@ -63,7 +83,12 @@ func (s *Service) FindCycle(ctx context.Context, start exchangemodel.Node) ([]ex
+ 			// На глубине 5 ещё можно замкнуть путь, но нельзя добавить шестого участника.
+ 			if next.ItemID == start.ItemID {
+ 				if len(path) >= 2 {
+-					cycle = append([]exchangemodel.Node(nil), path...)
++					candidate := append([]exchangemodel.Node(nil), path...)
++					if _, excluded := excludedCycles[cycleKey(candidate)]; excluded {
++						continue
++					}
++
++					cycle = candidate
+ 					return true, nil
+ 				}
+ 
+@@ -229,13 +254,58 @@ func (s *Service) DeclineParticipation(
+ 	exchangeID uuid.UUID,
+ 	userID uuid.UUID,
+ ) error {
+-	if err := s.repository.DeclineParticipation(ctx, exchangeID, userID); err != nil {
++	recoveryNodes, err := s.repository.DeclineParticipation(ctx, exchangeID, userID)
++	if err != nil {
+ 		return fmt.Errorf("decline exchange participation: %w", err)
+ 	}
+ 
++	// Отмена уже зафиксирована в БД. Ошибка дополнительного поиска не должна
++	// превращать успешный decline в HTTP 500: клиент иначе повторит запрос к уже
++	// закрытому обмену. Поэтому поиск выполняется best effort и только логируется.
++	s.recoverExchanges(ctx, recoveryNodes)
++
+ 	return nil
+ }
+ 
++func (s *Service) recoverExchanges(ctx context.Context, nodes []exchangemodel.Node) {
++	if len(nodes) < 2 {
++		return
++	}
++
++	// Не создаём только что отменённую комбинацию снова в том же запуске DFS.
++	// Новые составы разрешены, а постоянное исключение людей делает user_blocks.
++	excludedCycles := map[string]struct{}{cycleKey(nodes): {}}
++
++	for _, start := range nodes {
++		cycle, err := s.findCycle(ctx, start, excludedCycles)
++		if err != nil {
++			s.logger.Printf("recover exchange search for item %s: %v", start.ItemID, err)
++			continue
++		}
++		if cycle == nil {
++			continue
++		}
++
++		if _, err := s.SaveCycle(ctx, cycle); err != nil {
++			s.logger.Printf("save recovered exchange for item %s: %v", start.ItemID, err)
++			continue
++		}
++
++		// Один и тот же цикл можно обойти с каждого объявления. Сигнатура без
++		// учёта порядка не даёт сохранить его несколько раз за один recovery.
++		excludedCycles[cycleKey(cycle)] = struct{}{}
++	}
++}
++
++func cycleKey(cycle []exchangemodel.Node) string {
++	itemIDs := make([]string, len(cycle))
++	for index, node := range cycle {
++		itemIDs[index] = node.ItemID.String()
++	}
++	sort.Strings(itemIDs)
++	return strings.Join(itemIDs, ",")
++}
++
+ func (s *Service) CompleteParticipation(
+ 	ctx context.Context,
+ 	exchangeID uuid.UUID,
+diff --git a/internal/exchange/service/service_test.go b/internal/exchange/service/service_test.go
+index 50e731b..19189ee 100644
+--- a/internal/exchange/service/service_test.go
++++ b/internal/exchange/service/service_test.go
+@@ -595,6 +595,82 @@ func TestDeclineParticipation(t *testing.T) {
+ 	}
+ }
+ 
++func TestDeclineParticipationRecoversWithDifferentCycle(t *testing.T) {
++	t.Parallel()
++
++	original := makeNodes(3)
++	alternative := testNode(4)
++	repository := &fakeRepository{
++		declineRecovery: original,
++		neighbors: map[uuid.UUID][]exchangemodel.Node{
++			original[0].ItemID: {original[1]},
++			original[1].ItemID: {original[2], alternative},
++			original[2].ItemID: {original[0]},
++			alternative.ItemID: {original[0]},
++		},
++	}
++
++	if err := New(repository).DeclineParticipation(context.Background(), uuid.New(), original[0].OwnerID); err != nil {
++		t.Fatalf("DeclineParticipation() error = %v", err)
++	}
++	if repository.saveCalls != 1 {
++		t.Fatalf("SaveExchange() calls = %d, want 1", repository.saveCalls)
++	}
++
++	wantItems := map[uuid.UUID]bool{
++		original[0].ItemID: true,
++		original[1].ItemID: true,
++		alternative.ItemID: true,
++	}
++	for _, participant := range repository.savedExchange.Participants {
++		if !wantItems[participant.GivesItemID] {
++			t.Fatalf("recovered exchange contains unexpected item %s", participant.GivesItemID)
++		}
++		delete(wantItems, participant.GivesItemID)
++	}
++	if len(wantItems) != 0 {
++		t.Fatalf("recovered exchange misses items: %v", wantItems)
++	}
++}
++
++func TestDeclineParticipationDoesNotRecreateSameCycle(t *testing.T) {
++	t.Parallel()
++
++	nodes := makeNodes(3)
++	repository := &fakeRepository{
++		declineRecovery: nodes,
++		neighbors:       cycleGraph(nodes),
++	}
++
++	if err := New(repository).DeclineParticipation(context.Background(), uuid.New(), nodes[0].OwnerID); err != nil {
++		t.Fatalf("DeclineParticipation() error = %v", err)
++	}
++	if repository.saveCalls != 0 {
++		t.Fatalf("SaveExchange() calls = %d, want 0", repository.saveCalls)
++	}
++}
++
++func TestDeclineParticipationKeepsSuccessWhenRecoveryFails(t *testing.T) {
++	t.Parallel()
++
++	nodes := makeNodes(2)
++	databaseError := errors.New("database unavailable")
++	logger := &fakeLogger{}
++	repository := &fakeRepository{
++		declineRecovery: nodes,
++		errors:          map[uuid.UUID]error{nodes[0].ItemID: databaseError},
++	}
++
++	err := newWithDependencies(repository, logger).
++		DeclineParticipation(context.Background(), uuid.New(), nodes[0].OwnerID)
++	if err != nil {
++		t.Fatalf("DeclineParticipation() error = %v, want successful decline", err)
++	}
++	if logger.calls == 0 {
++		t.Fatal("recovery error was not logged")
++	}
++}
++
+ func TestCompleteParticipation(t *testing.T) {
+ 	t.Parallel()
+ 
+@@ -653,6 +729,7 @@ type fakeRepository struct {
+ 	confirmErr          error
+ 	declinedExchangeID  uuid.UUID
+ 	declinedUserID      uuid.UUID
++	declineRecovery     []exchangemodel.Node
+ 	declineErr          error
+ 	blockConflicts      map[uuid.UUID]bool
+ 	blockConflictErrors map[uuid.UUID]error
+@@ -662,6 +739,14 @@ type fakeRepository struct {
+ 	completeErr         error
+ }
+ 
++type fakeLogger struct {
++	calls int
++}
++
++func (f *fakeLogger) Printf(string, ...any) {
++	f.calls++
++}
++
+ func (f *fakeRepository) FindNeighbors(
+ 	_ context.Context,
+ 	itemID uuid.UUID,
+@@ -729,10 +814,10 @@ func (f *fakeRepository) DeclineParticipation(
+ 	_ context.Context,
+ 	exchangeID uuid.UUID,
+ 	userID uuid.UUID,
+-) error {
++) ([]exchangemodel.Node, error) {
+ 	f.declinedExchangeID = exchangeID
+ 	f.declinedUserID = userID
+-	return f.declineErr
++	return append([]exchangemodel.Node(nil), f.declineRecovery...), f.declineErr
+ }
+ 
+ func (f *fakeRepository) CompleteParticipation(
+diff --git a/queries/exchange_decision.sql b/queries/exchange_decision.sql
+index ae05963..0cce701 100644
+--- a/queries/exchange_decision.sql
++++ b/queries/exchange_decision.sql
+@@ -24,7 +24,7 @@ WHERE id = sqlc.arg(exchange_id)
+ FOR UPDATE;
+ 
+ -- name: LockExchangeParticipant :one
+-SELECT status
++SELECT status, completion_confirmed_at
+ FROM chain_participants
+ WHERE chain_id = sqlc.arg(exchange_id)
+   AND user_id = sqlc.arg(user_id)
+@@ -53,7 +53,7 @@ WHERE chain_id = sqlc.arg(exchange_id)
+ -- Вещи блокируются в одинаковом порядке UUID. Это защищает конкурирующие обмены
+ -- от двойного резервирования и уменьшает риск взаимной блокировки транзакций.
+ -- name: LockExchangeItems :many
+-SELECT item.id, item.status
++SELECT item.id, item.owner_id, item.status
+ FROM items AS item
+ JOIN chain_participants AS participant
+   ON participant.gives_item_id = item.id
+@@ -107,3 +107,22 @@ UPDATE chains
+ SET status = 'cancelled',
+     closed_at = now()
+ WHERE id = sqlc.arg(exchange_id);
++
++-- Подтверждённый обмен уже зарезервировал вещи. При его отмене освобождаем только
++-- вещи этого обмена и только из reserved: чужое параллельное изменение не затирается.
++-- name: ReleaseExchangeItems :execrows
++UPDATE items
++SET status = 'available'
++WHERE id IN (
++    SELECT gives_item_id
++    FROM chain_participants
++    WHERE chain_id = sqlc.arg(exchange_id)
++)
++  AND status = 'reserved';
++
++-- deals_broken показывает, сколько уже подтверждённых обменов сорвал пользователь.
++-- Отказ от ещё не подтверждённого предложения в этот счётчик не входит.
++-- name: IncrementUserDealsBroken :execrows
++UPDATE users
++SET deals_broken = deals_broken + 1
++WHERE id = sqlc.arg(user_id);

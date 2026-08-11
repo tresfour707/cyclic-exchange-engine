@@ -1,0 +1,1172 @@
+From 9a4f74d06e5529e2c896cbed958db81a7f486f44 Mon Sep 17 00:00:00 2001
+From: tresfour707 <businessqq34@outlook.com>
+Date: Mon, 10 Aug 2026 00:22:27 +0300
+Subject: [PATCH] fix(exchange): prevent duplicate active compositions
+
+
+diff --git a/db/smoke.sql b/db/smoke.sql
+index 013e517..cfeb865 100644
+--- a/db/smoke.sql
++++ b/db/smoke.sql
+@@ -32,8 +32,12 @@ INSERT INTO item_wants (item_id, category_id) VALUES
+     ('bbbbbbbb-0000-0000-0000-000000000000', (SELECT id FROM categories WHERE slug = 'phones')),
+     ('cccccccc-0000-0000-0000-000000000000', (SELECT id FROM categories WHERE slug = 'bikes'));
+ 
+-INSERT INTO chains (id, signature)
+-VALUES ('dddddddd-0000-0000-0000-000000000000', 'smoke:dddddddd-0000-0000-0000-000000000000');
++INSERT INTO chains (id, signature, composition_key)
++VALUES (
++    'dddddddd-0000-0000-0000-000000000000',
++    'smoke:dddddddd-0000-0000-0000-000000000000',
++    'aaaaaaaa-0000-0000-0000-000000000000|bbbbbbbb-0000-0000-0000-000000000000|cccccccc-0000-0000-0000-000000000000'
++);
+ 
+ INSERT INTO chain_participants (chain_id, user_id, gives_item_id, receives_item_id, position) VALUES
+     ('dddddddd-0000-0000-0000-000000000000', '11111111-1111-1111-1111-111111111111',
+@@ -273,12 +277,26 @@ END $$;
+ -- 19. подпись занята, пока обмен открыт
+ DO $$
+ BEGIN
+-    INSERT INTO chains (signature) VALUES ('smoke:dddddddd-0000-0000-0000-000000000000');
++    INSERT INTO chains (signature, composition_key)
++    VALUES ('smoke:dddddddd-0000-0000-0000-000000000000', 'smoke:different-composition');
+     RAISE EXCEPTION 'второе открытое предложение с той же подписью прошло';
+ EXCEPTION WHEN unique_violation THEN
+     RAISE NOTICE 'ok 19: открытый обмен с той же подписью не создаётся';
+ END $$;
+ 
++-- 19b. Другая перестановка того же набора вещей тоже не создаёт второй обмен.
++DO $$
++BEGIN
++    INSERT INTO chains (signature, composition_key)
++    VALUES (
++        'smoke:reverse-direction',
++        'aaaaaaaa-0000-0000-0000-000000000000|bbbbbbbb-0000-0000-0000-000000000000|cccccccc-0000-0000-0000-000000000000'
++    );
++    RAISE EXCEPTION 'второй активный обмен с тем же набором вещей прошёл';
++EXCEPTION WHEN unique_violation THEN
++    RAISE NOTICE 'ok 19b: один набор вещей не создаёт разные активные перестановки';
++END $$;
++
+ -- 20. отменённый обмен подпись не держит: иначе вытесненная цепочка не собралась бы
+ -- заново после срыва той, что её вытеснила. Кейс идёт последним: он меняет статус
+ -- цепочки, на которой стоят проверки выше.
+@@ -287,10 +305,18 @@ BEGIN
+     UPDATE chains SET status = 'cancelled', closed_at = now()
+     WHERE id = 'dddddddd-0000-0000-0000-000000000000';
+ 
+-    INSERT INTO chains (signature, status, closed_at)
+-    VALUES ('smoke:dddddddd-0000-0000-0000-000000000000', 'cancelled', now());
+-    INSERT INTO chains (signature)
+-    VALUES ('smoke:dddddddd-0000-0000-0000-000000000000');
++    INSERT INTO chains (signature, composition_key, status, closed_at)
++    VALUES (
++        'smoke:dddddddd-0000-0000-0000-000000000000',
++        'aaaaaaaa-0000-0000-0000-000000000000|bbbbbbbb-0000-0000-0000-000000000000|cccccccc-0000-0000-0000-000000000000',
++        'cancelled',
++        now()
++    );
++    INSERT INTO chains (signature, composition_key)
++    VALUES (
++        'smoke:dddddddd-0000-0000-0000-000000000000',
++        'aaaaaaaa-0000-0000-0000-000000000000|bbbbbbbb-0000-0000-0000-000000000000|cccccccc-0000-0000-0000-000000000000'
++    );
+ 
+     RAISE NOTICE 'ok 20: отменённая подпись не мешает ни истории отмен, ни новому предложению';
+ END $$;
+@@ -338,8 +364,10 @@ END $$;
+ -- цепочки выше: она к этому моменту уже отменена кейсом 20.
+ DO $$
+ BEGIN
+-    INSERT INTO chains (signature, status) VALUES ('smoke:delivering', 'delivering');
+-    INSERT INTO chains (signature) VALUES ('smoke:delivering');
++    INSERT INTO chains (signature, composition_key, status)
++    VALUES ('smoke:delivering', 'smoke:delivering-composition', 'delivering');
++    INSERT INTO chains (signature, composition_key)
++    VALUES ('smoke:delivering', 'smoke:another-composition');
+     RAISE EXCEPTION 'второе предложение с подписью доставляемого обмена прошло';
+ EXCEPTION WHEN unique_violation THEN
+     RAISE NOTICE 'ok 23: обмен в доставке держит свою подпись';
+diff --git a/docs/db.md b/docs/db.md
+index 5f5c8ac..551e16c 100644
+--- a/docs/db.md
++++ b/docs/db.md
+@@ -78,6 +78,8 @@ erDiagram
+     chains {
+         uuid         id PK
+         chain_status status
++        text         signature
++        text         composition_key
+         timestamptz  closed_at
+     }
+     chain_participants {
+@@ -167,7 +169,9 @@ erDiagram
+ | Колонка | Тип | Почему такой |
+ |---|---|---|
+ | `id` | `uuid` | Публичный идентификатор цепочки |
+-| `status` | `chain_status` | ENUM `proposed / confirmed / completed / cancelled` |
++| `status` | `chain_status` | ENUM `proposed / confirmed / delivering / delivered / completed / cancelled` |
++| `signature` | `text` | Канонический набор направленных передач; одинаков для разных стартовых точек одного обхода |
++| `composition_key` | `text` | Отсортированные ID отдаваемых вещей; одинаков для любых перестановок и направлений одного состава |
+ | `closed_at` | `timestamptz` NULL | Заполняется в терминальном состоянии; NULL = цепочка ещё живая |
+ 
+ ### `chain_participants`
+@@ -197,6 +201,11 @@ Go-константы (`ChainStatusProposed`), опечатка в статус
+ Частичного unique-индекса по `chain_participants` намеренно нет: он не видит статус
+ цепочки и залочил бы вещь навсегда после отмены обмена.
+ 
++Пока обмен только `proposed`, одна вещь может находиться в нескольких разных вариантах:
++пользователь выбирает лучший. Но один и тот же набор вещей не дублируется благодаря
++частичному unique-индексу по `chains.composition_key`. Когда один вариант подтверждён,
++транзакция резервирует вещи и отменяет все конкурирующие предложения.
++
+ **Почему «хочу» привязано к вещи, а не к пользователю.** `item_wants(item_id, category_id)`
+ делает ребро графа однозначным: эта вещь отдаётся за эту категорию. Если желания привязать
+ к пользователю, то при двух вещах и двух желаниях матчинг не знает, что за что отдаётся.
+diff --git a/docs/exchange-recovery.md b/docs/exchange-recovery.md
+index d80c6ec..b836366 100644
+--- a/docs/exchange-recovery.md
++++ b/docs/exchange-recovery.md
+@@ -26,23 +26,25 @@
+ 
+ ## Повторный поиск
+ 
+-После успешного коммита сервис запускает DFS от каждого объявления отменённого обмена —
+-независимо от того, был обмен подтверждён или только предложен. У отказа от предложения
++После успешного коммита сервис последовательно пробует DFS от объявлений отменённого обмена
++до первого успешно сохранённого нового варианта — независимо от того, был обмен подтверждён
++или только предложен. У отказа от предложения
+ граф доступности не меняется, но у всех участников только что пропало единственное
+ предложение, а общей ленты в сервисе нет: без перепоиска они остались бы вообще без
+ вариантов.
+ 
+-Саму только что отменённую комбинацию сервис в этом запуске пропускает — её подпись
+-возвращает `decline` из той же транзакции, — но продолжает обход и может сохранить обмен с
+-другим составом объявлений.
++Саму только что отменённую комбинацию сервис в этом запуске пропускает — её канонический
++`composition_key` возвращает `decline` из той же транзакции. Ключ не зависит от направления
++обхода, поэтому тот же набор нельзя вернуть перестановкой участников. После первого
++успешного сохранения recovery полностью завершается, а не продолжает поиск от следующей вещи.
+ 
+ Цепочка, которую закрыл не отказ участника, а чужое подтверждение (её вещь ушла в другой
+ обмен), при этом собирается заново: подпись занята только у открытых обменов, поэтому у
+ отменённого состава нет вечного запрета. Раньше был, и восстановление не срабатывало ровно
+ в том сценарии, ради которого написано (issue #55).
+ 
+-Одинаковый найденный цикл не сохраняется несколько раз при старте DFS с разных его
+-объявлений: сервис сравнивает наборы ID без учёта порядка обхода.
++Одинаковый набор не сохраняется несколько раз и при параллельных запусках: частичный
++`UNIQUE`-индекс по `chains.composition_key` является последним арбитром в PostgreSQL.
+ 
+ Повторный поиск — дополнительная операция. Если база уже сохранила отказ, а поиск нового
+ варианта завершился ошибкой, HTTP-запрос всё равно возвращает успех, а ошибка попадает в
+diff --git a/docs/exchange-search.md b/docs/exchange-search.md
+index 26e65c8..5c24103 100644
+--- a/docs/exchange-search.md
++++ b/docs/exchange-search.md
+@@ -130,23 +130,27 @@ DFS возвращает последовательность объявлени
+ Если запись хотя бы одного участника завершилась ошибкой, PostgreSQL откатывает всю
+ транзакцию. Полупустого обмена в базе не остаётся.
+ 
+-### Как защищаемся от точных повторов
++### Как защищаемся от повторов
+ 
+ Для каждого обмена service строит каноническую подпись из направленных передач
+ `gives_item_id → receives_item_id`. Пары сортируются, поэтому обход одного цикла с другой
+ стартовой вершины даёт ту же подпись. Изменение хотя бы одного объявления или направления
+ передачи создаёт другую подпись.
+ 
+-Подпись хранится в `chains.signature` под частичным `UNIQUE`-индексом — он покрывает только
+-`proposed` и `confirmed`. Поэтому два параллельных DFS не могут сохранить один точный цикл
+-дважды: первая транзакция создаёт обмен, а вторая получает конфликт подписи. Конфликт
+-считается нормальным результатом поиска, после него service исключает уже существующий цикл
+-и пробует следующую альтернативу.
++Направленная подпись хранится в `chains.signature`. Дополнительно service строит
++`composition_key` только из отсортированных `gives_item_id`. Поэтому разные направления и
++перестановки одного набора вещей имеют разные `signature`, но одинаковый `composition_key`.
++
++Оба ключа защищены частичными `UNIQUE`-индексами для активных статусов `proposed`,
++`confirmed`, `delivering` и `delivered`. Два параллельных DFS могут одновременно не увидеть
++результат друг друга при чтении, но PostgreSQL атомарно пропустит только один `INSERT`.
++Конфликт считается нормальным результатом поиска: service исключает этот состав и пробует
++следующую альтернативу.
+ 
+ Закрытый обмен подпись не держит. Раньше держал, и это молча запрещало навсегда любую
+ комбинацию, которая хоть раз закрылась, — в том числе ту, которую никто не отклонял, а
+ вытеснило чужое подтверждение (issue #55). Инвариант звучит как «не может быть двух
+-**открытых** предложений с одним составом», поэтому индекс ровно такой и есть.
++**активных** обменов с одним набором вещей», поэтому закрытые строки индексы не удерживают.
+ 
+ ## Чем помнится отказ
+ 
+@@ -172,9 +176,9 @@ DFS возвращает последовательность объявлени
+ Срыв уже подтверждённого обмена отказом не считается: там сорвалась передача, а не разонравилась
+ вещь, и за это отвечает `deals_broken`.
+ 
+-Раз подпись отменённого обмена свободна, перепоиск после срыва получает её из БД и
+-исключает на время своего запуска: иначе DFS предложил бы только что сорванный состав
+-обратно тем же участникам.
++Раз ключ закрытого обмена снова свободен, перепоиск после срыва получает его из БД и
++исключает на время своего запуска: иначе DFS предложил бы только что сорванный набор вещей
++обратно тем же участникам, возможно в другом направлении.
+ 
+ ## Когда поиск запускается повторно
+ 
+diff --git a/internal/db/exchange_decision.sql.go b/internal/db/exchange_decision.sql.go
+index 6f2cade..d718cb9 100644
+--- a/internal/db/exchange_decision.sql.go
++++ b/internal/db/exchange_decision.sql.go
+@@ -161,15 +161,16 @@ func (q *Queries) IncrementUserDealsBroken(ctx context.Context, userID pgtype.UU
+ }
+ 
+ const lockExchange = `-- name: LockExchange :one
+-SELECT status, signature
++SELECT status, signature, composition_key
+ FROM chains
+ WHERE id = $1
+ FOR UPDATE
+ `
+ 
+ type LockExchangeRow struct {
+-	Status    ChainStatus
+-	Signature string
++	Status         ChainStatus
++	Signature      string
++	CompositionKey string
+ }
+ 
+ // Строка обмена блокируется первой. Поэтому два одновременных решения по одному
+@@ -177,7 +178,7 @@ type LockExchangeRow struct {
+ func (q *Queries) LockExchange(ctx context.Context, exchangeID pgtype.UUID) (LockExchangeRow, error) {
+ 	row := q.db.QueryRow(ctx, lockExchange, exchangeID)
+ 	var i LockExchangeRow
+-	err := row.Scan(&i.Status, &i.Signature)
++	err := row.Scan(&i.Status, &i.Signature, &i.CompositionKey)
+ 	return i, err
+ }
+ 
+diff --git a/internal/db/exchange_save.sql.go b/internal/db/exchange_save.sql.go
+index a673329..61c08ce 100644
+--- a/internal/db/exchange_save.sql.go
++++ b/internal/db/exchange_save.sql.go
+@@ -12,17 +12,22 @@ import (
+ )
+ 
+ const createExchange = `-- name: CreateExchange :one
+-INSERT INTO chains (signature)
+-VALUES ($1)
+-ON CONFLICT (signature) WHERE status IN ('proposed', 'confirmed', 'delivering', 'delivered') DO NOTHING
++INSERT INTO chains (signature, composition_key)
++VALUES ($1, $2)
++ON CONFLICT DO NOTHING
+ RETURNING id
+ `
+ 
+-// Подпись уникальна только среди открытых обменов, поэтому арбитром выступает
+-// частичный индекс. Без повторения его предиката Postgres не выводит индекс как
+-// арбитра и падает на ON CONFLICT.
+-func (q *Queries) CreateExchange(ctx context.Context, signature string) (pgtype.UUID, error) {
+-	row := q.db.QueryRow(ctx, createExchange, signature)
++type CreateExchangeParams struct {
++	Signature      string
++	CompositionKey string
++}
++
++// Направленная подпись сохраняется для диагностики, а composition_key защищает
++// фактический набор объявлений. Безымянный ON CONFLICT учитывает оба частичных
++// уникальных индекса и атомарно гасит гонку параллельных DFS.
++func (q *Queries) CreateExchange(ctx context.Context, arg CreateExchangeParams) (pgtype.UUID, error) {
++	row := q.db.QueryRow(ctx, createExchange, arg.Signature, arg.CompositionKey)
+ 	var id pgtype.UUID
+ 	err := row.Scan(&id)
+ 	return id, err
+diff --git a/internal/db/models.go b/internal/db/models.go
+index 7a8d8fe..47159d0 100644
+--- a/internal/db/models.go
++++ b/internal/db/models.go
+@@ -388,12 +388,13 @@ type Category struct {
+ }
+ 
+ type Chain struct {
+-	ID        pgtype.UUID
+-	Status    ChainStatus
+-	CreatedAt pgtype.Timestamptz
+-	UpdatedAt pgtype.Timestamptz
+-	ClosedAt  pgtype.Timestamptz
+-	Signature string
++	ID             pgtype.UUID
++	Status         ChainStatus
++	CreatedAt      pgtype.Timestamptz
++	UpdatedAt      pgtype.Timestamptz
++	ClosedAt       pgtype.Timestamptz
++	Signature      string
++	CompositionKey string
+ }
+ 
+ type ChainMessage struct {
+diff --git a/internal/exchange/handler/decision_integration_test.go b/internal/exchange/handler/decision_integration_test.go
+index 3cad125..c3e9f20 100644
+--- a/internal/exchange/handler/decision_integration_test.go
++++ b/internal/exchange/handler/decision_integration_test.go
+@@ -31,7 +31,7 @@ func TestExchangeDecisionsIntegration(t *testing.T) {
+ 	}
+ 
+ 	users := []uuid.UUID{uuid.New(), uuid.New(), uuid.New()}
+-	items := []uuid.UUID{uuid.New(), uuid.New(), uuid.New()}
++	items := []uuid.UUID{uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()}
+ 	t.Cleanup(func() {
+ 		cleanupIntegrationData(context.Background(), pool, users, items)
+ 		pool.Close()
+@@ -48,7 +48,10 @@ func TestExchangeDecisionsIntegration(t *testing.T) {
+ 		if err != nil {
+ 			t.Fatalf("create user %d: %v", index, err)
+ 		}
++	}
+ 
++	itemOwners := []uuid.UUID{users[0], users[1], users[2], users[1], users[2]}
++	for index, itemID := range items {
+ 		_, err = pool.Exec(ctx, `
+ 			INSERT INTO items (id, owner_id, category_id, title, photo_urls)
+ 			VALUES (
+@@ -58,8 +61,8 @@ func TestExchangeDecisionsIntegration(t *testing.T) {
+ 				$3,
+ 				ARRAY['https://example.com/decision.jpg']
+ 			)`,
+-			items[index],
+-			userID,
++			itemID,
++			itemOwners[index],
+ 			"Decision integration item",
+ 		)
+ 		if err != nil {
+@@ -72,11 +75,16 @@ func TestExchangeDecisionsIntegration(t *testing.T) {
+ 		{UserID: users[1], GivesItemID: items[1], ReceivesItemID: items[2], Position: 1},
+ 		{UserID: users[2], GivesItemID: items[2], ReceivesItemID: items[0], Position: 2},
+ 	}
+-	competingParticipants := []exchangemodel.Participant{
++	reversedParticipants := []exchangemodel.Participant{
+ 		{UserID: users[0], GivesItemID: items[0], ReceivesItemID: items[2], Position: 0},
+ 		{UserID: users[1], GivesItemID: items[1], ReceivesItemID: items[0], Position: 1},
+ 		{UserID: users[2], GivesItemID: items[2], ReceivesItemID: items[1], Position: 2},
+ 	}
++	competingParticipants := []exchangemodel.Participant{
++		{UserID: users[0], GivesItemID: items[0], ReceivesItemID: items[3], Position: 0},
++		{UserID: users[1], GivesItemID: items[3], ReceivesItemID: items[4], Position: 1},
++		{UserID: users[2], GivesItemID: items[4], ReceivesItemID: items[0], Position: 2},
++	}
+ 
+ 	repository := exchangerepository.New(pool)
+ 	service := exchangeservice.New(repository)
+@@ -87,6 +95,9 @@ func TestExchangeDecisionsIntegration(t *testing.T) {
+ 	if _, err := repository.SaveExchange(ctx, exchangemodel.Exchange{Participants: participants}); !errors.Is(err, exchangerepository.ErrDuplicateExchange) {
+ 		t.Fatalf("create exact duplicate error = %v, want %v", err, exchangerepository.ErrDuplicateExchange)
+ 	}
++	if _, err := repository.SaveExchange(ctx, exchangemodel.Exchange{Participants: reversedParticipants}); !errors.Is(err, exchangerepository.ErrDuplicateExchange) {
++		t.Fatalf("create reordered composition error = %v, want %v", err, exchangerepository.ErrDuplicateExchange)
++	}
+ 	secondExchangeID, err := repository.SaveExchange(ctx, exchangemodel.Exchange{Participants: competingParticipants})
+ 	if err != nil {
+ 		t.Fatalf("create competing exchange: %v", err)
+@@ -102,9 +113,13 @@ func TestExchangeDecisionsIntegration(t *testing.T) {
+ 		t.Fatalf("outsider confirm status = %d, want %d", outsiderResponse.Code, http.StatusForbidden)
+ 	}
+ 
+-	for _, exchangeID := range []uuid.UUID{firstExchangeID, secondExchangeID} {
+-		for index := 0; index < len(participants)-1; index++ {
+-			if err := service.ConfirmParticipation(ctx, exchangeID, participants[index].UserID); err != nil {
++	exchangeParticipants := map[uuid.UUID][]exchangemodel.Participant{
++		firstExchangeID:  participants,
++		secondExchangeID: competingParticipants,
++	}
++	for exchangeID, candidateParticipants := range exchangeParticipants {
++		for index := 0; index < len(candidateParticipants)-1; index++ {
++			if err := service.ConfirmParticipation(ctx, exchangeID, candidateParticipants[index].UserID); err != nil {
+ 				t.Fatalf("confirm exchange %s participant %d: %v", exchangeID, index, err)
+ 			}
+ 		}
+@@ -120,12 +135,13 @@ func TestExchangeDecisionsIntegration(t *testing.T) {
+ 		waitGroup.Add(1)
+ 		go func(exchangeID uuid.UUID) {
+ 			defer waitGroup.Done()
++			candidateParticipants := exchangeParticipants[exchangeID]
+ 			results <- result{
+ 				exchangeID: exchangeID,
+ 				err: service.ConfirmParticipation(
+ 					ctx,
+ 					exchangeID,
+-					participants[len(participants)-1].UserID,
++					candidateParticipants[len(candidateParticipants)-1].UserID,
+ 				),
+ 			}
+ 		}(exchangeID)
+@@ -191,10 +207,16 @@ func TestExchangeDecisionsIntegration(t *testing.T) {
+ 		t.Fatal("competing exchange closed_at is nil")
+ 	}
+ 	for _, participant := range cancelled.Participants {
+-		if participant.GivesItem.Status != "reserved" {
++		wantStatus := "available"
++		if participant.GivesItem.ID == items[0] {
++			wantStatus = "reserved"
++		}
++		if participant.GivesItem.Status != wantStatus {
+ 			t.Fatalf(
+-				"cancelled competing exchange released an item from confirmed exchange: status = %q",
++				"cancelled competing item %s status = %q, want %q",
++				participant.GivesItem.ID,
+ 				participant.GivesItem.Status,
++				wantStatus,
+ 			)
+ 		}
+ 	}
+diff --git a/internal/exchange/handler/recovery_integration_test.go b/internal/exchange/handler/recovery_integration_test.go
+index 4967094..beda155 100644
+--- a/internal/exchange/handler/recovery_integration_test.go
++++ b/internal/exchange/handler/recovery_integration_test.go
+@@ -4,7 +4,9 @@ package handler
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"os"
++	"sync"
+ 	"testing"
+ 
+ 	"github.com/google/uuid"
+@@ -16,6 +18,71 @@ import (
+ 	exchangeservice "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/service"
+ )
+ 
++func TestExchangeCompositionUniquenessIntegration(t *testing.T) {
++	databaseURL := os.Getenv("DATABASE_URL")
++	if databaseURL == "" {
++		t.Skip("DATABASE_URL is not set")
++	}
++
++	ctx := context.Background()
++	pool, err := pgxpool.New(ctx, databaseURL)
++	if err != nil {
++		t.Fatalf("open database: %v", err)
++	}
++	users, items := seedExchangeGraph(
++		t,
++		ctx,
++		pool,
++		"composition-race",
++		[]string{"books", "hobby", "sports"},
++		[]string{"hobby", "sports", "books"},
++	)
++
++	forward := exchangemodel.Exchange{Participants: []exchangemodel.Participant{
++		{UserID: users[0], GivesItemID: items[0], ReceivesItemID: items[1], Position: 0},
++		{UserID: users[1], GivesItemID: items[1], ReceivesItemID: items[2], Position: 1},
++		{UserID: users[2], GivesItemID: items[2], ReceivesItemID: items[0], Position: 2},
++	}}
++	reversed := exchangemodel.Exchange{Participants: []exchangemodel.Participant{
++		{UserID: users[0], GivesItemID: items[0], ReceivesItemID: items[2], Position: 0},
++		{UserID: users[2], GivesItemID: items[2], ReceivesItemID: items[1], Position: 1},
++		{UserID: users[1], GivesItemID: items[1], ReceivesItemID: items[0], Position: 2},
++	}}
++
++	repository := exchangerepository.New(pool)
++	errorsCh := make(chan error, 2)
++	var waitGroup sync.WaitGroup
++	for _, exchange := range []exchangemodel.Exchange{forward, reversed} {
++		waitGroup.Add(1)
++		go func(exchange exchangemodel.Exchange) {
++			defer waitGroup.Done()
++			_, saveErr := repository.SaveExchange(ctx, exchange)
++			errorsCh <- saveErr
++		}(exchange)
++	}
++	waitGroup.Wait()
++	close(errorsCh)
++
++	saved := 0
++	duplicates := 0
++	for saveErr := range errorsCh {
++		switch {
++		case saveErr == nil:
++			saved++
++		case errors.Is(saveErr, exchangerepository.ErrDuplicateExchange):
++			duplicates++
++		default:
++			t.Fatalf("save concurrent composition: %v", saveErr)
++		}
++	}
++	if saved != 1 || duplicates != 1 {
++		t.Fatalf("concurrent saves: saved=%d duplicates=%d, want 1 and 1", saved, duplicates)
++	}
++	if found := proposedExchangesWithItems(t, ctx, pool, items...); len(found) != 1 {
++		t.Fatalf("active exchanges with same composition = %d, want 1", len(found))
++	}
++}
++
+ func TestExchangeRecoveryIntegration(t *testing.T) {
+ 	databaseURL := os.Getenv("DATABASE_URL")
+ 	if databaseURL == "" {
+diff --git a/internal/exchange/model/exchange.go b/internal/exchange/model/exchange.go
+index c780ffc..1d9acd9 100644
+--- a/internal/exchange/model/exchange.go
++++ b/internal/exchange/model/exchange.go
+@@ -34,3 +34,15 @@ func (e Exchange) Signature() string {
+ 	sort.Strings(transfers)
+ 	return strings.Join(transfers, "|")
+ }
++
++// CompositionKey identifies the set of items independently of traversal start
++// and transfer direction. Signature still describes the exact directed cycle.
++func (e Exchange) CompositionKey() string {
++	items := make([]string, len(e.Participants))
++	for index, participant := range e.Participants {
++		items[index] = participant.GivesItemID.String()
++	}
++
++	sort.Strings(items)
++	return strings.Join(items, "|")
++}
+diff --git a/internal/exchange/model/exchange_test.go b/internal/exchange/model/exchange_test.go
+index b93a335..fd9081b 100644
+--- a/internal/exchange/model/exchange_test.go
++++ b/internal/exchange/model/exchange_test.go
+@@ -36,3 +36,26 @@ func TestExchangeSignaturePreservesTransfersAndIgnoresParticipantOrder(t *testin
+ 		t.Fatalf("reversed transfer direction must produce another signature: %q", first.Signature())
+ 	}
+ }
++
++func TestExchangeCompositionKeyIgnoresOrderAndTransferDirection(t *testing.T) {
++	t.Parallel()
++
++	itemA := uuid.MustParse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
++	itemB := uuid.MustParse("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")
++	itemC := uuid.MustParse("cccccccc-cccc-cccc-cccc-cccccccccccc")
++
++	forward := Exchange{Participants: []Participant{
++		{GivesItemID: itemA, ReceivesItemID: itemB},
++		{GivesItemID: itemB, ReceivesItemID: itemC},
++		{GivesItemID: itemC, ReceivesItemID: itemA},
++	}}
++	reversed := Exchange{Participants: []Participant{
++		{GivesItemID: itemC, ReceivesItemID: itemB},
++		{GivesItemID: itemA, ReceivesItemID: itemC},
++		{GivesItemID: itemB, ReceivesItemID: itemA},
++	}}
++
++	if forward.CompositionKey() != reversed.CompositionKey() {
++		t.Fatalf("composition keys differ: %q != %q", forward.CompositionKey(), reversed.CompositionKey())
++	}
++}
+diff --git a/internal/exchange/repository/admin.go b/internal/exchange/repository/admin.go
+index 03ec83a..ade0550 100644
+--- a/internal/exchange/repository/admin.go
++++ b/internal/exchange/repository/admin.go
+@@ -97,8 +97,8 @@ func (r *Repository) CancelByAdmin(
+ 	adminID uuid.UUID,
+ ) ([]exchangemodel.Node, string, error) {
+ 	var (
+-		recoveryNodes []exchangemodel.Node
+-		signature     string
++		recoveryNodes  []exchangemodel.Node
++		compositionKey string
+ 	)
+ 
+ 	err := r.transactions.WithinTransaction(ctx, func(queries exchangeWriteQueries) error {
+@@ -123,7 +123,7 @@ func (r *Repository) CancelByAdmin(
+ 		default:
+ 			return ErrConflict
+ 		}
+-		signature = exchange.Signature
++		compositionKey = exchange.CompositionKey
+ 
+ 		items, err := queries.LockExchangeItems(ctx, pgUUID(exchangeID))
+ 		if err != nil {
+@@ -184,5 +184,5 @@ func (r *Repository) CancelByAdmin(
+ 		return nil, "", fmt.Errorf("admin cancel exchange: %w", err)
+ 	}
+ 
+-	return recoveryNodes, signature, nil
++	return recoveryNodes, compositionKey, nil
+ }
+diff --git a/internal/exchange/repository/admin_test.go b/internal/exchange/repository/admin_test.go
+index d56892b..420b70e 100644
+--- a/internal/exchange/repository/admin_test.go
++++ b/internal/exchange/repository/admin_test.go
+@@ -149,15 +149,15 @@ func TestAdminCancelProposedExchange(t *testing.T) {
+ 	repository := newRepository(&fakeNeighborQueries{}, transactions)
+ 
+ 	adminID := uuid.New()
+-	nodes, signature, err := repository.CancelByAdmin(context.Background(), uuid.New(), adminID)
++	nodes, composition, err := repository.CancelByAdmin(context.Background(), uuid.New(), adminID)
+ 	if err != nil {
+ 		t.Fatalf("CancelByAdmin() error = %v", err)
+ 	}
+ 	if len(nodes) != 1 || nodes[0].ItemID != itemID || nodes[0].OwnerID != ownerID {
+ 		t.Fatalf("recovery nodes = %+v, want item %s owned by %s", nodes, itemID, ownerID)
+ 	}
+-	if signature != queries.chainSignature {
+-		t.Fatalf("cancelled signature = %q, want %q", signature, queries.chainSignature)
++	if composition != queries.chainComposition {
++		t.Fatalf("cancelled composition = %q, want %q", composition, queries.chainComposition)
+ 	}
+ 	if !queries.decisionItemsLocked || !queries.cancelled || queries.releaseCalled {
+ 		t.Fatalf(
+diff --git a/internal/exchange/repository/decision.go b/internal/exchange/repository/decision.go
+index 0b5abba..4bc8fdd 100644
+--- a/internal/exchange/repository/decision.go
++++ b/internal/exchange/repository/decision.go
+@@ -27,16 +27,16 @@ func (r *Repository) ConfirmParticipation(
+ }
+ 
+ // DeclineParticipation отменяет обмен и возвращает объявления, освободившиеся для нового
+-// поиска, вместе с подписью отменённого обмена: она уникальна только среди открытых
+-// обменов, поэтому без неё перепоиск тут же переподставил бы только что сорванный состав.
++// поиска, вместе с ключом состава отменённого обмена. Он не зависит от направления
++// обхода, поэтому перепоиск не вернёт тот же набор вещей другой перестановкой.
+ func (r *Repository) DeclineParticipation(
+ 	ctx context.Context,
+ 	exchangeID uuid.UUID,
+ 	userID uuid.UUID,
+ ) ([]exchangemodel.Node, string, error) {
+ 	var (
+-		recoveryNodes []exchangemodel.Node
+-		signature     string
++		recoveryNodes  []exchangemodel.Node
++		compositionKey string
+ 	)
+ 
+ 	err := r.transactions.WithinTransaction(ctx, func(queries exchangeWriteQueries) error {
+@@ -55,7 +55,7 @@ func (r *Repository) DeclineParticipation(
+ 		if exchangeStatus != db.ChainStatusProposed && exchangeStatus != db.ChainStatusConfirmed {
+ 			return ErrConflict
+ 		}
+-		signature = exchange.Signature
++		compositionKey = exchange.CompositionKey
+ 
+ 		participant, err := queries.LockExchangeParticipant(ctx, db.LockExchangeParticipantParams{
+ 			ExchangeID: pgUUID(exchangeID),
+@@ -139,7 +139,7 @@ func (r *Repository) DeclineParticipation(
+ 		return nil, "", fmt.Errorf("decline exchange participation: %w", err)
+ 	}
+ 
+-	return recoveryNodes, signature, nil
++	return recoveryNodes, compositionKey, nil
+ }
+ 
+ func (r *Repository) decideParticipation(
+diff --git a/internal/exchange/repository/decision_test.go b/internal/exchange/repository/decision_test.go
+index 52e4a29..6baa76d 100644
+--- a/internal/exchange/repository/decision_test.go
++++ b/internal/exchange/repository/decision_test.go
+@@ -167,7 +167,7 @@ func TestDeclineParticipationCancelsExchange(t *testing.T) {
+ 	exchangeID := uuid.New()
+ 	userID := uuid.New()
+ 
+-	nodes, signature, err := repository.DeclineParticipation(context.Background(), exchangeID, userID)
++	nodes, composition, err := repository.DeclineParticipation(context.Background(), exchangeID, userID)
+ 	if err != nil {
+ 		t.Fatalf("DeclineParticipation() error = %v", err)
+ 	}
+@@ -176,8 +176,8 @@ func TestDeclineParticipationCancelsExchange(t *testing.T) {
+ 	if len(nodes) != 1 || nodes[0].ItemID != itemID || nodes[0].OwnerID != ownerID {
+ 		t.Fatalf("recovery nodes = %+v, want item %s owned by %s", nodes, itemID, ownerID)
+ 	}
+-	if signature != queries.chainSignature {
+-		t.Fatalf("cancelled signature = %q, want %q", signature, queries.chainSignature)
++	if composition != queries.chainComposition {
++		t.Fatalf("cancelled composition = %q, want %q", composition, queries.chainComposition)
+ 	}
+ 	wantRefusal := db.RecordItemRefusalParams{ExchangeID: pgUUID(exchangeID), UserID: pgUUID(userID)}
+ 	if len(queries.refusals) != 1 || queries.refusals[0] != wantRefusal {
+@@ -214,15 +214,15 @@ func TestDeclineConfirmedExchangeReleasesItems(t *testing.T) {
+ 	transactions := &fakeTransactionManager{queries: queries}
+ 	repository := newRepository(&fakeNeighborQueries{}, transactions)
+ 
+-	nodes, signature, err := repository.DeclineParticipation(context.Background(), uuid.New(), uuid.New())
++	nodes, composition, err := repository.DeclineParticipation(context.Background(), uuid.New(), uuid.New())
+ 	if err != nil {
+ 		t.Fatalf("DeclineParticipation() error = %v", err)
+ 	}
+ 	if len(nodes) != 1 || nodes[0].ItemID != itemID || nodes[0].OwnerID != ownerID {
+ 		t.Fatalf("recovery nodes = %+v, want item %s owned by %s", nodes, itemID, ownerID)
+ 	}
+-	if signature != queries.chainSignature {
+-		t.Fatalf("cancelled signature = %q, want %q", signature, queries.chainSignature)
++	if composition != queries.chainComposition {
++		t.Fatalf("cancelled composition = %q, want %q", composition, queries.chainComposition)
+ 	}
+ 	// Сорванная сделка — не «не хочу эту вещь», ребро графа остаётся на месте.
+ 	if len(queries.refusals) != 0 {
+@@ -332,6 +332,7 @@ func pendingDecisionQueries() *fakeExchangeWriteQueries {
+ 	return &fakeExchangeWriteQueries{
+ 		chainStatus:       db.ChainStatusProposed,
+ 		chainSignature:    "item-a>item-b|item-b>item-a",
++		chainComposition:  "item-a|item-b",
+ 		participantStatus: db.ParticipantStatusPending,
+ 	}
+ }
+diff --git a/internal/exchange/repository/repository.go b/internal/exchange/repository/repository.go
+index 5a3c59a..1c21fbf 100644
+--- a/internal/exchange/repository/repository.go
++++ b/internal/exchange/repository/repository.go
+@@ -98,7 +98,10 @@ func (r *Repository) SaveExchange(
+ 	var exchangeID uuid.UUID
+ 
+ 	err := r.transactions.WithinTransaction(ctx, func(queries exchangeWriteQueries) error {
+-		id, err := queries.CreateExchange(ctx, exchange.Signature())
++		id, err := queries.CreateExchange(ctx, db.CreateExchangeParams{
++			Signature:      exchange.Signature(),
++			CompositionKey: exchange.CompositionKey(),
++		})
+ 		if errors.Is(err, pgx.ErrNoRows) {
+ 			return ErrDuplicateExchange
+ 		}
+diff --git a/internal/exchange/repository/repository_test.go b/internal/exchange/repository/repository_test.go
+index fcdeae9..0965556 100644
+--- a/internal/exchange/repository/repository_test.go
++++ b/internal/exchange/repository/repository_test.go
+@@ -165,6 +165,10 @@ func TestSaveExchange(t *testing.T) {
+ 	if queries.signature != wantSignature {
+ 		t.Fatalf("signature = %q, want %q", queries.signature, wantSignature)
+ 	}
++	wantComposition := firstItemID.String() + "|" + secondItemID.String()
++	if queries.compositionKey != wantComposition {
++		t.Fatalf("composition key = %q, want %q", queries.compositionKey, wantComposition)
++	}
+ 
+ 	wantParams := []db.CreateExchangeParticipantParams{
+ 		{
+@@ -281,11 +285,13 @@ type fakeExchangeWriteQueries struct {
+ 	exchangeID     pgtype.UUID
+ 	createErr      error
+ 	signature      string
++	compositionKey string
+ 	participantErr error
+ 	participants   []db.CreateExchangeParticipantParams
+ 
+ 	chainStatus                  db.ChainStatus
+ 	chainSignature               string
++	chainComposition             string
+ 	lockExchangeErr              error
+ 	participantStatus            db.ParticipantStatus
+ 	participantCompletedAt       pgtype.Timestamptz
+@@ -429,8 +435,12 @@ func assertRecordedEvents(
+ 	}
+ }
+ 
+-func (f *fakeExchangeWriteQueries) CreateExchange(_ context.Context, signature string) (pgtype.UUID, error) {
+-	f.signature = signature
++func (f *fakeExchangeWriteQueries) CreateExchange(
++	_ context.Context,
++	params db.CreateExchangeParams,
++) (pgtype.UUID, error) {
++	f.signature = params.Signature
++	f.compositionKey = params.CompositionKey
+ 	return f.exchangeID, f.createErr
+ }
+ 
+@@ -447,8 +457,9 @@ func (f *fakeExchangeWriteQueries) LockExchange(
+ 	pgtype.UUID,
+ ) (db.LockExchangeRow, error) {
+ 	return db.LockExchangeRow{
+-		Status:    f.chainStatus,
+-		Signature: f.chainSignature,
++		Status:         f.chainStatus,
++		Signature:      f.chainSignature,
++		CompositionKey: f.chainComposition,
+ 	}, f.lockExchangeErr
+ }
+ 
+diff --git a/internal/exchange/repository/transaction.go b/internal/exchange/repository/transaction.go
+index 9969ef3..82f3a70 100644
+--- a/internal/exchange/repository/transaction.go
++++ b/internal/exchange/repository/transaction.go
+@@ -11,7 +11,7 @@ import (
+ )
+ 
+ type exchangeWriteQueries interface {
+-	CreateExchange(context.Context, string) (pgtype.UUID, error)
++	CreateExchange(context.Context, db.CreateExchangeParams) (pgtype.UUID, error)
+ 	CreateExchangeParticipant(context.Context, db.CreateExchangeParticipantParams) error
+ 	LockExchangeDecisionItems(context.Context, pgtype.UUID) error
+ 	LockExchange(context.Context, pgtype.UUID) (db.LockExchangeRow, error)
+diff --git a/internal/exchange/service/admin_test.go b/internal/exchange/service/admin_test.go
+index 40acae1..aca5086 100644
+--- a/internal/exchange/service/admin_test.go
++++ b/internal/exchange/service/admin_test.go
+@@ -16,8 +16,8 @@ func TestCancelByAdminRecoversWithoutRecreatingCancelledCycle(t *testing.T) {
+ 	nodes := makeNodes(3)
+ 	repository := &fakeRepository{
+ 		adminCancel: fakeAdminCancellation{
+-			recovery:  nodes,
+-			signature: cycleKey(nodes),
++			recovery:    nodes,
++			composition: compositionKey(nodes),
+ 		},
+ 		neighbors: cycleGraph(nodes),
+ 	}
+@@ -41,8 +41,8 @@ func TestCancelByAdminRecoversWithAlternativeCycle(t *testing.T) {
+ 	alternative := testNode(4)
+ 	repository := &fakeRepository{
+ 		adminCancel: fakeAdminCancellation{
+-			recovery:  original,
+-			signature: cycleKey(original),
++			recovery:    original,
++			composition: compositionKey(original),
+ 		},
+ 		neighbors: map[uuid.UUID][]exchangemodel.Node{
+ 			original[0].ItemID: {original[1]},
+@@ -60,6 +60,33 @@ func TestCancelByAdminRecoversWithAlternativeCycle(t *testing.T) {
+ 	}
+ }
+ 
++func TestRecoveryStopsAfterFirstSavedExchange(t *testing.T) {
++	t.Parallel()
++
++	first := makeNodes(3)
++	second := []exchangemodel.Node{testNode(4), testNode(5), testNode(6)}
++	recovery := append(append([]exchangemodel.Node(nil), first...), second...)
++	neighbors := cycleGraph(first)
++	for itemID, candidates := range cycleGraph(second) {
++		neighbors[itemID] = candidates
++	}
++
++	repository := &fakeRepository{
++		adminCancel: fakeAdminCancellation{
++			recovery:    recovery,
++			composition: "cancelled-composition",
++		},
++		neighbors: neighbors,
++	}
++
++	if err := New(repository).CancelByAdmin(context.Background(), uuid.New(), uuid.New()); err != nil {
++		t.Fatalf("CancelByAdmin() error = %v", err)
++	}
++	if repository.saveCalls != 1 {
++		t.Fatalf("SaveExchange() calls = %d, want recovery to stop after first success", repository.saveCalls)
++	}
++}
++
+ func TestCancelByAdminWrapsRepositoryError(t *testing.T) {
+ 	t.Parallel()
+ 
+diff --git a/internal/exchange/service/service.go b/internal/exchange/service/service.go
+index 9a4fd6c..667d292 100644
+--- a/internal/exchange/service/service.go
++++ b/internal/exchange/service/service.go
+@@ -75,7 +75,7 @@ func (s *Service) FindCycle(ctx context.Context, start exchangemodel.Node) ([]ex
+ func (s *Service) findCycle(
+ 	ctx context.Context,
+ 	start exchangemodel.Node,
+-	excludedCycles map[string]struct{},
++	excludedCompositions map[string]struct{},
+ ) ([]exchangemodel.Node, error) {
+ 	path := []exchangemodel.Node{start}
+ 	visitedItems := map[uuid.UUID]struct{}{start.ItemID: {}}
+@@ -99,7 +99,7 @@ func (s *Service) findCycle(
+ 			if next.ItemID == start.ItemID {
+ 				if len(path) >= 2 {
+ 					candidate := append([]exchangemodel.Node(nil), path...)
+-					if _, excluded := excludedCycles[cycleKey(candidate)]; excluded {
++					if _, excluded := excludedCompositions[compositionKey(candidate)]; excluded {
+ 						continue
+ 					}
+ 
+@@ -200,10 +200,10 @@ func (s *Service) FindAndSave(
+ 	ctx context.Context,
+ 	start exchangemodel.Node,
+ ) (exchangemodel.SearchResult, error) {
+-	excludedCycles := make(map[string]struct{})
++	excludedCompositions := make(map[string]struct{})
+ 
+ 	for {
+-		cycle, err := s.findCycle(ctx, start, excludedCycles)
++		cycle, err := s.findCycle(ctx, start, excludedCompositions)
+ 		if err != nil {
+ 			return exchangemodel.SearchResult{}, fmt.Errorf("search exchange: %w", err)
+ 		}
+@@ -213,9 +213,9 @@ func (s *Service) FindAndSave(
+ 
+ 		exchangeID, err := s.SaveCycle(ctx, cycle)
+ 		if errors.Is(err, ErrDuplicateExchange) {
+-			// Подпись уже могла существовать до запуска поиска или быть сохранена
+-			// параллельным DFS. Исключаем этот цикл и ищем следующую альтернативу.
+-			excludedCycles[cycleKey(cycle)] = struct{}{}
++			// Этот набор вещей уже мог существовать до запуска поиска или быть сохранён
++			// параллельным DFS. Исключаем состав и ищем следующую альтернативу.
++			excludedCompositions[compositionKey(cycle)] = struct{}{}
+ 			continue
+ 		}
+ 		if err != nil {
+@@ -278,7 +278,7 @@ func (s *Service) DeclineParticipation(
+ 	exchangeID uuid.UUID,
+ 	userID uuid.UUID,
+ ) error {
+-	recoveryNodes, cancelledSignature, err := s.repository.DeclineParticipation(ctx, exchangeID, userID)
++	recoveryNodes, cancelledComposition, err := s.repository.DeclineParticipation(ctx, exchangeID, userID)
+ 	if err != nil {
+ 		return fmt.Errorf("decline exchange participation: %w", err)
+ 	}
+@@ -286,7 +286,7 @@ func (s *Service) DeclineParticipation(
+ 	// Отмена уже зафиксирована в БД. Ошибка дополнительного поиска не должна
+ 	// превращать успешный decline в HTTP 500: клиент иначе повторит запрос к уже
+ 	// закрытому обмену. Поэтому поиск выполняется best effort и только логируется.
+-	s.recoverExchanges(ctx, recoveryNodes, cancelledSignature)
++	s.recoverExchanges(ctx, recoveryNodes, cancelledComposition)
+ 
+ 	return nil
+ }
+@@ -295,14 +295,14 @@ func (s *Service) DeclineParticipation(
+ // участника, административная отмена не помечает никого виновным и не меняет
+ // пользовательскую статистику. Освободившиеся объявления сразу возвращаются в поиск.
+ func (s *Service) CancelByAdmin(ctx context.Context, exchangeID, adminID uuid.UUID) error {
+-	recoveryNodes, cancelledSignature, err := s.repository.CancelByAdmin(ctx, exchangeID, adminID)
++	recoveryNodes, cancelledComposition, err := s.repository.CancelByAdmin(ctx, exchangeID, adminID)
+ 	if err != nil {
+ 		return fmt.Errorf("cancel exchange by admin: %w", err)
+ 	}
+ 
+ 	// Сама отмена уже зафиксирована транзакцией. Повторный поиск — best effort:
+ 	// его сбой не должен превращать успешный административный запрос в HTTP 500.
+-	s.recoverExchanges(ctx, recoveryNodes, cancelledSignature)
++	s.recoverExchanges(ctx, recoveryNodes, cancelledComposition)
+ 
+ 	return nil
+ }
+@@ -319,21 +319,19 @@ func (s *Service) MarkDeliveredByAdmin(ctx context.Context, exchangeID, adminID
+ func (s *Service) recoverExchanges(
+ 	ctx context.Context,
+ 	nodes []exchangemodel.Node,
+-	cancelledSignature string,
++	cancelledComposition string,
+ ) {
+ 	if len(nodes) < 2 {
+ 		return
+ 	}
+ 
+-	// Узлы освобождённых объявлений приходят из БД в порядке UUID, а не в порядке
+-	// передачи, поэтому подпись отменённого цикла берётся из БД, а не строится из них.
+-	// Без неё DFS предложил бы только что сорванный состав обратно: среди закрытых
+-	// обменов подпись не уникальна.
+-	excludedCycles := map[string]struct{}{cancelledSignature: {}}
++	// Ключ берётся из БД: он описывает набор вещей без привязки к направлению DFS.
++	// Поэтому отменённый состав нельзя тут же пересобрать другой перестановкой.
++	excludedCompositions := map[string]struct{}{cancelledComposition: {}}
+ 
+ 	for _, start := range nodes {
+ 		for {
+-			cycle, err := s.findCycle(ctx, start, excludedCycles)
++			cycle, err := s.findCycle(ctx, start, excludedCompositions)
+ 			if err != nil {
+ 				s.logger.Printf("recover exchange search for item %s: %v", start.ItemID, err)
+ 				break
+@@ -342,31 +340,30 @@ func (s *Service) recoverExchanges(
+ 				break
+ 			}
+ 
+-			signature := cycleKey(cycle)
++			composition := compositionKey(cycle)
+ 			if _, err := s.SaveCycle(ctx, cycle); errors.Is(err, ErrDuplicateExchange) {
+-				excludedCycles[signature] = struct{}{}
++				excludedCompositions[composition] = struct{}{}
+ 				continue
+ 			} else if err != nil {
+ 				s.logger.Printf("save recovered exchange for item %s: %v", start.ItemID, err)
+ 				break
+ 			}
+ 
+-			// Один и тот же цикл можно обойти с каждого объявления. Каноническая
+-			// подпись не даёт сохранить его несколько раз за один recovery.
+-			excludedCycles[signature] = struct{}{}
+-			break
++			// Один и тот же набор можно обойти с каждого объявления. Канонический
++			// ключ состава не даёт сохранить его несколько раз за один recovery.
++			excludedCompositions[composition] = struct{}{}
++			return
+ 		}
+ 	}
+ }
+ 
+-func cycleKey(cycle []exchangemodel.Node) string {
+-	transfers := make([]string, len(cycle))
++func compositionKey(cycle []exchangemodel.Node) string {
++	items := make([]string, len(cycle))
+ 	for index, node := range cycle {
+-		next := cycle[(index+1)%len(cycle)]
+-		transfers[index] = node.ItemID.String() + ">" + next.ItemID.String()
++		items[index] = node.ItemID.String()
+ 	}
+-	sort.Strings(transfers)
+-	return strings.Join(transfers, "|")
++	sort.Strings(items)
++	return strings.Join(items, "|")
+ }
+ 
+ func (s *Service) CompleteParticipation(
+diff --git a/internal/exchange/service/service_test.go b/internal/exchange/service/service_test.go
+index 01bca92..2d0da7f 100644
+--- a/internal/exchange/service/service_test.go
++++ b/internal/exchange/service/service_test.go
+@@ -679,9 +679,9 @@ func TestDeclineParticipationDoesNotRecreateSameCycle(t *testing.T) {
+ 	// больше не отклоняет. Не переподставить его — задача самого перепоиска.
+ 	nodes := makeNodes(3)
+ 	repository := &fakeRepository{
+-		declineRecovery:  nodes,
+-		declineSignature: cycleKey(nodes),
+-		neighbors:        cycleGraph(nodes),
++		declineRecovery:    nodes,
++		declineComposition: compositionKey(nodes),
++		neighbors:          cycleGraph(nodes),
+ 	}
+ 
+ 	if err := New(repository).DeclineParticipation(context.Background(), uuid.New(), nodes[0].OwnerID); err != nil {
+@@ -1025,7 +1025,7 @@ type fakeRepository struct {
+ 	declinedExchangeID  uuid.UUID
+ 	declinedUserID      uuid.UUID
+ 	declineRecovery     []exchangemodel.Node
+-	declineSignature    string
++	declineComposition  string
+ 	declineErr          error
+ 	adminCancel         fakeAdminCancellation
+ 	adminDelivery       fakeAdminDelivery
+@@ -1185,7 +1185,7 @@ func (f *fakeRepository) DeclineParticipation(
+ ) ([]exchangemodel.Node, string, error) {
+ 	f.declinedExchangeID = exchangeID
+ 	f.declinedUserID = userID
+-	return append([]exchangemodel.Node(nil), f.declineRecovery...), f.declineSignature, f.declineErr
++	return append([]exchangemodel.Node(nil), f.declineRecovery...), f.declineComposition, f.declineErr
+ }
+ 
+ func (f *fakeRepository) CancelByAdmin(
+@@ -1196,7 +1196,7 @@ func (f *fakeRepository) CancelByAdmin(
+ 	f.adminCancel.exchangeID = exchangeID
+ 	f.adminCancel.adminID = adminID
+ 	return append([]exchangemodel.Node(nil), f.adminCancel.recovery...),
+-		f.adminCancel.signature,
++		f.adminCancel.composition,
+ 		f.adminCancel.err
+ }
+ 
+@@ -1211,11 +1211,11 @@ func (f *fakeRepository) MarkDeliveredByAdmin(
+ }
+ 
+ type fakeAdminCancellation struct {
+-	exchangeID uuid.UUID
+-	adminID    uuid.UUID
+-	recovery   []exchangemodel.Node
+-	signature  string
+-	err        error
++	exchangeID  uuid.UUID
++	adminID     uuid.UUID
++	recovery    []exchangemodel.Node
++	composition string
++	err         error
+ }
+ 
+ type fakeAdminDelivery struct {
+diff --git a/internal/item/repository/repository_test.go b/internal/item/repository/repository_test.go
+index c5855ee..94bd32f 100644
+--- a/internal/item/repository/repository_test.go
++++ b/internal/item/repository/repository_test.go
+@@ -177,7 +177,7 @@ func TestRepositoryAgainstDatabase(t *testing.T) {
+ 	var chainID uuid.UUID
+ 	if err := pool.QueryRow(
+ 		ctx,
+-		`INSERT INTO chains (signature) VALUES ($1) RETURNING id`,
++		`INSERT INTO chains (signature, composition_key) VALUES ($1, $1) RETURNING id`,
+ 		"item-delete-test:"+uuid.NewString(),
+ 	).Scan(&chainID); err != nil {
+ 		t.Fatalf("create chain: %v", err)
+diff --git a/internal/report/handler/integration_test.go b/internal/report/handler/integration_test.go
+index 30ea8e9..356a074 100644
+--- a/internal/report/handler/integration_test.go
++++ b/internal/report/handler/integration_test.go
+@@ -94,9 +94,10 @@ func TestReportsIntegration(t *testing.T) {
+ 
+ 	if _, err := pool.Exec(
+ 		ctx,
+-		"INSERT INTO chains (id, signature) VALUES ($1, $2)",
++		"INSERT INTO chains (id, signature, composition_key) VALUES ($1, $2, $3)",
+ 		chainID,
+ 		"reports:"+chainID.String(),
++		"reports:"+chainID.String(),
+ 	); err != nil {
+ 		t.Fatalf("create chain: %v", err)
+ 	}
+diff --git a/migrations/00018_exchange_composition_keys.sql b/migrations/00018_exchange_composition_keys.sql
+new file mode 100644
+index 0000000..7b00b1a
+--- /dev/null
++++ b/migrations/00018_exchange_composition_keys.sql
+@@ -0,0 +1,39 @@
++-- +goose Up
++
++-- Signature describes directed transfers and therefore changes when the same
++-- items are found from another traversal direction. composition_key contains
++-- only sorted item IDs and is stable for every permutation of the same set.
++ALTER TABLE chains
++    ADD COLUMN composition_key text;
++
++UPDATE chains AS exchange
++SET composition_key = composition.key
++FROM (
++    SELECT participant.chain_id,
++           string_agg(participant.gives_item_id::text, '|' ORDER BY participant.gives_item_id::text) AS key
++    FROM chain_participants AS participant
++    GROUP BY participant.chain_id
++) AS composition
++WHERE exchange.id = composition.chain_id;
++
++-- Orphan legacy rows are invalid exchanges but should not make deployment fail.
++-- Their synthetic keys can never collide with keys made from UUID item IDs.
++UPDATE chains
++SET composition_key = 'legacy:' || id::text
++WHERE composition_key IS NULL;
++
++ALTER TABLE chains
++    ALTER COLUMN composition_key SET NOT NULL;
++
++-- If old active duplicates exist, index creation deliberately stops migration
++-- instead of silently cancelling a real exchange. Such rows must be reviewed.
++CREATE UNIQUE INDEX chains_active_composition_unique_idx
++    ON chains (composition_key)
++    WHERE status IN ('proposed', 'confirmed', 'delivering', 'delivered');
++
++-- +goose Down
++
++DROP INDEX chains_active_composition_unique_idx;
++
++ALTER TABLE chains
++    DROP COLUMN composition_key;
+diff --git a/queries/exchange_decision.sql b/queries/exchange_decision.sql
+index 962320c..4771789 100644
+--- a/queries/exchange_decision.sql
++++ b/queries/exchange_decision.sql
+@@ -18,7 +18,7 @@ ORDER BY exchange_item.item_id;
+ -- Строка обмена блокируется первой. Поэтому два одновременных решения по одному
+ -- обмену выполняются последовательно и не могут потерять обновления друг друга.
+ -- name: LockExchange :one
+-SELECT status, signature
++SELECT status, signature, composition_key
+ FROM chains
+ WHERE id = sqlc.arg(exchange_id)
+ FOR UPDATE;
+diff --git a/queries/exchange_save.sql b/queries/exchange_save.sql
+index d206f0d..46f0218 100644
+--- a/queries/exchange_save.sql
++++ b/queries/exchange_save.sql
+@@ -1,10 +1,10 @@
+--- Подпись уникальна только среди открытых обменов, поэтому арбитром выступает
+--- частичный индекс. Без повторения его предиката Postgres не выводит индекс как
+--- арбитра и падает на ON CONFLICT.
++-- Направленная подпись сохраняется для диагностики, а composition_key защищает
++-- фактический набор объявлений. Безымянный ON CONFLICT учитывает оба частичных
++-- уникальных индекса и атомарно гасит гонку параллельных DFS.
+ -- name: CreateExchange :one
+-INSERT INTO chains (signature)
+-VALUES (sqlc.arg(signature))
+-ON CONFLICT (signature) WHERE status IN ('proposed', 'confirmed', 'delivering', 'delivered') DO NOTHING
++INSERT INTO chains (signature, composition_key)
++VALUES (sqlc.arg(signature), sqlc.arg(composition_key))
++ON CONFLICT DO NOTHING
+ RETURNING id;
+ 
+ -- name: CreateExchangeParticipant :exec

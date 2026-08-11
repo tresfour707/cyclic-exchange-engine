@@ -1,0 +1,496 @@
+From c3919bbcae19607449c6f55af4fc43ac888497ae Mon Sep 17 00:00:00 2001
+From: tresfour707 <businessqq34@outlook.com>
+Date: Mon, 10 Aug 2026 03:02:29 +0300
+Subject: [PATCH] feat(items): add atomic search visibility repository
+
+
+diff --git a/internal/item/model/item.go b/internal/item/model/item.go
+index c4fca9e..06d59c8 100644
+--- a/internal/item/model/item.go
++++ b/internal/item/model/item.go
+@@ -52,3 +52,16 @@ type Category struct {
+ 	Slug string
+ 	Name string
+ }
++
++// SearchCandidate — объявление из отменённого предложения, для которого после коммита
++// нужно заново запланировать поиск. Полная карточка DFS не нужна.
++type SearchCandidate struct {
++	ItemID  uuid.UUID
++	OwnerID uuid.UUID
++}
++
++type SearchVisibilityChange struct {
++	Item               Item
++	RecoveryCandidates []SearchCandidate
++	Changed            bool
++}
+diff --git a/internal/item/repository/repository.go b/internal/item/repository/repository.go
+index 498258c..dacc784 100644
+--- a/internal/item/repository/repository.go
++++ b/internal/item/repository/repository.go
+@@ -16,18 +16,25 @@ import (
+ )
+ 
+ var (
+-	ErrNotFound        = errors.New("item not found")
+-	ErrUnknownCategory = errors.New("unknown category")
+-	ErrItemInChain     = errors.New("item participates in a chain")
++	ErrNotFound                 = errors.New("item not found")
++	ErrForbidden                = errors.New("item belongs to another user")
++	ErrUnknownCategory          = errors.New("unknown category")
++	ErrItemInChain              = errors.New("item participates in a chain")
++	ErrSearchVisibilityConflict = errors.New("item status does not allow changing search visibility")
+ )
+ 
+ type Repository struct {
+-	pool    *pgxpool.Pool
+-	queries *db.Queries
++	pool         *pgxpool.Pool
++	queries      *db.Queries
++	transactions searchVisibilityTransactionManager
+ }
+ 
+ func New(pool *pgxpool.Pool) *Repository {
+-	return &Repository{pool: pool, queries: db.New(pool)}
++	return &Repository{
++		pool:         pool,
++		queries:      db.New(pool),
++		transactions: &pgxSearchVisibilityTransactionManager{pool: pool},
++	}
+ }
+ 
+ // Вещь и её желания пишутся двумя запросами, поэтому они идут одной транзакцией:
+diff --git a/internal/item/repository/search_visibility.go b/internal/item/repository/search_visibility.go
+new file mode 100644
+index 0000000..97779f0
+--- /dev/null
++++ b/internal/item/repository/search_visibility.go
+@@ -0,0 +1,183 @@
++package repository
++
++import (
++	"context"
++	"fmt"
++
++	"github.com/google/uuid"
++	"github.com/jackc/pgx/v5"
++	"github.com/jackc/pgx/v5/pgtype"
++
++	db "github.com/sweetlife999/chain-of-trades-avito/internal/db"
++	itemmodel "github.com/sweetlife999/chain-of-trades-avito/internal/item/model"
++)
++
++type searchVisibilityQueries interface {
++	LockItemSearchVisibility(context.Context, pgtype.UUID) error
++	GetItemSearchVisibilityForUpdate(
++		context.Context,
++		pgtype.UUID,
++	) (db.GetItemSearchVisibilityForUpdateRow, error)
++	WithdrawAvailableItem(context.Context, db.WithdrawAvailableItemParams) (int64, error)
++	PublishWithdrawnItem(context.Context, db.PublishWithdrawnItemParams) (int64, error)
++	CancelProposedExchangesForItemWithdrawal(
++		context.Context,
++		pgtype.UUID,
++	) ([]db.CancelProposedExchangesForItemWithdrawalRow, error)
++	GetItemByID(context.Context, pgtype.UUID) (db.GetItemByIDRow, error)
++}
++
++type searchVisibilityTransactionManager interface {
++	WithinTransaction(context.Context, func(searchVisibilityQueries) error) error
++}
++
++type pgxSearchVisibilityTransactionManager struct {
++	pool interface {
++		Begin(context.Context) (pgx.Tx, error)
++	}
++}
++
++func (m *pgxSearchVisibilityTransactionManager) WithinTransaction(
++	ctx context.Context,
++	operation func(searchVisibilityQueries) error,
++) error {
++	transaction, err := m.pool.Begin(ctx)
++	if err != nil {
++		return fmt.Errorf("begin search visibility transaction: %w", err)
++	}
++
++	committed := false
++	defer func() {
++		if !committed {
++			_ = transaction.Rollback(ctx)
++		}
++	}()
++
++	if err := operation(db.New(transaction)); err != nil {
++		return err
++	}
++	if err := transaction.Commit(ctx); err != nil {
++		return fmt.Errorf("commit search visibility transaction: %w", err)
++	}
++	committed = true
++
++	return nil
++}
++
++// SetSearchVisibility atomically changes whether an item participates in DFS. Disabling
++// search also closes every proposed exchange containing the item. Confirmed exchanges are
++// protected by the shared advisory lock and rejected by the status check.
++func (r *Repository) SetSearchVisibility(
++	ctx context.Context,
++	itemID uuid.UUID,
++	ownerID uuid.UUID,
++	enabled bool,
++) (itemmodel.SearchVisibilityChange, error) {
++	var result itemmodel.SearchVisibilityChange
++	err := r.transactions.WithinTransaction(ctx, func(queries searchVisibilityQueries) error {
++		change, err := setSearchVisibility(ctx, queries, itemID, ownerID, enabled)
++		if err != nil {
++			return err
++		}
++		result = change
++		return nil
++	})
++	if err != nil {
++		return itemmodel.SearchVisibilityChange{}, fmt.Errorf("set item search visibility: %w", err)
++	}
++
++	return result, nil
++}
++
++func setSearchVisibility(
++	ctx context.Context,
++	queries searchVisibilityQueries,
++	itemID uuid.UUID,
++	ownerID uuid.UUID,
++	enabled bool,
++) (itemmodel.SearchVisibilityChange, error) {
++	databaseItemID := pgUUID(itemID)
++	databaseOwnerID := pgUUID(ownerID)
++	if err := queries.LockItemSearchVisibility(ctx, databaseItemID); err != nil {
++		return itemmodel.SearchVisibilityChange{}, fmt.Errorf("lock item search visibility: %w", err)
++	}
++
++	current, err := queries.GetItemSearchVisibilityForUpdate(ctx, databaseItemID)
++	if err != nil {
++		return itemmodel.SearchVisibilityChange{}, fmt.Errorf("get item search visibility: %w", translateError(err))
++	}
++	if uuid.UUID(current.OwnerID.Bytes) != ownerID {
++		return itemmodel.SearchVisibilityChange{}, ErrForbidden
++	}
++
++	result := itemmodel.SearchVisibilityChange{}
++	if enabled {
++		if current.Status == db.ItemStatusAvailable {
++			return readVisibilityResult(ctx, queries, databaseItemID, result)
++		}
++		if current.Status != db.ItemStatusWithdrawn {
++			return itemmodel.SearchVisibilityChange{}, ErrSearchVisibilityConflict
++		}
++
++		updated, err := queries.PublishWithdrawnItem(ctx, db.PublishWithdrawnItemParams{
++			ItemID:  databaseItemID,
++			OwnerID: databaseOwnerID,
++		})
++		if err != nil {
++			return itemmodel.SearchVisibilityChange{}, fmt.Errorf("publish item to search: %w", err)
++		}
++		if updated != 1 {
++			return itemmodel.SearchVisibilityChange{}, ErrSearchVisibilityConflict
++		}
++		result.Changed = true
++		return readVisibilityResult(ctx, queries, databaseItemID, result)
++	}
++
++	if current.Status == db.ItemStatusWithdrawn {
++		return readVisibilityResult(ctx, queries, databaseItemID, result)
++	}
++	if current.Status != db.ItemStatusAvailable {
++		return itemmodel.SearchVisibilityChange{}, ErrSearchVisibilityConflict
++	}
++
++	updated, err := queries.WithdrawAvailableItem(ctx, db.WithdrawAvailableItemParams{
++		ItemID:  databaseItemID,
++		OwnerID: databaseOwnerID,
++	})
++	if err != nil {
++		return itemmodel.SearchVisibilityChange{}, fmt.Errorf("withdraw item from search: %w", err)
++	}
++	if updated != 1 {
++		return itemmodel.SearchVisibilityChange{}, ErrSearchVisibilityConflict
++	}
++
++	recoveryRows, err := queries.CancelProposedExchangesForItemWithdrawal(ctx, databaseItemID)
++	if err != nil {
++		return itemmodel.SearchVisibilityChange{}, fmt.Errorf("cancel item proposals: %w", err)
++	}
++	result.Changed = true
++	result.RecoveryCandidates = make([]itemmodel.SearchCandidate, len(recoveryRows))
++	for index, row := range recoveryRows {
++		result.RecoveryCandidates[index] = itemmodel.SearchCandidate{
++			ItemID:  uuid.UUID(row.ItemID.Bytes),
++			OwnerID: uuid.UUID(row.OwnerID.Bytes),
++		}
++	}
++
++	return readVisibilityResult(ctx, queries, databaseItemID, result)
++}
++
++func readVisibilityResult(
++	ctx context.Context,
++	queries searchVisibilityQueries,
++	itemID pgtype.UUID,
++	result itemmodel.SearchVisibilityChange,
++) (itemmodel.SearchVisibilityChange, error) {
++	item, err := queries.GetItemByID(ctx, itemID)
++	if err != nil {
++		return itemmodel.SearchVisibilityChange{}, fmt.Errorf("read item after search visibility change: %w", translateError(err))
++	}
++	result.Item = toModel(item)
++
++	return result, nil
++}
+diff --git a/internal/item/repository/search_visibility_test.go b/internal/item/repository/search_visibility_test.go
+new file mode 100644
+index 0000000..25199cc
+--- /dev/null
++++ b/internal/item/repository/search_visibility_test.go
+@@ -0,0 +1,238 @@
++package repository
++
++import (
++	"context"
++	"errors"
++	"testing"
++
++	"github.com/google/uuid"
++	"github.com/jackc/pgx/v5/pgtype"
++
++	db "github.com/sweetlife999/chain-of-trades-avito/internal/db"
++)
++
++func TestSetSearchVisibilityWithdrawsAndReturnsRecoveryCandidates(t *testing.T) {
++	t.Parallel()
++
++	itemID, ownerID := uuid.New(), uuid.New()
++	otherItemID, otherOwnerID := uuid.New(), uuid.New()
++	queries := visibilityFake(itemID, ownerID, db.ItemStatusAvailable)
++	queries.recoveryRows = []db.CancelProposedExchangesForItemWithdrawalRow{
++		{ItemID: pgUUID(otherItemID), OwnerID: pgUUID(otherOwnerID)},
++	}
++	repository := repositoryWithVisibilityQueries(queries)
++
++	result, err := repository.SetSearchVisibility(context.Background(), itemID, ownerID, false)
++	if err != nil {
++		t.Fatalf("SetSearchVisibility() error = %v", err)
++	}
++	if !result.Changed || result.Item.Status != string(db.ItemStatusWithdrawn) {
++		t.Fatalf("change = %+v, want changed withdrawn item", result)
++	}
++	if queries.withdrawCalls != 1 || queries.cancelCalls != 1 {
++		t.Fatalf("withdraw calls = %d, cancel calls = %d, want 1 and 1", queries.withdrawCalls, queries.cancelCalls)
++	}
++	if len(result.RecoveryCandidates) != 1 ||
++		result.RecoveryCandidates[0].ItemID != otherItemID ||
++		result.RecoveryCandidates[0].OwnerID != otherOwnerID {
++		t.Fatalf("recovery candidates = %+v", result.RecoveryCandidates)
++	}
++}
++
++func TestSetSearchVisibilityPublishesWithdrawnItem(t *testing.T) {
++	t.Parallel()
++
++	itemID, ownerID := uuid.New(), uuid.New()
++	queries := visibilityFake(itemID, ownerID, db.ItemStatusWithdrawn)
++	repository := repositoryWithVisibilityQueries(queries)
++
++	result, err := repository.SetSearchVisibility(context.Background(), itemID, ownerID, true)
++	if err != nil {
++		t.Fatalf("SetSearchVisibility() error = %v", err)
++	}
++	if !result.Changed || result.Item.Status != string(db.ItemStatusAvailable) {
++		t.Fatalf("change = %+v, want changed available item", result)
++	}
++	if queries.publishCalls != 1 || queries.cancelCalls != 0 {
++		t.Fatalf("publish calls = %d, cancel calls = %d, want 1 and 0", queries.publishCalls, queries.cancelCalls)
++	}
++}
++
++func TestSetSearchVisibilityIsIdempotent(t *testing.T) {
++	t.Parallel()
++
++	tests := []struct {
++		name    string
++		status  db.ItemStatus
++		enabled bool
++	}{
++		{name: "already available", status: db.ItemStatusAvailable, enabled: true},
++		{name: "already withdrawn", status: db.ItemStatusWithdrawn, enabled: false},
++	}
++	for _, test := range tests {
++		test := test
++		t.Run(test.name, func(t *testing.T) {
++			t.Parallel()
++
++			itemID, ownerID := uuid.New(), uuid.New()
++			queries := visibilityFake(itemID, ownerID, test.status)
++			result, err := repositoryWithVisibilityQueries(queries).SetSearchVisibility(
++				context.Background(), itemID, ownerID, test.enabled,
++			)
++			if err != nil {
++				t.Fatalf("SetSearchVisibility() error = %v", err)
++			}
++			if result.Changed || queries.withdrawCalls != 0 || queries.publishCalls != 0 || queries.cancelCalls != 0 {
++				t.Fatalf("idempotent change = %+v, mutations = (%d, %d, %d)",
++					result, queries.withdrawCalls, queries.publishCalls, queries.cancelCalls)
++			}
++		})
++	}
++}
++
++func TestSetSearchVisibilityRejectsWrongOwner(t *testing.T) {
++	t.Parallel()
++
++	itemID := uuid.New()
++	queries := visibilityFake(itemID, uuid.New(), db.ItemStatusAvailable)
++	_, err := repositoryWithVisibilityQueries(queries).SetSearchVisibility(
++		context.Background(), itemID, uuid.New(), false,
++	)
++	if !errors.Is(err, ErrForbidden) {
++		t.Fatalf("SetSearchVisibility() error = %v, want %v", err, ErrForbidden)
++	}
++	if queries.withdrawCalls != 0 || queries.cancelCalls != 0 {
++		t.Fatal("wrong owner changed item or exchanges")
++	}
++}
++
++func TestSetSearchVisibilityRejectsOccupiedOrTradedItem(t *testing.T) {
++	t.Parallel()
++
++	for _, status := range []db.ItemStatus{db.ItemStatusReserved, db.ItemStatusTraded} {
++		status := status
++		t.Run(string(status), func(t *testing.T) {
++			t.Parallel()
++
++			itemID, ownerID := uuid.New(), uuid.New()
++			queries := visibilityFake(itemID, ownerID, status)
++			_, err := repositoryWithVisibilityQueries(queries).SetSearchVisibility(
++				context.Background(), itemID, ownerID, false,
++			)
++			if !errors.Is(err, ErrSearchVisibilityConflict) {
++				t.Fatalf("SetSearchVisibility() error = %v, want %v", err, ErrSearchVisibilityConflict)
++			}
++		})
++	}
++}
++
++func TestSetSearchVisibilityRollsBackCancellationError(t *testing.T) {
++	t.Parallel()
++
++	databaseError := errors.New("database unavailable")
++	itemID, ownerID := uuid.New(), uuid.New()
++	queries := visibilityFake(itemID, ownerID, db.ItemStatusAvailable)
++	queries.cancelErr = databaseError
++	manager := &fakeVisibilityTransactions{queries: queries}
++	repository := &Repository{transactions: manager}
++
++	_, err := repository.SetSearchVisibility(context.Background(), itemID, ownerID, false)
++	if !errors.Is(err, databaseError) {
++		t.Fatalf("SetSearchVisibility() error = %v, want wrapped %v", err, databaseError)
++	}
++	if manager.committed {
++		t.Fatal("transaction committed after cancellation error")
++	}
++}
++
++type fakeVisibilityTransactions struct {
++	queries   *fakeVisibilityQueries
++	committed bool
++}
++
++func (f *fakeVisibilityTransactions) WithinTransaction(
++	ctx context.Context,
++	operation func(searchVisibilityQueries) error,
++) error {
++	if err := operation(f.queries); err != nil {
++		return err
++	}
++	f.committed = true
++	return nil
++}
++
++type fakeVisibilityQueries struct {
++	state         db.GetItemSearchVisibilityForUpdateRow
++	item          db.GetItemByIDRow
++	recoveryRows  []db.CancelProposedExchangesForItemWithdrawalRow
++	lockErr       error
++	stateErr      error
++	withdrawErr   error
++	publishErr    error
++	cancelErr     error
++	readErr       error
++	withdrawCalls int
++	publishCalls  int
++	cancelCalls   int
++}
++
++func visibilityFake(itemID, ownerID uuid.UUID, status db.ItemStatus) *fakeVisibilityQueries {
++	return &fakeVisibilityQueries{
++		state: db.GetItemSearchVisibilityForUpdateRow{OwnerID: pgUUID(ownerID), Status: status},
++		item: db.GetItemByIDRow{
++			ID:        pgUUID(itemID),
++			OwnerID:   pgUUID(ownerID),
++			Status:    status,
++			PhotoUrls: []string{"https://example.com/item.jpg"},
++		},
++	}
++}
++
++func repositoryWithVisibilityQueries(queries *fakeVisibilityQueries) *Repository {
++	return &Repository{transactions: &fakeVisibilityTransactions{queries: queries}}
++}
++
++func (f *fakeVisibilityQueries) LockItemSearchVisibility(context.Context, pgtype.UUID) error {
++	return f.lockErr
++}
++
++func (f *fakeVisibilityQueries) GetItemSearchVisibilityForUpdate(
++	context.Context,
++	pgtype.UUID,
++) (db.GetItemSearchVisibilityForUpdateRow, error) {
++	return f.state, f.stateErr
++}
++
++func (f *fakeVisibilityQueries) WithdrawAvailableItem(
++	_ context.Context,
++	_ db.WithdrawAvailableItemParams,
++) (int64, error) {
++	f.withdrawCalls++
++	if f.withdrawErr == nil {
++		f.item.Status = db.ItemStatusWithdrawn
++	}
++	return 1, f.withdrawErr
++}
++
++func (f *fakeVisibilityQueries) PublishWithdrawnItem(
++	_ context.Context,
++	_ db.PublishWithdrawnItemParams,
++) (int64, error) {
++	f.publishCalls++
++	if f.publishErr == nil {
++		f.item.Status = db.ItemStatusAvailable
++	}
++	return 1, f.publishErr
++}
++
++func (f *fakeVisibilityQueries) CancelProposedExchangesForItemWithdrawal(
++	context.Context,
++	pgtype.UUID,
++) ([]db.CancelProposedExchangesForItemWithdrawalRow, error) {
++	f.cancelCalls++
++	return f.recoveryRows, f.cancelErr
++}
++
++func (f *fakeVisibilityQueries) GetItemByID(context.Context, pgtype.UUID) (db.GetItemByIDRow, error) {
++	return f.item, f.readErr
++}

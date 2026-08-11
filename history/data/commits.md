@@ -1,0 +1,69 @@
+# Мои коммиты
+
+Ниже перечислены 65 non-merge-коммитов, вошедших в итоговый MVP. Каждая ссылка ведёт на соответствующий commit в командном репозитории.
+
+- [52ac9a493412](https://github.com/sweetlife999/chain-of-trades-avito/commit/52ac9a493412fec337ff6b467c8611e99191500a) — 2026-08-04 — `feat: add user create read update API`
+- [f911643b0033](https://github.com/sweetlife999/chain-of-trades-avito/commit/f911643b0033cd53139db7b2c4b0ca2564cd7206) — 2026-08-04 — `docs: add users CRU documentation`
+- [9a47434885e0](https://github.com/sweetlife999/chain-of-trades-avito/commit/9a47434885e08f54a825ff231ed1c5b19d6eff02) — 2026-08-04 — `feat: add user authentication and authorization`
+- [711df3964007](https://github.com/sweetlife999/chain-of-trades-avito/commit/711df3964007f1218fdcdf73d53061c07e39167d) — 2026-08-05 — `feat(exchange): add compatible item query`
+- [163ae2c85b3c](https://github.com/sweetlife999/chain-of-trades-avito/commit/163ae2c85b3c76ce47d4aaf10c0ab9781a164344) — 2026-08-05 — `feat(exchange): add neighbor repository`
+- [0e69ce272778](https://github.com/sweetlife999/chain-of-trades-avito/commit/0e69ce272778cabfc2ec3778e64ffc9e202ea95f) — 2026-08-05 — `test(exchange): cover neighbor repository`
+- [2fa02306fd9d](https://github.com/sweetlife999/chain-of-trades-avito/commit/2fa02306fd9df46fc93f86af3063a77e28bd1742) — 2026-08-05 — `feat(exchange): add DFS cycle search`
+- [c31b17eadb1d](https://github.com/sweetlife999/chain-of-trades-avito/commit/c31b17eadb1d5542daa2a743967ea91a4d896a0b) — 2026-08-05 — `feat(exchange): save exchanges transactionally`
+- [657010ab9d6c](https://github.com/sweetlife999/chain-of-trades-avito/commit/657010ab9d6c030857a8d2ca2f0548d507e7d70a) — 2026-08-05 — `feat(exchange): orchestrate search and persistence`
+- [7b448c810880](https://github.com/sweetlife999/chain-of-trades-avito/commit/7b448c810880c801724b06ffb5123088d51a8039) — 2026-08-05 — `feat(exchange): add exchange read API`
+- [902211217410](https://github.com/sweetlife999/chain-of-trades-avito/commit/902211217410ca2b46a2f9de95ec2149cf9ac889) — 2026-08-05 — `fix(db): migrate existing item photos safely`
+- [fef46fa423ec](https://github.com/sweetlife999/chain-of-trades-avito/commit/fef46fa423ec82a9019a851a9aa880f281765daf) — 2026-08-05 — `feat(items): trigger automatic exchange search`
+- [023f8f0d25c5](https://github.com/sweetlife999/chain-of-trades-avito/commit/023f8f0d25c58f2b5c48a34683622370bf2859c9) — 2026-08-05 — `docs: explain automatic exchange search`
+- [65d707f3d5e3](https://github.com/sweetlife999/chain-of-trades-avito/commit/65d707f3d5e333b5ee914bf3c564fb917a637d3d) — 2026-08-05 — `chore(swagger): revert generated files`
+- [ef20f42d0d14](https://github.com/sweetlife999/chain-of-trades-avito/commit/ef20f42d0d142b9f4e671c0fdd6d950ab1c74b04) — 2026-08-05 — `feat(exchange): add confirmation and decline flow`
+- [a83bf92514f9](https://github.com/sweetlife999/chain-of-trades-avito/commit/a83bf92514f989d7eb0896f48be03043d1fa92b1) — 2026-08-05 — `fix(exchange): cancel competing proposals after confirmation`
+- [c471390ae6b2](https://github.com/sweetlife999/chain-of-trades-avito/commit/c471390ae6b2d531257ce0a6404d992277cc6332) — 2026-08-06 — `feat(exchange): add participant completion flow`
+- [309ec3ba3827](https://github.com/sweetlife999/chain-of-trades-avito/commit/309ec3ba38274ed1b4c4db417dc42592108c9dd6) — 2026-08-06 — `feat(users): add user blocks and DFS filtering`
+- [8d0e59255665](https://github.com/sweetlife999/chain-of-trades-avito/commit/8d0e59255665369aeb09e6205052f24f6ae4776b) — 2026-08-06 — `feat(exchange): recover search after cancellation`
+- [30f5f004d930](https://github.com/sweetlife999/chain-of-trades-avito/commit/30f5f004d9301b10831494ad40acd9cb94b6e7ec) — 2026-08-06 — `feat(frontend): configure API proxy`
+- [64dd491eb5d7](https://github.com/sweetlife999/chain-of-trades-avito/commit/64dd491eb5d7651651e025bca2ff8eae29a9c431) — 2026-08-06 — `исправил надеюсь`
+- [e09bd99a4147](https://github.com/sweetlife999/chain-of-trades-avito/commit/e09bd99a41470c265868ee2fb8c03ca56b5c7cd3) — 2026-08-06 — `feat(admin): add admin access control`
+- [7f94f0d93817](https://github.com/sweetlife999/chain-of-trades-avito/commit/7f94f0d938177cb31409e157ad531393fad1cedb) — 2026-08-07 — `пофиксил дубликаты в обменах`
+- [4df110fe1706](https://github.com/sweetlife999/chain-of-trades-avito/commit/4df110fe17062053b9b8e358ee9a05e74cc50a2f) — 2026-08-07 — `feat(admin): add pickup points CRUD`
+- [a4f2e45d8679](https://github.com/sweetlife999/chain-of-trades-avito/commit/a4f2e45d8679d3430b61cdff928f099bed8adfd2) — 2026-08-07 — `feat(admin): add dashboard statistics`
+- [d1eb650f6444](https://github.com/sweetlife999/chain-of-trades-avito/commit/d1eb650f64446adf6ecf8607f96ec51cdb49f25e) — 2026-08-07 — `feat(admin): expose dashboard endpoint`
+- [60b6104dd838](https://github.com/sweetlife999/chain-of-trades-avito/commit/60b6104dd8385836de8f14248c9826589721677b) — 2026-08-08 — `feat(admin): add user active exchanges view`
+- [b762148b0d6e](https://github.com/sweetlife999/chain-of-trades-avito/commit/b762148b0d6e8ea58a3882bfcfcc8a1322abd727) — 2026-08-08 — `feat(admin): add exchange cancellation`
+- [832fbe640a48](https://github.com/sweetlife999/chain-of-trades-avito/commit/832fbe640a488be31a798170271ad786ddfb8cd2) — 2026-08-09 — `feat(admin): add report review API`
+- [9d71ea0c4860](https://github.com/sweetlife999/chain-of-trades-avito/commit/9d71ea0c48607a135e10573136fc8403f065aec0) — 2026-08-09 — `test(admin): cover report review API`
+- [d6dcf5854f10](https://github.com/sweetlife999/chain-of-trades-avito/commit/d6dcf5854f10ab6dc67b264b98af432794bd55db) — 2026-08-09 — `docs(admin): document report review API`
+- [ae14f3fa0206](https://github.com/sweetlife999/chain-of-trades-avito/commit/ae14f3fa020613266bf8394a9631e19c5966155b) — 2026-08-09 — `feat(admin): add report processing workflow`
+- [5e572022208a](https://github.com/sweetlife999/chain-of-trades-avito/commit/5e572022208ad94f1bd71c76cb91f76c3ff69f51) — 2026-08-09 — `feat(admin): add global user blocks and audit log`
+- [28e93933d91c](https://github.com/sweetlife999/chain-of-trades-avito/commit/28e93933d91ca7bd778573aa212c757e8d896cf5) — 2026-08-09 — `feat(admin): add exchange delivery completion`
+- [ff1511af0cae](https://github.com/sweetlife999/chain-of-trades-avito/commit/ff1511af0cae8f83ebb23c3f167ba45fac69f7d4) — 2026-08-09 — `feat(admin): add exchange delivery queue`
+- [9a4f74d06e55](https://github.com/sweetlife999/chain-of-trades-avito/commit/9a4f74d06e5529e2c896cbed958db81a7f486f44) — 2026-08-10 — `fix(exchange): prevent duplicate active compositions`
+- [c94da4ec514a](https://github.com/sweetlife999/chain-of-trades-avito/commit/c94da4ec514a572150c3210fa46968a0b2b215bc) — 2026-08-10 — `feat(exchange): add multiple cycle search`
+- [ed6515ca2640](https://github.com/sweetlife999/chain-of-trades-avito/commit/ed6515ca2640329194fc382a91e6a7265ee6aa47) — 2026-08-10 — `feat(exchange): add async search queue`
+- [bd62e60ba4c8](https://github.com/sweetlife999/chain-of-trades-avito/commit/bd62e60ba4c85b01e79b2023079d0df618a78192) — 2026-08-10 — `feat(exchange): add async search worker`
+- [7be034c7bda7](https://github.com/sweetlife999/chain-of-trades-avito/commit/7be034c7bda7da644879f418b117922114f0f432) — 2026-08-10 — `feat(exchange): run automatic search asynchronously`
+- [ebbed1bfa716](https://github.com/sweetlife999/chain-of-trades-avito/commit/ebbed1bfa716bde5b245d3259ccf21fdd4d2baf9) — 2026-08-10 — `test(exchange): cover asynchronous search flow`
+- [05cafe8906d7](https://github.com/sweetlife999/chain-of-trades-avito/commit/05cafe8906d770e5f52a4cdef125bfe99515820d) — 2026-08-10 — `feat(exchange): load user stats for ranking`
+- [a26e89c9201e](https://github.com/sweetlife999/chain-of-trades-avito/commit/a26e89c9201e05baf571c8b376db03371b1e7259) — 2026-08-10 — `feat(exchange): rank exchange cycles`
+- [b1a0bb63097b](https://github.com/sweetlife999/chain-of-trades-avito/commit/b1a0bb63097bbef3bfa7b16149eb2c72b375df65) — 2026-08-10 — `feat(exchange): persist best ranked cycles`
+- [435d9b45aefe](https://github.com/sweetlife999/chain-of-trades-avito/commit/435d9b45aefe66807276bd576f430cd0c005c5dd) — 2026-08-10 — `test(exchange): verify ranked search integration`
+- [21bcfd9f9e46](https://github.com/sweetlife999/chain-of-trades-avito/commit/21bcfd9f9e4608cd876f92391d37305001b3f26a) — 2026-08-10 — `feat(items): add search visibility database contract`
+- [c3919bbcae19](https://github.com/sweetlife999/chain-of-trades-avito/commit/c3919bbcae19607449c6f55af4fc43ac888497ae) — 2026-08-10 — `feat(items): add atomic search visibility repository`
+- [df87b9569af0](https://github.com/sweetlife999/chain-of-trades-avito/commit/df87b9569af0b27c2147864caea2e384fe82556e) — 2026-08-10 — `feat(items): manage item search visibility`
+- [8c427950e66e](https://github.com/sweetlife999/chain-of-trades-avito/commit/8c427950e66ea264f84ed76a21739fdc062a2274) — 2026-08-10 — `feat(items): expose search visibility API`
+- [53bb434626f4](https://github.com/sweetlife999/chain-of-trades-avito/commit/53bb434626f43da91a539a2173be575f99c20676) — 2026-08-10 — `test(items): cover item search visibility flow`
+- [5524138134ae](https://github.com/sweetlife999/chain-of-trades-avito/commit/5524138134ae25f0f849ecad662f0115bf801e3b) — 2026-08-10 — `feat(exchanges): persist cancellation policy`
+- [1b107fbf8317](https://github.com/sweetlife999/chain-of-trades-avito/commit/1b107fbf83179d4483f98c40b6030ee516096a13) — 2026-08-10 — `feat(exchanges): expose cancellation reasons`
+- [be3aeac59436](https://github.com/sweetlife999/chain-of-trades-avito/commit/be3aeac5943669990c1ab2e3090c7110eb13b71b) — 2026-08-10 — `test(exchanges): cover cancellation policy`
+- [b9322ac8e009](https://github.com/sweetlife999/chain-of-trades-avito/commit/b9322ac8e009129d09807a609881d268996bd236) — 2026-08-10 — `feat(notifications): add notification storage`
+- [1c1bb14a1ffb](https://github.com/sweetlife999/chain-of-trades-avito/commit/1c1bb14a1ffb0f6d2a24525a5047e66663431330) — 2026-08-10 — `feat(notifications): add notification API`
+- [3bbd6b95ccb7](https://github.com/sweetlife999/chain-of-trades-avito/commit/3bbd6b95ccb722e9e395655ae8470ce7f0897eba) — 2026-08-10 — `test(notifications): cover notification lifecycle`
+- [ad000d74c9b5](https://github.com/sweetlife999/chain-of-trades-avito/commit/ad000d74c9b54e76b358a5d07d17ac696ec2f7ac) — 2026-08-10 — `feat(frontend): add notifications page`
+- [e7d94a75cb3b](https://github.com/sweetlife999/chain-of-trades-avito/commit/e7d94a75cb3b269ff5639e745a8ba77f80d17710) — 2026-08-10 — `feat(frontend): connect notification bell`
+- [bd06b94fdac4](https://github.com/sweetlife999/chain-of-trades-avito/commit/bd06b94fdac4a61324ba94ff52586e66fb034a72) — 2026-08-10 — `feat(support): add support chat storage`
+- [1a9a024d88cc](https://github.com/sweetlife999/chain-of-trades-avito/commit/1a9a024d88cc92e51fc98a4cb348e78a8486f1e6) — 2026-08-10 — `feat(support): add support chat API`
+- [9316a92edc96](https://github.com/sweetlife999/chain-of-trades-avito/commit/9316a92edc96e5d7b7318e8ddecb5b003f467cc7) — 2026-08-10 — `feat(support): route support notifications`
+- [0a0dd39b2f01](https://github.com/sweetlife999/chain-of-trades-avito/commit/0a0dd39b2f01e7690d8456d88b34ed769e677cff) — 2026-08-10 — `feat(support): add user support chat`
+- [e435f02e020a](https://github.com/sweetlife999/chain-of-trades-avito/commit/e435f02e020a0e5f11f9c2abf66ca859436268c4) — 2026-08-10 — `feat(admin): add support chat workspace`
+- [84e6d31d3031](https://github.com/sweetlife999/chain-of-trades-avito/commit/84e6d31d303154b04ed296b88573bd218268c29c) — 2026-08-10 — `docs: prepare project overview for semifinal`
+- [b6db9f19e630](https://github.com/sweetlife999/chain-of-trades-avito/commit/b6db9f19e63016256d9874f9432542689f154e0f) — 2026-08-10 — `docs: describe team responsibilities and contributions`

@@ -1,0 +1,2571 @@
+From 4df110fe17062053b9b8e358ee9a05e74cc50a2f Mon Sep 17 00:00:00 2001
+From: tresfour707 <businessqq34@outlook.com>
+Date: Fri, 7 Aug 2026 20:33:13 +0300
+Subject: [PATCH] feat(admin): add pickup points CRUD
+
+
+diff --git a/cmd/api/main.go b/cmd/api/main.go
+index f76dccc..48450db 100644
+--- a/cmd/api/main.go
++++ b/cmd/api/main.go
+@@ -25,6 +25,9 @@ import (
+ 	itemhandler "github.com/sweetlife999/chain-of-trades-avito/internal/item/handler"
+ 	itemrepository "github.com/sweetlife999/chain-of-trades-avito/internal/item/repository"
+ 	itemservice "github.com/sweetlife999/chain-of-trades-avito/internal/item/service"
++	pickuppointhandler "github.com/sweetlife999/chain-of-trades-avito/internal/pickuppoint/handler"
++	pickuppointrepository "github.com/sweetlife999/chain-of-trades-avito/internal/pickuppoint/repository"
++	pickuppointservice "github.com/sweetlife999/chain-of-trades-avito/internal/pickuppoint/service"
+ 	userhandler "github.com/sweetlife999/chain-of-trades-avito/internal/user/handler"
+ 	userrepository "github.com/sweetlife999/chain-of-trades-avito/internal/user/repository"
+ 	userservice "github.com/sweetlife999/chain-of-trades-avito/internal/user/service"
+@@ -71,6 +74,7 @@ func main() {
+ 	exchangesRepository := exchangerepository.New(pool)
+ 	exchanges := exchangeservice.New(exchangesRepository)
+ 	items := itemservice.New(itemrepository.New(pool), exchanges)
++	pickupPoints := pickuppointservice.New(pickuppointrepository.New(queries))
+ 
+ 	tokens := authtoken.NewManager(cfg.JWTSecret, authTokenTTL)
+ 	authenticator := authmiddleware.New(tokens)
+@@ -88,6 +92,7 @@ func main() {
+ 	router.Route("/admin", func(adminRouter chi.Router) {
+ 		adminRouter.Use(authenticator.RequireAuthentication)
+ 		adminRouter.Use(adminAuthorizer.RequireAdmin)
++		pickuppointhandler.New(pickupPoints).RegisterRoutes(adminRouter)
+ 	})
+ 
+ 	router.Get("/health", health)
+diff --git a/db/smoke.sql b/db/smoke.sql
+index a1c5f2f..76ec780 100644
+--- a/db/smoke.sql
++++ b/db/smoke.sql
+@@ -243,4 +243,31 @@ BEGIN
+     RAISE NOTICE 'ok 16: пользователь по умолчанию не администратор';
+ END $$;
+ 
++-- 17. ПВЗ создаётся и обновляется, а updated_at выставляет общий триггер
++DO $$
++DECLARE
++    point_id uuid;
++    point_name text;
++BEGIN
++    INSERT INTO pickup_points (name, address)
++    VALUES ('ПВЗ Центр', 'ул. Ленина, 10')
++    RETURNING id INTO point_id;
++
++    UPDATE pickup_points SET name = 'ПВЗ Север' WHERE id = point_id;
++    SELECT name INTO point_name FROM pickup_points WHERE id = point_id;
++    IF point_name <> 'ПВЗ Север' THEN
++        RAISE EXCEPTION 'ПВЗ не обновился: %', point_name;
++    END IF;
++    RAISE NOTICE 'ok 17: ПВЗ создаётся и обновляется';
++END $$;
++
++-- 18. пустое название ПВЗ не проходит ограничение схемы
++DO $$
++BEGIN
++    INSERT INTO pickup_points (name, address) VALUES ('   ', 'ул. Ленина, 10');
++    RAISE EXCEPTION 'ПВЗ с пустым названием прошёл, а не должен был';
++EXCEPTION WHEN check_violation THEN
++    RAISE NOTICE 'ok 18: пустое название ПВЗ запрещено';
++END $$;
++
+ ROLLBACK;
+diff --git a/docs/db.md b/docs/db.md
+index 6a7a974..5f5c8ac 100644
+--- a/docs/db.md
++++ b/docs/db.md
+@@ -38,6 +38,14 @@ erDiagram
+     items              ||--o{ chain_participants : "отдаётся / получается"
+     chains             ||--o{ chain_participants : "состоит из"
+ 
++    pickup_points {
++        uuid        id PK
++        text        name
++        text        address
++        timestamptz created_at
++        timestamptz updated_at
++    }
++
+     users {
+         uuid    id PK
+         text    nickname UK
+@@ -140,6 +148,20 @@ erDiagram
+ отдельной таблице, и «не меньше одной» там выражается только триггером — цена выше, чем
+ польза. Вещь без желаний в БД возможна, через `POST /items` не создаётся.
+ 
++### `pickup_points`
++
++| Колонка | Тип | Почему такой |
++|---|---|---|
++| `id` | `uuid` | Публичный идентификатор ПВЗ для административного API |
++| `name` | `text` CHECK 1..120 | Короткое понятное название; пустые строки запрещены |
++| `address` | `text` CHECK 1..500 | Адрес обязателен, ограничение защищает от случайно огромных значений |
++| `created_at` / `updated_at` | `timestamptz` | История создания и последнего изменения ПВЗ |
++
++Связь объявления с ПВЗ добавляется отдельной задачей вместе с логикой местонахождения
++товара. Когда появится внешний ключ `items.pickup_point_id`, он должен использовать
++`ON DELETE RESTRICT`: используемый объявлениями ПВЗ удалить нельзя. Repository уже
++переводит такое нарушение внешнего ключа в ответ API `409 Conflict`.
++
+ ### `chains`
+ 
+ | Колонка | Тип | Почему такой |
+diff --git a/docs/pickup-points.md b/docs/pickup-points.md
+new file mode 100644
+index 0000000..cd416a9
+--- /dev/null
++++ b/docs/pickup-points.md
+@@ -0,0 +1,46 @@
++# ПВЗ в административной панели
++
++ПВЗ — место, куда пользователи приносят и откуда забирают вещи. Сейчас администратор
++может создавать, смотреть, изменять и удалять ПВЗ. Обычным пользователям эти ручки
++недоступны.
++
++## Данные ПВЗ
++
++- `id` — UUID ПВЗ;
++- `name` — название длиной до 120 символов;
++- `address` — адрес длиной до 500 символов;
++- `created_at` — время создания;
++- `updated_at` — время последнего изменения.
++
++Название и адрес обязательны. Перед сохранением backend убирает пробелы по краям.
++
++## Ручки
++
++Все ручки находятся под `/admin`, поэтому сначала проверяются авторизация и право
++администратора.
++
++| Метод и путь | Что делает |
++|---|---|
++| `POST /admin/pickup-points` | Создаёт ПВЗ |
++| `GET /admin/pickup-points` | Возвращает все ПВЗ от новых к старым |
++| `GET /admin/pickup-points/{id}` | Возвращает один ПВЗ |
++| `PATCH /admin/pickup-points/{id}` | Меняет название и/или адрес |
++| `DELETE /admin/pickup-points/{id}` | Удаляет ПВЗ |
++
++Основные коды ответа:
++
++- `401` — пользователь не вошёл в аккаунт;
++- `403` — пользователь вошёл, но не является администратором;
++- `404` — ПВЗ с таким ID не существует;
++- `409` — ПВЗ используется объявлениями, поэтому удалить его нельзя.
++
++## Архитектура
++
++- handler читает HTTP-запрос и формирует HTTP-ответ;
++- service очищает и проверяет название и адрес;
++- repository вызывает сгенерированные sqlc-запросы;
++- PostgreSQL хранит данные и не позволяет удалить используемый ПВЗ;
++- Swagger описывает контракт для фронтенда.
++
++Привязка объявления к ПВЗ не входит в этот модуль: она добавляется отдельной задачей,
++чтобы не смешивать CRUD справочника ПВЗ с изменением модели объявления.
+diff --git a/docs/swagger/docs.go b/docs/swagger/docs.go
+index e5d488c..925c87f 100644
+--- a/docs/swagger/docs.go
++++ b/docs/swagger/docs.go
+@@ -15,6 +15,316 @@ const docTemplate = `{
+     "host": "{{.Host}}",
+     "basePath": "{{.BasePath}}",
+     "paths": {
++        "/admin/pickup-points": {
++            "get": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Доступно только администратору. Возвращает ПВЗ от новых к старым.",
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin pickup-points"
++                ],
++                "summary": "Получить список ПВЗ",
++                "responses": {
++                    "200": {
++                        "description": "Список ПВЗ",
++                        "schema": {
++                            "type": "array",
++                            "items": {
++                                "$ref": "#/definitions/dto.PickupPointResponse"
++                            }
++                        }
++                    },
++                    "401": {
++                        "description": "Пользователь не авторизован",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    },
++                    "403": {
++                        "description": "Недостаточно прав",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    }
++                }
++            },
++            "post": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Доступно только администратору.",
++                "consumes": [
++                    "application/json"
++                ],
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin pickup-points"
++                ],
++                "summary": "Создать ПВЗ",
++                "parameters": [
++                    {
++                        "description": "Данные ПВЗ",
++                        "name": "request",
++                        "in": "body",
++                        "required": true,
++                        "schema": {
++                            "$ref": "#/definitions/dto.CreatePickupPointRequest"
++                        }
++                    }
++                ],
++                "responses": {
++                    "201": {
++                        "description": "ПВЗ создан",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointResponse"
++                        }
++                    },
++                    "400": {
++                        "description": "Некорректные данные",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    },
++                    "401": {
++                        "description": "Пользователь не авторизован",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    },
++                    "403": {
++                        "description": "Недостаточно прав",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    }
++                }
++            }
++        },
++        "/admin/pickup-points/{id}": {
++            "get": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Доступно только администратору.",
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin pickup-points"
++                ],
++                "summary": "Получить ПВЗ по ID",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID ПВЗ",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "ПВЗ",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointResponse"
++                        }
++                    },
++                    "400": {
++                        "description": "Некорректный UUID",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    },
++                    "401": {
++                        "description": "Пользователь не авторизован",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    },
++                    "403": {
++                        "description": "Недостаточно прав",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    },
++                    "404": {
++                        "description": "ПВЗ не найден",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    }
++                }
++            },
++            "delete": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Доступно только администратору. ПВЗ, который используется объявлениями, удалить нельзя.",
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin pickup-points"
++                ],
++                "summary": "Удалить ПВЗ",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID ПВЗ",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    }
++                ],
++                "responses": {
++                    "204": {
++                        "description": "ПВЗ удалён"
++                    },
++                    "400": {
++                        "description": "Некорректный UUID",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    },
++                    "401": {
++                        "description": "Пользователь не авторизован",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    },
++                    "403": {
++                        "description": "Недостаточно прав",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    },
++                    "404": {
++                        "description": "ПВЗ не найден",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    },
++                    "409": {
++                        "description": "ПВЗ используется объявлениями",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    }
++                }
++            },
++            "patch": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Доступно только администратору. Достаточно передать одно поле.",
++                "consumes": [
++                    "application/json"
++                ],
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin pickup-points"
++                ],
++                "summary": "Изменить ПВЗ",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID ПВЗ",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    },
++                    {
++                        "description": "Изменяемые поля",
++                        "name": "request",
++                        "in": "body",
++                        "required": true,
++                        "schema": {
++                            "$ref": "#/definitions/dto.UpdatePickupPointRequest"
++                        }
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "ПВЗ обновлён",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointResponse"
++                        }
++                    },
++                    "400": {
++                        "description": "Некорректные данные или UUID",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    },
++                    "401": {
++                        "description": "Пользователь не авторизован",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    },
++                    "403": {
++                        "description": "Недостаточно прав",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    },
++                    "404": {
++                        "description": "ПВЗ не найден",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    }
++                }
++            }
++        },
+         "/auth/login": {
+             "post": {
+                 "description": "Проверяет nickname и password, кладёт JWT на 12 часов в HttpOnly cookie ` + "`" + `access_token` + "`" + `. Из Swagger UI cookie сохранится в браузере, дальше защищённые запросы уйдут с ней автоматически.",
+@@ -1396,6 +1706,19 @@ const docTemplate = `{
+                 }
+             }
+         },
++        "dto.CreatePickupPointRequest": {
++            "type": "object",
++            "properties": {
++                "address": {
++                    "type": "string",
++                    "example": "Казань, улица Ленина, 10"
++                },
++                "name": {
++                    "type": "string",
++                    "example": "ПВЗ на Ленина"
++                }
++            }
++        },
+         "dto.CreateUserRequest": {
+             "type": "object",
+             "properties": {
+@@ -1608,6 +1931,34 @@ const docTemplate = `{
+                 }
+             }
+         },
++        "dto.PickupPointError": {
++            "type": "object",
++            "properties": {
++                "error": {
++                    "type": "string"
++                }
++            }
++        },
++        "dto.PickupPointResponse": {
++            "type": "object",
++            "properties": {
++                "address": {
++                    "type": "string"
++                },
++                "created_at": {
++                    "type": "string"
++                },
++                "id": {
++                    "type": "string"
++                },
++                "name": {
++                    "type": "string"
++                },
++                "updated_at": {
++                    "type": "string"
++                }
++            }
++        },
+         "dto.UpdateItemRequest": {
+             "type": "object",
+             "properties": {
+@@ -1644,6 +1995,19 @@ const docTemplate = `{
+                 }
+             }
+         },
++        "dto.UpdatePickupPointRequest": {
++            "type": "object",
++            "properties": {
++                "address": {
++                    "type": "string",
++                    "example": "Казань, улица Ленина, 12"
++                },
++                "name": {
++                    "type": "string",
++                    "example": "ПВЗ на Ленина"
++                }
++            }
++        },
+         "dto.UpdateUserRequest": {
+             "type": "object",
+             "properties": {
+diff --git a/docs/swagger/swagger.json b/docs/swagger/swagger.json
+index ff2900d..76a7dfd 100644
+--- a/docs/swagger/swagger.json
++++ b/docs/swagger/swagger.json
+@@ -8,6 +8,316 @@
+     },
+     "basePath": "/",
+     "paths": {
++        "/admin/pickup-points": {
++            "get": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Доступно только администратору. Возвращает ПВЗ от новых к старым.",
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin pickup-points"
++                ],
++                "summary": "Получить список ПВЗ",
++                "responses": {
++                    "200": {
++                        "description": "Список ПВЗ",
++                        "schema": {
++                            "type": "array",
++                            "items": {
++                                "$ref": "#/definitions/dto.PickupPointResponse"
++                            }
++                        }
++                    },
++                    "401": {
++                        "description": "Пользователь не авторизован",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    },
++                    "403": {
++                        "description": "Недостаточно прав",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    }
++                }
++            },
++            "post": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Доступно только администратору.",
++                "consumes": [
++                    "application/json"
++                ],
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin pickup-points"
++                ],
++                "summary": "Создать ПВЗ",
++                "parameters": [
++                    {
++                        "description": "Данные ПВЗ",
++                        "name": "request",
++                        "in": "body",
++                        "required": true,
++                        "schema": {
++                            "$ref": "#/definitions/dto.CreatePickupPointRequest"
++                        }
++                    }
++                ],
++                "responses": {
++                    "201": {
++                        "description": "ПВЗ создан",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointResponse"
++                        }
++                    },
++                    "400": {
++                        "description": "Некорректные данные",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    },
++                    "401": {
++                        "description": "Пользователь не авторизован",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    },
++                    "403": {
++                        "description": "Недостаточно прав",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    }
++                }
++            }
++        },
++        "/admin/pickup-points/{id}": {
++            "get": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Доступно только администратору.",
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin pickup-points"
++                ],
++                "summary": "Получить ПВЗ по ID",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID ПВЗ",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "ПВЗ",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointResponse"
++                        }
++                    },
++                    "400": {
++                        "description": "Некорректный UUID",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    },
++                    "401": {
++                        "description": "Пользователь не авторизован",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    },
++                    "403": {
++                        "description": "Недостаточно прав",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    },
++                    "404": {
++                        "description": "ПВЗ не найден",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    }
++                }
++            },
++            "delete": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Доступно только администратору. ПВЗ, который используется объявлениями, удалить нельзя.",
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin pickup-points"
++                ],
++                "summary": "Удалить ПВЗ",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID ПВЗ",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    }
++                ],
++                "responses": {
++                    "204": {
++                        "description": "ПВЗ удалён"
++                    },
++                    "400": {
++                        "description": "Некорректный UUID",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    },
++                    "401": {
++                        "description": "Пользователь не авторизован",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    },
++                    "403": {
++                        "description": "Недостаточно прав",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    },
++                    "404": {
++                        "description": "ПВЗ не найден",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    },
++                    "409": {
++                        "description": "ПВЗ используется объявлениями",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    }
++                }
++            },
++            "patch": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Доступно только администратору. Достаточно передать одно поле.",
++                "consumes": [
++                    "application/json"
++                ],
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin pickup-points"
++                ],
++                "summary": "Изменить ПВЗ",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID ПВЗ",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    },
++                    {
++                        "description": "Изменяемые поля",
++                        "name": "request",
++                        "in": "body",
++                        "required": true,
++                        "schema": {
++                            "$ref": "#/definitions/dto.UpdatePickupPointRequest"
++                        }
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "ПВЗ обновлён",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointResponse"
++                        }
++                    },
++                    "400": {
++                        "description": "Некорректные данные или UUID",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    },
++                    "401": {
++                        "description": "Пользователь не авторизован",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    },
++                    "403": {
++                        "description": "Недостаточно прав",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    },
++                    "404": {
++                        "description": "ПВЗ не найден",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PickupPointError"
++                        }
++                    }
++                }
++            }
++        },
+         "/auth/login": {
+             "post": {
+                 "description": "Проверяет nickname и password, кладёт JWT на 12 часов в HttpOnly cookie `access_token`. Из Swagger UI cookie сохранится в браузере, дальше защищённые запросы уйдут с ней автоматически.",
+@@ -1389,6 +1699,19 @@
+                 }
+             }
+         },
++        "dto.CreatePickupPointRequest": {
++            "type": "object",
++            "properties": {
++                "address": {
++                    "type": "string",
++                    "example": "Казань, улица Ленина, 10"
++                },
++                "name": {
++                    "type": "string",
++                    "example": "ПВЗ на Ленина"
++                }
++            }
++        },
+         "dto.CreateUserRequest": {
+             "type": "object",
+             "properties": {
+@@ -1601,6 +1924,34 @@
+                 }
+             }
+         },
++        "dto.PickupPointError": {
++            "type": "object",
++            "properties": {
++                "error": {
++                    "type": "string"
++                }
++            }
++        },
++        "dto.PickupPointResponse": {
++            "type": "object",
++            "properties": {
++                "address": {
++                    "type": "string"
++                },
++                "created_at": {
++                    "type": "string"
++                },
++                "id": {
++                    "type": "string"
++                },
++                "name": {
++                    "type": "string"
++                },
++                "updated_at": {
++                    "type": "string"
++                }
++            }
++        },
+         "dto.UpdateItemRequest": {
+             "type": "object",
+             "properties": {
+@@ -1637,6 +1988,19 @@
+                 }
+             }
+         },
++        "dto.UpdatePickupPointRequest": {
++            "type": "object",
++            "properties": {
++                "address": {
++                    "type": "string",
++                    "example": "Казань, улица Ленина, 12"
++                },
++                "name": {
++                    "type": "string",
++                    "example": "ПВЗ на Ленина"
++                }
++            }
++        },
+         "dto.UpdateUserRequest": {
+             "type": "object",
+             "properties": {
+diff --git a/docs/swagger/swagger.yaml b/docs/swagger/swagger.yaml
+index ef274f5..de57fe3 100644
+--- a/docs/swagger/swagger.yaml
++++ b/docs/swagger/swagger.yaml
+@@ -70,6 +70,15 @@ definitions:
+     required:
+     - body
+     type: object
++  dto.CreatePickupPointRequest:
++    properties:
++      address:
++        example: Казань, улица Ленина, 10
++        type: string
++      name:
++        example: ПВЗ на Ленина
++        type: string
++    type: object
+   dto.CreateUserRequest:
+     properties:
+       description:
+@@ -210,6 +219,24 @@ definitions:
+       photo_url:
+         type: string
+     type: object
++  dto.PickupPointError:
++    properties:
++      error:
++        type: string
++    type: object
++  dto.PickupPointResponse:
++    properties:
++      address:
++        type: string
++      created_at:
++        type: string
++      id:
++        type: string
++      name:
++        type: string
++      updated_at:
++        type: string
++    type: object
+   dto.UpdateItemRequest:
+     properties:
+       category:
+@@ -235,6 +262,15 @@ definitions:
+           type: string
+         type: array
+     type: object
++  dto.UpdatePickupPointRequest:
++    properties:
++      address:
++        example: Казань, улица Ленина, 12
++        type: string
++      name:
++        example: ПВЗ на Ленина
++        type: string
++    type: object
+   dto.UpdateUserRequest:
+     properties:
+       description:
+@@ -304,6 +340,206 @@ info:
+   title: Цепочка обмена — API
+   version: 0.1.0
+ paths:
++  /admin/pickup-points:
++    get:
++      description: Доступно только администратору. Возвращает ПВЗ от новых к старым.
++      produces:
++      - application/json
++      responses:
++        "200":
++          description: Список ПВЗ
++          schema:
++            items:
++              $ref: '#/definitions/dto.PickupPointResponse'
++            type: array
++        "401":
++          description: Пользователь не авторизован
++          schema:
++            $ref: '#/definitions/dto.PickupPointError'
++        "403":
++          description: Недостаточно прав
++          schema:
++            $ref: '#/definitions/dto.PickupPointError'
++        "500":
++          description: Внутренняя ошибка
++          schema:
++            $ref: '#/definitions/dto.PickupPointError'
++      security:
++      - CookieAuth: []
++      summary: Получить список ПВЗ
++      tags:
++      - admin pickup-points
++    post:
++      consumes:
++      - application/json
++      description: Доступно только администратору.
++      parameters:
++      - description: Данные ПВЗ
++        in: body
++        name: request
++        required: true
++        schema:
++          $ref: '#/definitions/dto.CreatePickupPointRequest'
++      produces:
++      - application/json
++      responses:
++        "201":
++          description: ПВЗ создан
++          schema:
++            $ref: '#/definitions/dto.PickupPointResponse'
++        "400":
++          description: Некорректные данные
++          schema:
++            $ref: '#/definitions/dto.PickupPointError'
++        "401":
++          description: Пользователь не авторизован
++          schema:
++            $ref: '#/definitions/dto.PickupPointError'
++        "403":
++          description: Недостаточно прав
++          schema:
++            $ref: '#/definitions/dto.PickupPointError'
++        "500":
++          description: Внутренняя ошибка
++          schema:
++            $ref: '#/definitions/dto.PickupPointError'
++      security:
++      - CookieAuth: []
++      summary: Создать ПВЗ
++      tags:
++      - admin pickup-points
++  /admin/pickup-points/{id}:
++    delete:
++      description: Доступно только администратору. ПВЗ, который используется объявлениями,
++        удалить нельзя.
++      parameters:
++      - description: UUID ПВЗ
++        in: path
++        name: id
++        required: true
++        type: string
++      produces:
++      - application/json
++      responses:
++        "204":
++          description: ПВЗ удалён
++        "400":
++          description: Некорректный UUID
++          schema:
++            $ref: '#/definitions/dto.PickupPointError'
++        "401":
++          description: Пользователь не авторизован
++          schema:
++            $ref: '#/definitions/dto.PickupPointError'
++        "403":
++          description: Недостаточно прав
++          schema:
++            $ref: '#/definitions/dto.PickupPointError'
++        "404":
++          description: ПВЗ не найден
++          schema:
++            $ref: '#/definitions/dto.PickupPointError'
++        "409":
++          description: ПВЗ используется объявлениями
++          schema:
++            $ref: '#/definitions/dto.PickupPointError'
++        "500":
++          description: Внутренняя ошибка
++          schema:
++            $ref: '#/definitions/dto.PickupPointError'
++      security:
++      - CookieAuth: []
++      summary: Удалить ПВЗ
++      tags:
++      - admin pickup-points
++    get:
++      description: Доступно только администратору.
++      parameters:
++      - description: UUID ПВЗ
++        in: path
++        name: id
++        required: true
++        type: string
++      produces:
++      - application/json
++      responses:
++        "200":
++          description: ПВЗ
++          schema:
++            $ref: '#/definitions/dto.PickupPointResponse'
++        "400":
++          description: Некорректный UUID
++          schema:
++            $ref: '#/definitions/dto.PickupPointError'
++        "401":
++          description: Пользователь не авторизован
++          schema:
++            $ref: '#/definitions/dto.PickupPointError'
++        "403":
++          description: Недостаточно прав
++          schema:
++            $ref: '#/definitions/dto.PickupPointError'
++        "404":
++          description: ПВЗ не найден
++          schema:
++            $ref: '#/definitions/dto.PickupPointError'
++        "500":
++          description: Внутренняя ошибка
++          schema:
++            $ref: '#/definitions/dto.PickupPointError'
++      security:
++      - CookieAuth: []
++      summary: Получить ПВЗ по ID
++      tags:
++      - admin pickup-points
++    patch:
++      consumes:
++      - application/json
++      description: Доступно только администратору. Достаточно передать одно поле.
++      parameters:
++      - description: UUID ПВЗ
++        in: path
++        name: id
++        required: true
++        type: string
++      - description: Изменяемые поля
++        in: body
++        name: request
++        required: true
++        schema:
++          $ref: '#/definitions/dto.UpdatePickupPointRequest'
++      produces:
++      - application/json
++      responses:
++        "200":
++          description: ПВЗ обновлён
++          schema:
++            $ref: '#/definitions/dto.PickupPointResponse'
++        "400":
++          description: Некорректные данные или UUID
++          schema:
++            $ref: '#/definitions/dto.PickupPointError'
++        "401":
++          description: Пользователь не авторизован
++          schema:
++            $ref: '#/definitions/dto.PickupPointError'
++        "403":
++          description: Недостаточно прав
++          schema:
++            $ref: '#/definitions/dto.PickupPointError'
++        "404":
++          description: ПВЗ не найден
++          schema:
++            $ref: '#/definitions/dto.PickupPointError'
++        "500":
++          description: Внутренняя ошибка
++          schema:
++            $ref: '#/definitions/dto.PickupPointError'
++      security:
++      - CookieAuth: []
++      summary: Изменить ПВЗ
++      tags:
++      - admin pickup-points
+   /auth/login:
+     post:
+       consumes:
+diff --git a/internal/db/models.go b/internal/db/models.go
+index 28772a3..4352c1a 100644
+--- a/internal/db/models.go
++++ b/internal/db/models.go
+@@ -244,6 +244,14 @@ type ItemWant struct {
+ 	CategoryID int16
+ }
+ 
++type PickupPoint struct {
++	ID        pgtype.UUID
++	Name      string
++	Address   string
++	CreatedAt pgtype.Timestamptz
++	UpdatedAt pgtype.Timestamptz
++}
++
+ type User struct {
+ 	ID             pgtype.UUID
+ 	Nickname       string
+diff --git a/internal/db/pickup_points.sql.go b/internal/db/pickup_points.sql.go
+new file mode 100644
+index 0000000..c57620d
+--- /dev/null
++++ b/internal/db/pickup_points.sql.go
+@@ -0,0 +1,132 @@
++// Code generated by sqlc. DO NOT EDIT.
++// versions:
++//   sqlc v1.31.1
++// source: pickup_points.sql
++
++package db
++
++import (
++	"context"
++
++	"github.com/jackc/pgx/v5/pgtype"
++)
++
++const createPickupPoint = `-- name: CreatePickupPoint :one
++INSERT INTO pickup_points (name, address)
++VALUES ($1, $2)
++RETURNING id, name, address, created_at, updated_at
++`
++
++type CreatePickupPointParams struct {
++	Name    string
++	Address string
++}
++
++func (q *Queries) CreatePickupPoint(ctx context.Context, arg CreatePickupPointParams) (PickupPoint, error) {
++	row := q.db.QueryRow(ctx, createPickupPoint, arg.Name, arg.Address)
++	var i PickupPoint
++	err := row.Scan(
++		&i.ID,
++		&i.Name,
++		&i.Address,
++		&i.CreatedAt,
++		&i.UpdatedAt,
++	)
++	return i, err
++}
++
++const deletePickupPoint = `-- name: DeletePickupPoint :execrows
++DELETE FROM pickup_points
++WHERE id = $1
++`
++
++// :execrows позволяет отличить успешное удаление от отсутствующего ПВЗ.
++// Будущий items.pickup_point_id должен ссылаться сюда с ON DELETE RESTRICT:
++// repository уже переводит нарушение этого FK в ErrInUse.
++func (q *Queries) DeletePickupPoint(ctx context.Context, id pgtype.UUID) (int64, error) {
++	result, err := q.db.Exec(ctx, deletePickupPoint, id)
++	if err != nil {
++		return 0, err
++	}
++	return result.RowsAffected(), nil
++}
++
++const getPickupPointByID = `-- name: GetPickupPointByID :one
++SELECT id, name, address, created_at, updated_at
++FROM pickup_points
++WHERE id = $1
++`
++
++func (q *Queries) GetPickupPointByID(ctx context.Context, id pgtype.UUID) (PickupPoint, error) {
++	row := q.db.QueryRow(ctx, getPickupPointByID, id)
++	var i PickupPoint
++	err := row.Scan(
++		&i.ID,
++		&i.Name,
++		&i.Address,
++		&i.CreatedAt,
++		&i.UpdatedAt,
++	)
++	return i, err
++}
++
++const listPickupPoints = `-- name: ListPickupPoints :many
++SELECT id, name, address, created_at, updated_at
++FROM pickup_points
++ORDER BY created_at DESC, id
++`
++
++func (q *Queries) ListPickupPoints(ctx context.Context) ([]PickupPoint, error) {
++	rows, err := q.db.Query(ctx, listPickupPoints)
++	if err != nil {
++		return nil, err
++	}
++	defer rows.Close()
++	var items []PickupPoint
++	for rows.Next() {
++		var i PickupPoint
++		if err := rows.Scan(
++			&i.ID,
++			&i.Name,
++			&i.Address,
++			&i.CreatedAt,
++			&i.UpdatedAt,
++		); err != nil {
++			return nil, err
++		}
++		items = append(items, i)
++	}
++	if err := rows.Err(); err != nil {
++		return nil, err
++	}
++	return items, nil
++}
++
++const updatePickupPoint = `-- name: UpdatePickupPoint :one
++UPDATE pickup_points SET
++    name    = COALESCE($1, name),
++    address = COALESCE($2, address)
++WHERE id = $3
++RETURNING id, name, address, created_at, updated_at
++`
++
++type UpdatePickupPointParams struct {
++	Name    pgtype.Text
++	Address pgtype.Text
++	ID      pgtype.UUID
++}
++
++// NULL означает «поле не передали». Пустые значения раньше отсекает service,
++// а CHECK в таблице остаётся последней защитой от обхода HTTP API.
++func (q *Queries) UpdatePickupPoint(ctx context.Context, arg UpdatePickupPointParams) (PickupPoint, error) {
++	row := q.db.QueryRow(ctx, updatePickupPoint, arg.Name, arg.Address, arg.ID)
++	var i PickupPoint
++	err := row.Scan(
++		&i.ID,
++		&i.Name,
++		&i.Address,
++		&i.CreatedAt,
++		&i.UpdatedAt,
++	)
++	return i, err
++}
+diff --git a/internal/pickuppoint/dto/dto.go b/internal/pickuppoint/dto/dto.go
+new file mode 100644
+index 0000000..e28f090
+--- /dev/null
++++ b/internal/pickuppoint/dto/dto.go
+@@ -0,0 +1,48 @@
++package dto
++
++import (
++	"time"
++
++	pickuppointmodel "github.com/sweetlife999/chain-of-trades-avito/internal/pickuppoint/model"
++)
++
++type CreatePickupPointRequest struct {
++	Name    string `json:"name"    example:"ПВЗ на Ленина"`
++	Address string `json:"address" example:"Казань, улица Ленина, 10"`
++}
++
++type UpdatePickupPointRequest struct {
++	Name    *string `json:"name"    example:"ПВЗ на Ленина"`
++	Address *string `json:"address" example:"Казань, улица Ленина, 12"`
++}
++
++type PickupPointResponse struct {
++	ID        string    `json:"id"`
++	Name      string    `json:"name"`
++	Address   string    `json:"address"`
++	CreatedAt time.Time `json:"created_at"`
++	UpdatedAt time.Time `json:"updated_at"`
++}
++
++type PickupPointError struct {
++	Error string `json:"error"`
++}
++
++func FromModel(point pickuppointmodel.PickupPoint) PickupPointResponse {
++	return PickupPointResponse{
++		ID:        point.ID.String(),
++		Name:      point.Name,
++		Address:   point.Address,
++		CreatedAt: point.CreatedAt,
++		UpdatedAt: point.UpdatedAt,
++	}
++}
++
++func FromModels(points []pickuppointmodel.PickupPoint) []PickupPointResponse {
++	response := make([]PickupPointResponse, 0, len(points))
++	for _, point := range points {
++		response = append(response, FromModel(point))
++	}
++
++	return response
++}
+diff --git a/internal/pickuppoint/handler/handler.go b/internal/pickuppoint/handler/handler.go
+new file mode 100644
+index 0000000..35d1fea
+--- /dev/null
++++ b/internal/pickuppoint/handler/handler.go
+@@ -0,0 +1,243 @@
++package handler
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"io"
++	"log"
++	"net/http"
++
++	"github.com/go-chi/chi/v5"
++	"github.com/google/uuid"
++
++	pickuppointdto "github.com/sweetlife999/chain-of-trades-avito/internal/pickuppoint/dto"
++	pickuppointmodel "github.com/sweetlife999/chain-of-trades-avito/internal/pickuppoint/model"
++	pickuppointservice "github.com/sweetlife999/chain-of-trades-avito/internal/pickuppoint/service"
++)
++
++const maxRequestBodyBytes = 1 << 20
++
++type Service interface {
++	Create(context.Context, pickuppointservice.CreateInput) (pickuppointmodel.PickupPoint, error)
++	GetByID(context.Context, uuid.UUID) (pickuppointmodel.PickupPoint, error)
++	List(context.Context) ([]pickuppointmodel.PickupPoint, error)
++	Update(context.Context, uuid.UUID, pickuppointservice.UpdateInput) (pickuppointmodel.PickupPoint, error)
++	Delete(context.Context, uuid.UUID) error
++}
++
++type Handler struct {
++	service Service
++}
++
++func New(service Service) *Handler {
++	return &Handler{service: service}
++}
++
++// RegisterRoutes вызывается только внутри уже защищённой группы /admin.
++func (h *Handler) RegisterRoutes(router chi.Router) {
++	router.Post("/pickup-points", h.create)
++	router.Get("/pickup-points", h.list)
++	router.Get("/pickup-points/{id}", h.getByID)
++	router.Patch("/pickup-points/{id}", h.update)
++	router.Delete("/pickup-points/{id}", h.delete)
++}
++
++// @Summary     Создать ПВЗ
++// @Description Доступно только администратору.
++// @Tags        admin pickup-points
++// @Accept      json
++// @Produce     json
++// @Param       request body pickuppointdto.CreatePickupPointRequest true "Данные ПВЗ"
++// @Success     201 {object} pickuppointdto.PickupPointResponse "ПВЗ создан"
++// @Failure     400 {object} pickuppointdto.PickupPointError "Некорректные данные"
++// @Failure     401 {object} pickuppointdto.PickupPointError "Пользователь не авторизован"
++// @Failure     403 {object} pickuppointdto.PickupPointError "Недостаточно прав"
++// @Failure     500 {object} pickuppointdto.PickupPointError "Внутренняя ошибка"
++// @Security    CookieAuth
++// @Router      /admin/pickup-points [post]
++func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
++	var request pickuppointdto.CreatePickupPointRequest
++	if err := decodeJSON(w, r, &request); err != nil {
++		writeError(w, http.StatusBadRequest, "invalid request body")
++		return
++	}
++
++	point, err := h.service.Create(r.Context(), pickuppointservice.CreateInput{
++		Name:    request.Name,
++		Address: request.Address,
++	})
++	if err != nil {
++		handleServiceError(w, err)
++		return
++	}
++
++	w.Header().Set("Location", "/admin/pickup-points/"+point.ID.String())
++	writeJSON(w, http.StatusCreated, pickuppointdto.FromModel(point))
++}
++
++// @Summary     Получить список ПВЗ
++// @Description Доступно только администратору. Возвращает ПВЗ от новых к старым.
++// @Tags        admin pickup-points
++// @Produce     json
++// @Success     200 {array} pickuppointdto.PickupPointResponse "Список ПВЗ"
++// @Failure     401 {object} pickuppointdto.PickupPointError "Пользователь не авторизован"
++// @Failure     403 {object} pickuppointdto.PickupPointError "Недостаточно прав"
++// @Failure     500 {object} pickuppointdto.PickupPointError "Внутренняя ошибка"
++// @Security    CookieAuth
++// @Router      /admin/pickup-points [get]
++func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
++	points, err := h.service.List(r.Context())
++	if err != nil {
++		handleServiceError(w, err)
++		return
++	}
++
++	writeJSON(w, http.StatusOK, pickuppointdto.FromModels(points))
++}
++
++// @Summary     Получить ПВЗ по ID
++// @Description Доступно только администратору.
++// @Tags        admin pickup-points
++// @Produce     json
++// @Param       id path string true "UUID ПВЗ"
++// @Success     200 {object} pickuppointdto.PickupPointResponse "ПВЗ"
++// @Failure     400 {object} pickuppointdto.PickupPointError "Некорректный UUID"
++// @Failure     401 {object} pickuppointdto.PickupPointError "Пользователь не авторизован"
++// @Failure     403 {object} pickuppointdto.PickupPointError "Недостаточно прав"
++// @Failure     404 {object} pickuppointdto.PickupPointError "ПВЗ не найден"
++// @Failure     500 {object} pickuppointdto.PickupPointError "Внутренняя ошибка"
++// @Security    CookieAuth
++// @Router      /admin/pickup-points/{id} [get]
++func (h *Handler) getByID(w http.ResponseWriter, r *http.Request) {
++	id, ok := parseID(w, r)
++	if !ok {
++		return
++	}
++
++	point, err := h.service.GetByID(r.Context(), id)
++	if err != nil {
++		handleServiceError(w, err)
++		return
++	}
++
++	writeJSON(w, http.StatusOK, pickuppointdto.FromModel(point))
++}
++
++// @Summary     Изменить ПВЗ
++// @Description Доступно только администратору. Достаточно передать одно поле.
++// @Tags        admin pickup-points
++// @Accept      json
++// @Produce     json
++// @Param       id path string true "UUID ПВЗ"
++// @Param       request body pickuppointdto.UpdatePickupPointRequest true "Изменяемые поля"
++// @Success     200 {object} pickuppointdto.PickupPointResponse "ПВЗ обновлён"
++// @Failure     400 {object} pickuppointdto.PickupPointError "Некорректные данные или UUID"
++// @Failure     401 {object} pickuppointdto.PickupPointError "Пользователь не авторизован"
++// @Failure     403 {object} pickuppointdto.PickupPointError "Недостаточно прав"
++// @Failure     404 {object} pickuppointdto.PickupPointError "ПВЗ не найден"
++// @Failure     500 {object} pickuppointdto.PickupPointError "Внутренняя ошибка"
++// @Security    CookieAuth
++// @Router      /admin/pickup-points/{id} [patch]
++func (h *Handler) update(w http.ResponseWriter, r *http.Request) {
++	id, ok := parseID(w, r)
++	if !ok {
++		return
++	}
++
++	var request pickuppointdto.UpdatePickupPointRequest
++	if err := decodeJSON(w, r, &request); err != nil {
++		writeError(w, http.StatusBadRequest, "invalid request body")
++		return
++	}
++
++	point, err := h.service.Update(r.Context(), id, pickuppointservice.UpdateInput{
++		Name:    request.Name,
++		Address: request.Address,
++	})
++	if err != nil {
++		handleServiceError(w, err)
++		return
++	}
++
++	writeJSON(w, http.StatusOK, pickuppointdto.FromModel(point))
++}
++
++// @Summary     Удалить ПВЗ
++// @Description Доступно только администратору. ПВЗ, который используется объявлениями, удалить нельзя.
++// @Tags        admin pickup-points
++// @Produce     json
++// @Param       id path string true "UUID ПВЗ"
++// @Success     204 "ПВЗ удалён"
++// @Failure     400 {object} pickuppointdto.PickupPointError "Некорректный UUID"
++// @Failure     401 {object} pickuppointdto.PickupPointError "Пользователь не авторизован"
++// @Failure     403 {object} pickuppointdto.PickupPointError "Недостаточно прав"
++// @Failure     404 {object} pickuppointdto.PickupPointError "ПВЗ не найден"
++// @Failure     409 {object} pickuppointdto.PickupPointError "ПВЗ используется объявлениями"
++// @Failure     500 {object} pickuppointdto.PickupPointError "Внутренняя ошибка"
++// @Security    CookieAuth
++// @Router      /admin/pickup-points/{id} [delete]
++func (h *Handler) delete(w http.ResponseWriter, r *http.Request) {
++	id, ok := parseID(w, r)
++	if !ok {
++		return
++	}
++
++	if err := h.service.Delete(r.Context(), id); err != nil {
++		handleServiceError(w, err)
++		return
++	}
++
++	w.WriteHeader(http.StatusNoContent)
++}
++
++func parseID(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
++	id, err := uuid.Parse(chi.URLParam(r, "id"))
++	if err != nil {
++		writeError(w, http.StatusBadRequest, "invalid pickup point id")
++		return uuid.Nil, false
++	}
++
++	return id, true
++}
++
++func decodeJSON(w http.ResponseWriter, r *http.Request, destination any) error {
++	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
++	decoder := json.NewDecoder(r.Body)
++	decoder.DisallowUnknownFields()
++
++	if err := decoder.Decode(destination); err != nil {
++		return err
++	}
++	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
++		return errors.New("request body must contain one JSON object")
++	}
++
++	return nil
++}
++
++func handleServiceError(w http.ResponseWriter, err error) {
++	switch {
++	case errors.Is(err, pickuppointservice.ErrValidation):
++		writeError(w, http.StatusBadRequest, err.Error())
++	case errors.Is(err, pickuppointservice.ErrNotFound):
++		writeError(w, http.StatusNotFound, "pickup point not found")
++	case errors.Is(err, pickuppointservice.ErrInUse):
++		writeError(w, http.StatusConflict, "pickup point is used by items")
++	default:
++		log.Printf("pickup point handler: %v", err)
++		writeError(w, http.StatusInternalServerError, "internal server error")
++	}
++}
++
++func writeError(w http.ResponseWriter, status int, message string) {
++	writeJSON(w, status, pickuppointdto.PickupPointError{Error: message})
++}
++
++func writeJSON(w http.ResponseWriter, status int, value any) {
++	w.Header().Set("Content-Type", "application/json")
++	w.WriteHeader(status)
++	if err := json.NewEncoder(w).Encode(value); err != nil {
++		log.Printf("encode JSON response: %v", err)
++	}
++}
+diff --git a/internal/pickuppoint/handler/handler_test.go b/internal/pickuppoint/handler/handler_test.go
+new file mode 100644
+index 0000000..1a6cf8d
+--- /dev/null
++++ b/internal/pickuppoint/handler/handler_test.go
+@@ -0,0 +1,257 @@
++package handler
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++	"time"
++
++	"github.com/go-chi/chi/v5"
++	"github.com/google/uuid"
++
++	authmiddleware "github.com/sweetlife999/chain-of-trades-avito/internal/auth/middleware"
++	pickuppointdto "github.com/sweetlife999/chain-of-trades-avito/internal/pickuppoint/dto"
++	pickuppointmodel "github.com/sweetlife999/chain-of-trades-avito/internal/pickuppoint/model"
++	pickuppointservice "github.com/sweetlife999/chain-of-trades-avito/internal/pickuppoint/service"
++)
++
++type fakeService struct {
++	create func(context.Context, pickuppointservice.CreateInput) (pickuppointmodel.PickupPoint, error)
++	get    func(context.Context, uuid.UUID) (pickuppointmodel.PickupPoint, error)
++	list   func(context.Context) ([]pickuppointmodel.PickupPoint, error)
++	update func(context.Context, uuid.UUID, pickuppointservice.UpdateInput) (pickuppointmodel.PickupPoint, error)
++	delete func(context.Context, uuid.UUID) error
++}
++
++func (f *fakeService) Create(ctx context.Context, input pickuppointservice.CreateInput) (pickuppointmodel.PickupPoint, error) {
++	return f.create(ctx, input)
++}
++
++func (f *fakeService) GetByID(ctx context.Context, id uuid.UUID) (pickuppointmodel.PickupPoint, error) {
++	return f.get(ctx, id)
++}
++
++func (f *fakeService) List(ctx context.Context) ([]pickuppointmodel.PickupPoint, error) {
++	return f.list(ctx)
++}
++
++func (f *fakeService) Update(ctx context.Context, id uuid.UUID, input pickuppointservice.UpdateInput) (pickuppointmodel.PickupPoint, error) {
++	return f.update(ctx, id, input)
++}
++
++func (f *fakeService) Delete(ctx context.Context, id uuid.UUID) error {
++	return f.delete(ctx, id)
++}
++
++func newRouter(service Service) http.Handler {
++	router := chi.NewRouter()
++	New(service).RegisterRoutes(router)
++	return router
++}
++
++func TestCreatePickupPoint(t *testing.T) {
++	t.Parallel()
++
++	id := uuid.New()
++	createdAt := time.Now().UTC()
++	service := &fakeService{
++		create: func(_ context.Context, input pickuppointservice.CreateInput) (pickuppointmodel.PickupPoint, error) {
++			if input.Name != "ПВЗ Центр" || input.Address != "ул. Ленина, 10" {
++				t.Fatalf("input = %+v", input)
++			}
++			return pickuppointmodel.PickupPoint{
++				ID: id, Name: input.Name, Address: input.Address,
++				CreatedAt: createdAt, UpdatedAt: createdAt,
++			}, nil
++		},
++	}
++
++	request := httptest.NewRequest(http.MethodPost, "/pickup-points", bytes.NewBufferString(`{"name":"ПВЗ Центр","address":"ул. Ленина, 10"}`))
++	response := httptest.NewRecorder()
++	newRouter(service).ServeHTTP(response, request)
++
++	if response.Code != http.StatusCreated {
++		t.Fatalf("status = %d, want %d; body = %s", response.Code, http.StatusCreated, response.Body.String())
++	}
++	if location := response.Header().Get("Location"); location != "/admin/pickup-points/"+id.String() {
++		t.Fatalf("Location = %q", location)
++	}
++	var body pickuppointdto.PickupPointResponse
++	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
++		t.Fatalf("decode response: %v", err)
++	}
++	if body.ID != id.String() || body.Name != "ПВЗ Центр" {
++		t.Fatalf("body = %+v", body)
++	}
++}
++
++func TestListPickupPointsReturnsJSONArray(t *testing.T) {
++	t.Parallel()
++
++	service := &fakeService{
++		list: func(context.Context) ([]pickuppointmodel.PickupPoint, error) {
++			return nil, nil
++		},
++	}
++	request := httptest.NewRequest(http.MethodGet, "/pickup-points", nil)
++	response := httptest.NewRecorder()
++	newRouter(service).ServeHTTP(response, request)
++
++	if response.Code != http.StatusOK || response.Body.String() != "[]\n" {
++		t.Fatalf("status = %d, body = %q; want 200 and []", response.Code, response.Body.String())
++	}
++}
++
++func TestGetUpdateAndDeletePickupPoint(t *testing.T) {
++	t.Parallel()
++
++	id := uuid.New()
++	newAddress := "Новый адрес"
++	service := &fakeService{
++		get: func(_ context.Context, actualID uuid.UUID) (pickuppointmodel.PickupPoint, error) {
++			if actualID != id {
++				t.Fatalf("get id = %v, want %v", actualID, id)
++			}
++			return pickuppointmodel.PickupPoint{ID: id, Name: "ПВЗ", Address: "Адрес"}, nil
++		},
++		update: func(_ context.Context, actualID uuid.UUID, input pickuppointservice.UpdateInput) (pickuppointmodel.PickupPoint, error) {
++			if actualID != id || input.Address == nil || *input.Address != newAddress || input.Name != nil {
++				t.Fatalf("update id = %v, input = %+v", actualID, input)
++			}
++			return pickuppointmodel.PickupPoint{ID: id, Name: "ПВЗ", Address: *input.Address}, nil
++		},
++		delete: func(_ context.Context, actualID uuid.UUID) error {
++			if actualID != id {
++				t.Fatalf("delete id = %v, want %v", actualID, id)
++			}
++			return nil
++		},
++	}
++	router := newRouter(service)
++
++	tests := []struct {
++		name       string
++		method     string
++		body       string
++		wantStatus int
++	}{
++		{name: "get", method: http.MethodGet, wantStatus: http.StatusOK},
++		{name: "update", method: http.MethodPatch, body: `{"address":"Новый адрес"}`, wantStatus: http.StatusOK},
++		{name: "delete", method: http.MethodDelete, wantStatus: http.StatusNoContent},
++	}
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			request := httptest.NewRequest(test.method, "/pickup-points/"+id.String(), bytes.NewBufferString(test.body))
++			response := httptest.NewRecorder()
++			router.ServeHTTP(response, request)
++			if response.Code != test.wantStatus {
++				t.Fatalf("status = %d, want %d; body = %s", response.Code, test.wantStatus, response.Body.String())
++			}
++		})
++	}
++}
++
++func TestPickupPointErrors(t *testing.T) {
++	t.Parallel()
++
++	id := uuid.New()
++	tests := []struct {
++		name       string
++		method     string
++		path       string
++		body       string
++		serviceErr error
++		wantStatus int
++	}{
++		{name: "invalid id", method: http.MethodGet, path: "/pickup-points/not-a-uuid", wantStatus: http.StatusBadRequest},
++		{name: "invalid json", method: http.MethodPost, path: "/pickup-points", body: `{`, wantStatus: http.StatusBadRequest},
++		{name: "not found", method: http.MethodGet, path: "/pickup-points/" + id.String(), serviceErr: pickuppointservice.ErrNotFound, wantStatus: http.StatusNotFound},
++		{name: "in use", method: http.MethodDelete, path: "/pickup-points/" + id.String(), serviceErr: pickuppointservice.ErrInUse, wantStatus: http.StatusConflict},
++		{name: "internal", method: http.MethodGet, path: "/pickup-points/" + id.String(), serviceErr: errors.New("database unavailable"), wantStatus: http.StatusInternalServerError},
++	}
++
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			t.Parallel()
++
++			service := &fakeService{
++				create: func(context.Context, pickuppointservice.CreateInput) (pickuppointmodel.PickupPoint, error) {
++					return pickuppointmodel.PickupPoint{}, test.serviceErr
++				},
++				get: func(context.Context, uuid.UUID) (pickuppointmodel.PickupPoint, error) {
++					return pickuppointmodel.PickupPoint{}, test.serviceErr
++				},
++				delete: func(context.Context, uuid.UUID) error { return test.serviceErr },
++			}
++			request := httptest.NewRequest(test.method, test.path, bytes.NewBufferString(test.body))
++			response := httptest.NewRecorder()
++			newRouter(service).ServeHTTP(response, request)
++			if response.Code != test.wantStatus {
++				t.Fatalf("status = %d, want %d; body = %s", response.Code, test.wantStatus, response.Body.String())
++			}
++		})
++	}
++}
++
++type fakeTokenParser struct{ userID uuid.UUID }
++
++func (f fakeTokenParser) Parse(string) (uuid.UUID, error) { return f.userID, nil }
++
++type fakeAdminChecker struct{ admin bool }
++
++func (f fakeAdminChecker) IsAdmin(context.Context, uuid.UUID) (bool, error) { return f.admin, nil }
++
++func TestPickupPointRoutesRequireAdmin(t *testing.T) {
++	t.Parallel()
++
++	userID := uuid.New()
++	serviceCalled := false
++	service := &fakeService{
++		list: func(context.Context) ([]pickuppointmodel.PickupPoint, error) {
++			serviceCalled = true
++			return nil, nil
++		},
++	}
++
++	tests := []struct {
++		name       string
++		cookie     bool
++		admin      bool
++		wantStatus int
++	}{
++		{name: "unauthenticated", wantStatus: http.StatusUnauthorized},
++		{name: "regular user", cookie: true, wantStatus: http.StatusForbidden},
++		{name: "administrator", cookie: true, admin: true, wantStatus: http.StatusOK},
++	}
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			serviceCalled = false
++			router := chi.NewRouter()
++			authenticator := authmiddleware.New(fakeTokenParser{userID: userID})
++			authorizer := authmiddleware.NewAdminAuthorizer(fakeAdminChecker{admin: test.admin})
++			router.Route("/admin", func(admin chi.Router) {
++				admin.Use(authenticator.RequireAuthentication)
++				admin.Use(authorizer.RequireAdmin)
++				New(service).RegisterRoutes(admin)
++			})
++
++			request := httptest.NewRequest(http.MethodGet, "/admin/pickup-points", nil)
++			if test.cookie {
++				request.AddCookie(&http.Cookie{Name: authmiddleware.CookieName, Value: "valid-token"})
++			}
++			response := httptest.NewRecorder()
++			router.ServeHTTP(response, request)
++
++			if response.Code != test.wantStatus {
++				t.Fatalf("status = %d, want %d; body = %s", response.Code, test.wantStatus, response.Body.String())
++			}
++			if serviceCalled != test.admin {
++				t.Fatalf("serviceCalled = %v, want %v", serviceCalled, test.admin)
++			}
++		})
++	}
++}
+diff --git a/internal/pickuppoint/model/pickup_point.go b/internal/pickuppoint/model/pickup_point.go
+new file mode 100644
+index 0000000..0e4297f
+--- /dev/null
++++ b/internal/pickuppoint/model/pickup_point.go
+@@ -0,0 +1,25 @@
++package model
++
++import (
++	"time"
++
++	"github.com/google/uuid"
++)
++
++type PickupPoint struct {
++	ID        uuid.UUID
++	Name      string
++	Address   string
++	CreatedAt time.Time
++	UpdatedAt time.Time
++}
++
++type NewPickupPoint struct {
++	Name    string
++	Address string
++}
++
++type Changes struct {
++	Name    *string
++	Address *string
++}
+diff --git a/internal/pickuppoint/repository/repository.go b/internal/pickuppoint/repository/repository.go
+new file mode 100644
+index 0000000..1e7155d
+--- /dev/null
++++ b/internal/pickuppoint/repository/repository.go
+@@ -0,0 +1,127 @@
++package repository
++
++import (
++	"context"
++	"errors"
++	"fmt"
++
++	"github.com/google/uuid"
++	"github.com/jackc/pgx/v5"
++	"github.com/jackc/pgx/v5/pgconn"
++	"github.com/jackc/pgx/v5/pgtype"
++
++	db "github.com/sweetlife999/chain-of-trades-avito/internal/db"
++	pickuppointmodel "github.com/sweetlife999/chain-of-trades-avito/internal/pickuppoint/model"
++)
++
++var (
++	ErrNotFound = errors.New("pickup point not found")
++	ErrInUse    = errors.New("pickup point is in use")
++)
++
++type Repository struct {
++	queries *db.Queries
++}
++
++func New(queries *db.Queries) *Repository {
++	return &Repository{queries: queries}
++}
++
++func (r *Repository) Create(ctx context.Context, point pickuppointmodel.NewPickupPoint) (pickuppointmodel.PickupPoint, error) {
++	created, err := r.queries.CreatePickupPoint(ctx, db.CreatePickupPointParams{
++		Name:    point.Name,
++		Address: point.Address,
++	})
++	if err != nil {
++		return pickuppointmodel.PickupPoint{}, fmt.Errorf("create pickup point: %w", translateError(err))
++	}
++
++	return toModel(created), nil
++}
++
++func (r *Repository) GetByID(ctx context.Context, id uuid.UUID) (pickuppointmodel.PickupPoint, error) {
++	found, err := r.queries.GetPickupPointByID(ctx, pgUUID(id))
++	if err != nil {
++		return pickuppointmodel.PickupPoint{}, fmt.Errorf("get pickup point by id: %w", translateError(err))
++	}
++
++	return toModel(found), nil
++}
++
++func (r *Repository) List(ctx context.Context) ([]pickuppointmodel.PickupPoint, error) {
++	rows, err := r.queries.ListPickupPoints(ctx)
++	if err != nil {
++		return nil, fmt.Errorf("list pickup points: %w", err)
++	}
++
++	points := make([]pickuppointmodel.PickupPoint, 0, len(rows))
++	for _, row := range rows {
++		points = append(points, toModel(row))
++	}
++
++	return points, nil
++}
++
++func (r *Repository) Update(
++	ctx context.Context,
++	id uuid.UUID,
++	changes pickuppointmodel.Changes,
++) (pickuppointmodel.PickupPoint, error) {
++	updated, err := r.queries.UpdatePickupPoint(ctx, db.UpdatePickupPointParams{
++		Name:    optionalText(changes.Name),
++		Address: optionalText(changes.Address),
++		ID:      pgUUID(id),
++	})
++	if err != nil {
++		return pickuppointmodel.PickupPoint{}, fmt.Errorf("update pickup point: %w", translateError(err))
++	}
++
++	return toModel(updated), nil
++}
++
++func (r *Repository) Delete(ctx context.Context, id uuid.UUID) error {
++	deleted, err := r.queries.DeletePickupPoint(ctx, pgUUID(id))
++	if err != nil {
++		return fmt.Errorf("delete pickup point: %w", translateError(err))
++	}
++	if deleted == 0 {
++		return ErrNotFound
++	}
++
++	return nil
++}
++
++func optionalText(value *string) pgtype.Text {
++	if value == nil {
++		return pgtype.Text{}
++	}
++
++	return pgtype.Text{String: *value, Valid: true}
++}
++
++func pgUUID(id uuid.UUID) pgtype.UUID {
++	return pgtype.UUID{Bytes: [16]byte(id), Valid: true}
++}
++
++func toModel(point db.PickupPoint) pickuppointmodel.PickupPoint {
++	return pickuppointmodel.PickupPoint{
++		ID:        uuid.UUID(point.ID.Bytes),
++		Name:      point.Name,
++		Address:   point.Address,
++		CreatedAt: point.CreatedAt.Time,
++		UpdatedAt: point.UpdatedAt.Time,
++	}
++}
++
++func translateError(err error) error {
++	if errors.Is(err, pgx.ErrNoRows) {
++		return ErrNotFound
++	}
++
++	var pgErr *pgconn.PgError
++	if errors.As(err, &pgErr) && pgErr.Code == "23503" {
++		return ErrInUse
++	}
++
++	return err
++}
+diff --git a/internal/pickuppoint/repository/repository_test.go b/internal/pickuppoint/repository/repository_test.go
+new file mode 100644
+index 0000000..8572b89
+--- /dev/null
++++ b/internal/pickuppoint/repository/repository_test.go
+@@ -0,0 +1,45 @@
++package repository
++
++import (
++	"errors"
++	"testing"
++
++	"github.com/jackc/pgx/v5"
++	"github.com/jackc/pgx/v5/pgconn"
++)
++
++func TestTranslateError(t *testing.T) {
++	t.Parallel()
++
++	tests := []struct {
++		name string
++		err  error
++		want error
++	}{
++		{name: "not found", err: pgx.ErrNoRows, want: ErrNotFound},
++		{
++			name: "foreign key violation",
++			err:  &pgconn.PgError{Code: "23503"},
++			want: ErrInUse,
++		},
++	}
++
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			t.Parallel()
++
++			if err := translateError(test.err); !errors.Is(err, test.want) {
++				t.Fatalf("translateError() = %v, want %v", err, test.want)
++			}
++		})
++	}
++}
++
++func TestTranslateErrorPreservesUnknownError(t *testing.T) {
++	t.Parallel()
++
++	want := errors.New("database unavailable")
++	if err := translateError(want); !errors.Is(err, want) {
++		t.Fatalf("translateError() = %v, want original error", err)
++	}
++}
+diff --git a/internal/pickuppoint/service/service.go b/internal/pickuppoint/service/service.go
+new file mode 100644
+index 0000000..d672f37
+--- /dev/null
++++ b/internal/pickuppoint/service/service.go
+@@ -0,0 +1,156 @@
++package service
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"strings"
++	"unicode/utf8"
++
++	"github.com/google/uuid"
++
++	pickuppointmodel "github.com/sweetlife999/chain-of-trades-avito/internal/pickuppoint/model"
++	pickuppointrepository "github.com/sweetlife999/chain-of-trades-avito/internal/pickuppoint/repository"
++)
++
++const (
++	maxNameLength    = 120
++	maxAddressLength = 500
++)
++
++var (
++	ErrValidation = errors.New("validation error")
++	ErrNotFound   = pickuppointrepository.ErrNotFound
++	ErrInUse      = pickuppointrepository.ErrInUse
++)
++
++type Repository interface {
++	Create(context.Context, pickuppointmodel.NewPickupPoint) (pickuppointmodel.PickupPoint, error)
++	GetByID(context.Context, uuid.UUID) (pickuppointmodel.PickupPoint, error)
++	List(context.Context) ([]pickuppointmodel.PickupPoint, error)
++	Update(context.Context, uuid.UUID, pickuppointmodel.Changes) (pickuppointmodel.PickupPoint, error)
++	Delete(context.Context, uuid.UUID) error
++}
++
++type Service struct {
++	repository Repository
++}
++
++type CreateInput struct {
++	Name    string
++	Address string
++}
++
++type UpdateInput struct {
++	Name    *string
++	Address *string
++}
++
++type ValidationError struct {
++	message string
++}
++
++func (e *ValidationError) Error() string {
++	return e.message
++}
++
++func (e *ValidationError) Unwrap() error {
++	return ErrValidation
++}
++
++func New(repository Repository) *Service {
++	return &Service{repository: repository}
++}
++
++func (s *Service) Create(ctx context.Context, input CreateInput) (pickuppointmodel.PickupPoint, error) {
++	name, err := cleanRequired("name", input.Name, maxNameLength)
++	if err != nil {
++		return pickuppointmodel.PickupPoint{}, err
++	}
++	address, err := cleanRequired("address", input.Address, maxAddressLength)
++	if err != nil {
++		return pickuppointmodel.PickupPoint{}, err
++	}
++
++	point, err := s.repository.Create(ctx, pickuppointmodel.NewPickupPoint{Name: name, Address: address})
++	if err != nil {
++		return pickuppointmodel.PickupPoint{}, fmt.Errorf("create pickup point: %w", err)
++	}
++
++	return point, nil
++}
++
++func (s *Service) GetByID(ctx context.Context, id uuid.UUID) (pickuppointmodel.PickupPoint, error) {
++	point, err := s.repository.GetByID(ctx, id)
++	if err != nil {
++		return pickuppointmodel.PickupPoint{}, fmt.Errorf("get pickup point: %w", err)
++	}
++
++	return point, nil
++}
++
++func (s *Service) List(ctx context.Context) ([]pickuppointmodel.PickupPoint, error) {
++	points, err := s.repository.List(ctx)
++	if err != nil {
++		return nil, fmt.Errorf("list pickup points: %w", err)
++	}
++
++	return points, nil
++}
++
++func (s *Service) Update(
++	ctx context.Context,
++	id uuid.UUID,
++	input UpdateInput,
++) (pickuppointmodel.PickupPoint, error) {
++	if input.Name == nil && input.Address == nil {
++		return pickuppointmodel.PickupPoint{}, validationError("at least one field is required")
++	}
++
++	changes := pickuppointmodel.Changes{}
++	if input.Name != nil {
++		name, err := cleanRequired("name", *input.Name, maxNameLength)
++		if err != nil {
++			return pickuppointmodel.PickupPoint{}, err
++		}
++		changes.Name = &name
++	}
++	if input.Address != nil {
++		address, err := cleanRequired("address", *input.Address, maxAddressLength)
++		if err != nil {
++			return pickuppointmodel.PickupPoint{}, err
++		}
++		changes.Address = &address
++	}
++
++	point, err := s.repository.Update(ctx, id, changes)
++	if err != nil {
++		return pickuppointmodel.PickupPoint{}, fmt.Errorf("update pickup point: %w", err)
++	}
++
++	return point, nil
++}
++
++func (s *Service) Delete(ctx context.Context, id uuid.UUID) error {
++	if err := s.repository.Delete(ctx, id); err != nil {
++		return fmt.Errorf("delete pickup point: %w", err)
++	}
++
++	return nil
++}
++
++func cleanRequired(field, value string, maxLength int) (string, error) {
++	cleaned := strings.TrimSpace(value)
++	if cleaned == "" {
++		return "", validationError(field + " is required")
++	}
++	if utf8.RuneCountInString(cleaned) > maxLength {
++		return "", validationError(fmt.Sprintf("%s must be at most %d characters", field, maxLength))
++	}
++
++	return cleaned, nil
++}
++
++func validationError(message string) error {
++	return &ValidationError{message: message}
++}
+diff --git a/internal/pickuppoint/service/service_test.go b/internal/pickuppoint/service/service_test.go
+new file mode 100644
+index 0000000..2aeccc5
+--- /dev/null
++++ b/internal/pickuppoint/service/service_test.go
+@@ -0,0 +1,182 @@
++package service
++
++import (
++	"context"
++	"errors"
++	"strings"
++	"testing"
++
++	"github.com/google/uuid"
++
++	pickuppointmodel "github.com/sweetlife999/chain-of-trades-avito/internal/pickuppoint/model"
++)
++
++type fakeRepository struct {
++	create func(context.Context, pickuppointmodel.NewPickupPoint) (pickuppointmodel.PickupPoint, error)
++	get    func(context.Context, uuid.UUID) (pickuppointmodel.PickupPoint, error)
++	list   func(context.Context) ([]pickuppointmodel.PickupPoint, error)
++	update func(context.Context, uuid.UUID, pickuppointmodel.Changes) (pickuppointmodel.PickupPoint, error)
++	delete func(context.Context, uuid.UUID) error
++}
++
++func (f *fakeRepository) Create(ctx context.Context, point pickuppointmodel.NewPickupPoint) (pickuppointmodel.PickupPoint, error) {
++	return f.create(ctx, point)
++}
++
++func (f *fakeRepository) GetByID(ctx context.Context, id uuid.UUID) (pickuppointmodel.PickupPoint, error) {
++	return f.get(ctx, id)
++}
++
++func (f *fakeRepository) List(ctx context.Context) ([]pickuppointmodel.PickupPoint, error) {
++	return f.list(ctx)
++}
++
++func (f *fakeRepository) Update(ctx context.Context, id uuid.UUID, changes pickuppointmodel.Changes) (pickuppointmodel.PickupPoint, error) {
++	return f.update(ctx, id, changes)
++}
++
++func (f *fakeRepository) Delete(ctx context.Context, id uuid.UUID) error {
++	return f.delete(ctx, id)
++}
++
++func TestCreateCleansInput(t *testing.T) {
++	t.Parallel()
++
++	var saved pickuppointmodel.NewPickupPoint
++	repository := &fakeRepository{
++		create: func(_ context.Context, point pickuppointmodel.NewPickupPoint) (pickuppointmodel.PickupPoint, error) {
++			saved = point
++			return pickuppointmodel.PickupPoint{ID: uuid.New(), Name: point.Name, Address: point.Address}, nil
++		},
++	}
++
++	created, err := New(repository).Create(context.Background(), CreateInput{
++		Name:    "  ПВЗ на Ленина  ",
++		Address: "  ул. Ленина, 10  ",
++	})
++	if err != nil {
++		t.Fatalf("Create() error = %v", err)
++	}
++	if saved.Name != "ПВЗ на Ленина" || saved.Address != "ул. Ленина, 10" {
++		t.Fatalf("saved = %+v, want trimmed fields", saved)
++	}
++	if created.Name != saved.Name || created.Address != saved.Address {
++		t.Fatalf("created = %+v, want repository result", created)
++	}
++}
++
++func TestCreateValidation(t *testing.T) {
++	t.Parallel()
++
++	tests := []struct {
++		name  string
++		input CreateInput
++	}{
++		{name: "empty name", input: CreateInput{Name: "  ", Address: "address"}},
++		{name: "long name", input: CreateInput{Name: strings.Repeat("я", maxNameLength+1), Address: "address"}},
++		{name: "empty address", input: CreateInput{Name: "name", Address: "  "}},
++		{name: "long address", input: CreateInput{Name: "name", Address: strings.Repeat("я", maxAddressLength+1)}},
++	}
++
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			t.Parallel()
++
++			repository := &fakeRepository{
++				create: func(context.Context, pickuppointmodel.NewPickupPoint) (pickuppointmodel.PickupPoint, error) {
++					t.Fatal("Create() must not reach repository")
++					return pickuppointmodel.PickupPoint{}, nil
++				},
++			}
++			if _, err := New(repository).Create(context.Background(), test.input); !errors.Is(err, ErrValidation) {
++				t.Fatalf("error = %v, want ErrValidation", err)
++			}
++		})
++	}
++}
++
++func TestUpdateChangesOnlyProvidedFields(t *testing.T) {
++	t.Parallel()
++
++	id := uuid.New()
++	name := "  Новый ПВЗ  "
++	var applied pickuppointmodel.Changes
++	repository := &fakeRepository{
++		update: func(_ context.Context, actualID uuid.UUID, changes pickuppointmodel.Changes) (pickuppointmodel.PickupPoint, error) {
++			if actualID != id {
++				t.Fatalf("id = %v, want %v", actualID, id)
++			}
++			applied = changes
++			return pickuppointmodel.PickupPoint{ID: id, Name: *changes.Name}, nil
++		},
++	}
++
++	updated, err := New(repository).Update(context.Background(), id, UpdateInput{Name: &name})
++	if err != nil {
++		t.Fatalf("Update() error = %v", err)
++	}
++	if applied.Name == nil || *applied.Name != "Новый ПВЗ" {
++		t.Fatalf("name = %#v, want trimmed value", applied.Name)
++	}
++	if applied.Address != nil {
++		t.Fatalf("address = %#v, want nil", applied.Address)
++	}
++	if updated.ID != id {
++		t.Fatalf("updated id = %v, want %v", updated.ID, id)
++	}
++}
++
++func TestUpdateValidation(t *testing.T) {
++	t.Parallel()
++
++	empty := "  "
++	longName := strings.Repeat("я", maxNameLength+1)
++	longAddress := strings.Repeat("я", maxAddressLength+1)
++	tests := []struct {
++		name  string
++		input UpdateInput
++	}{
++		{name: "no fields", input: UpdateInput{}},
++		{name: "empty name", input: UpdateInput{Name: &empty}},
++		{name: "long name", input: UpdateInput{Name: &longName}},
++		{name: "empty address", input: UpdateInput{Address: &empty}},
++		{name: "long address", input: UpdateInput{Address: &longAddress}},
++	}
++
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			t.Parallel()
++
++			repository := &fakeRepository{
++				update: func(context.Context, uuid.UUID, pickuppointmodel.Changes) (pickuppointmodel.PickupPoint, error) {
++					t.Fatal("Update() must not reach repository")
++					return pickuppointmodel.PickupPoint{}, nil
++				},
++			}
++			if _, err := New(repository).Update(context.Background(), uuid.New(), test.input); !errors.Is(err, ErrValidation) {
++				t.Fatalf("error = %v, want ErrValidation", err)
++			}
++		})
++	}
++}
++
++func TestServicePreservesRepositoryErrors(t *testing.T) {
++	t.Parallel()
++
++	repository := &fakeRepository{
++		get: func(context.Context, uuid.UUID) (pickuppointmodel.PickupPoint, error) {
++			return pickuppointmodel.PickupPoint{}, ErrNotFound
++		},
++		delete: func(context.Context, uuid.UUID) error {
++			return ErrInUse
++		},
++	}
++	service := New(repository)
++
++	if _, err := service.GetByID(context.Background(), uuid.New()); !errors.Is(err, ErrNotFound) {
++		t.Fatalf("GetByID() error = %v, want ErrNotFound", err)
++	}
++	if err := service.Delete(context.Background(), uuid.New()); !errors.Is(err, ErrInUse) {
++		t.Fatalf("Delete() error = %v, want ErrInUse", err)
++	}
++}
+diff --git a/migrations/00009_pickup_points.sql b/migrations/00009_pickup_points.sql
+new file mode 100644
+index 0000000..01e9f47
+--- /dev/null
++++ b/migrations/00009_pickup_points.sql
+@@ -0,0 +1,17 @@
++-- +goose Up
++
++CREATE TABLE pickup_points (
++    id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
++    name       text NOT NULL CHECK (char_length(btrim(name)) BETWEEN 1 AND 120),
++    address    text NOT NULL CHECK (char_length(btrim(address)) BETWEEN 1 AND 500),
++    created_at timestamptz NOT NULL DEFAULT now(),
++    updated_at timestamptz NOT NULL DEFAULT now()
++);
++
++CREATE TRIGGER pickup_points_set_updated_at
++BEFORE UPDATE ON pickup_points
++FOR EACH ROW EXECUTE FUNCTION set_updated_at();
++
++-- +goose Down
++
++DROP TABLE pickup_points;
+diff --git a/queries/pickup_points.sql b/queries/pickup_points.sql
+new file mode 100644
+index 0000000..98ac209
+--- /dev/null
++++ b/queries/pickup_points.sql
+@@ -0,0 +1,30 @@
++-- name: CreatePickupPoint :one
++INSERT INTO pickup_points (name, address)
++VALUES (sqlc.arg(name), sqlc.arg(address))
++RETURNING *;
++
++-- name: GetPickupPointByID :one
++SELECT *
++FROM pickup_points
++WHERE id = sqlc.arg(id);
++
++-- name: ListPickupPoints :many
++SELECT *
++FROM pickup_points
++ORDER BY created_at DESC, id;
++
++-- NULL означает «поле не передали». Пустые значения раньше отсекает service,
++-- а CHECK в таблице остаётся последней защитой от обхода HTTP API.
++-- name: UpdatePickupPoint :one
++UPDATE pickup_points SET
++    name    = COALESCE(sqlc.narg(name), name),
++    address = COALESCE(sqlc.narg(address), address)
++WHERE id = sqlc.arg(id)
++RETURNING *;
++
++-- :execrows позволяет отличить успешное удаление от отсутствующего ПВЗ.
++-- Будущий items.pickup_point_id должен ссылаться сюда с ON DELETE RESTRICT:
++-- repository уже переводит нарушение этого FK в ErrInUse.
++-- name: DeletePickupPoint :execrows
++DELETE FROM pickup_points
++WHERE id = sqlc.arg(id);

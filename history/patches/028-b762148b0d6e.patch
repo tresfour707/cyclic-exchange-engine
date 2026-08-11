@@ -1,0 +1,864 @@
+From b762148b0d6e8ea58a3882bfcfcc8a1322abd727 Mon Sep 17 00:00:00 2001
+From: tresfour707 <businessqq34@outlook.com>
+Date: Sat, 8 Aug 2026 21:59:59 +0300
+Subject: [PATCH] feat(admin): add exchange cancellation
+
+
+diff --git a/README.md b/README.md
+index fdab82d..cb7da55 100644
+--- a/README.md
++++ b/README.md
+@@ -88,6 +88,7 @@ TypeScript падает в CI, а не в `docker build`.
+ | `docs/exchange-search.md` | Как DFS находит замкнутый обмен по графу объявлений      |
+ | `docs/exchange-messages.md` | Тред обмена: переписка участников и события сделки    |
+ | `docs/user-blocks.md` | Блокировка пользователей и её влияние на подбор обменов      |
++| `docs/admin-exchange-cancellation.md` | Принудительная отмена обмена администратором      |
+ | `docs/swagger.md` | Интерактивная документация: как открыть и как перегенерировать   |
+ | `docs/swagger/`   | Сгенерированная спека — РУКАМИ НЕ ПРАВИТЬ! Только `make swagger` |
+ | `internal/user/`  | Handler, service, repository, DTO и model пользователей          |
+diff --git a/cmd/api/main.go b/cmd/api/main.go
+index 1896ea1..7f005c8 100644
+--- a/cmd/api/main.go
++++ b/cmd/api/main.go
+@@ -76,6 +76,7 @@ func main() {
+ 	users := userservice.New(usersRepository)
+ 	exchangesRepository := exchangerepository.New(pool)
+ 	exchanges := exchangeservice.New(exchangesRepository)
++	exchangesHandler := exchangehandler.New(exchanges)
+ 	items := itemservice.New(itemrepository.New(pool), exchanges)
+ 	pickupPoints := pickuppointservice.New(pickuppointrepository.New(queries))
+ 	adminDashboard := admindashboardservice.New(admindashboardrepository.New(queries))
+@@ -89,7 +90,7 @@ func main() {
+ 	itemhandler.New(items).RegisterRoutes(router, authenticator.RequireAuthentication)
+ 	authhandler.New(auth, cfg.CookieSecure, authTokenTTL).
+ 		RegisterRoutes(router, authenticator.RequireAuthentication)
+-	exchangehandler.New(exchanges).RegisterRoutes(router, authenticator.RequireAuthentication)
++	exchangesHandler.RegisterRoutes(router, authenticator.RequireAuthentication)
+ 
+ 	// Все следующие административные модули регистрируются только внутри этой группы.
+ 	// JWT сначала определяет пользователя, затем роль проверяется по актуальным данным БД.
+@@ -98,6 +99,7 @@ func main() {
+ 		adminRouter.Use(adminAuthorizer.RequireAdmin)
+ 		admindashboardhandler.New(adminDashboard).RegisterRoutes(adminRouter)
+ 		pickuppointhandler.New(pickupPoints).RegisterRoutes(adminRouter)
++		exchangesHandler.RegisterAdminRoutes(adminRouter)
+ 	})
+ 
+ 	router.Get("/health", health)
+diff --git a/docs/admin-exchange-cancellation.md b/docs/admin-exchange-cancellation.md
+new file mode 100644
+index 0000000..47d89b8
+--- /dev/null
++++ b/docs/admin-exchange-cancellation.md
+@@ -0,0 +1,57 @@
++# Принудительная отмена обмена администратором
++
++## Зачем это нужно
++
++Администратор может остановить активный обмен, если продолжать его небезопасно или
++невозможно. Например, один из участников нарушает правила, а остальные пользователи
++не должны ждать завершения такого обмена.
++
++## API
++
++```http
++POST /admin/exchanges/{id}/cancel
++```
++
++Тело запроса не требуется. В `id` передаётся UUID обмена.
++
++Ручка находится внутри защищённой группы `/admin`. Поэтому запрос должен содержать
++действующий токен пользователя, у которого `is_admin = true`.
++
++Успешный ответ:
++
++```http
++204 No Content
++```
++
++## Что происходит внутри
++
++Отмена выполняется одной транзакцией:
++
++1. Блокируются обмен и все участвующие объявления.
++2. Проверяется, что обмен имеет статус `proposed` или `confirmed`.
++3. Если обмен уже подтверждён, объявления переводятся из `reserved` обратно в
++   `available`.
++4. Обмен переводится в `cancelled`, заполняется `closed_at`.
++5. После успешной транзакции запускается поиск новых обменов для освободившихся
++   объявлений. Точно такой же отменённый состав исключается из повторного поиска.
++
++Административная отмена не считается виной участника. Поэтому она:
++
++- не переводит участника в `declined`;
++- не увеличивает `deals_broken`;
++- не добавляет пользовательский отказ от конкретной вещи.
++
++## Коды ответа
++
++| Код | Значение |
++|---|---|
++| `204` | Обмен отменён |
++| `400` | Некорректный UUID обмена |
++| `401` | Пользователь не авторизован |
++| `403` | Пользователь не является администратором |
++| `404` | Обмен не найден |
++| `409` | Обмен уже закрыт либо состояние объявлений конфликтует с обменом |
++| `500` | Внутренняя ошибка сервера |
++
++Для повторной отмены уже закрытого обмена возвращается `409 Conflict`. Это защищает
++от повторного освобождения объявлений и делает операцию предсказуемой.
+diff --git a/docs/swagger/docs.go b/docs/swagger/docs.go
+index b1de391..1d49280 100644
+--- a/docs/swagger/docs.go
++++ b/docs/swagger/docs.go
+@@ -58,6 +58,70 @@ const docTemplate = `{
+                 }
+             }
+         },
++        "/admin/exchanges/{id}/cancel": {
++            "post": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Закрывает proposed или confirmed обмен. Для confirmed освобождает объявления и запускает повторный поиск. Решения участников и их статистика не изменяются.",
++                "tags": [
++                    "admin"
++                ],
++                "summary": "Принудительно отменить обмен",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID обмена",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    }
++                ],
++                "responses": {
++                    "204": {
++                        "description": "Обмен отменён"
++                    },
++                    "400": {
++                        "description": "ID не является UUID",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse"
++                        }
++                    },
++                    "401": {
++                        "description": "Пользователь не авторизован",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse"
++                        }
++                    },
++                    "403": {
++                        "description": "Недостаточно прав",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse"
++                        }
++                    },
++                    "404": {
++                        "description": "Обмен не найден",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse"
++                        }
++                    },
++                    "409": {
++                        "description": "Обмен уже завершён или отменён либо объявления находятся в несовместимом состоянии",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse"
++                        }
++                    }
++                }
++            }
++        },
+         "/admin/pickup-points": {
+             "get": {
+                 "security": [
+diff --git a/docs/swagger/swagger.json b/docs/swagger/swagger.json
+index 3a26fe5..d93db02 100644
+--- a/docs/swagger/swagger.json
++++ b/docs/swagger/swagger.json
+@@ -51,6 +51,70 @@
+                 }
+             }
+         },
++        "/admin/exchanges/{id}/cancel": {
++            "post": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Закрывает proposed или confirmed обмен. Для confirmed освобождает объявления и запускает повторный поиск. Решения участников и их статистика не изменяются.",
++                "tags": [
++                    "admin"
++                ],
++                "summary": "Принудительно отменить обмен",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID обмена",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    }
++                ],
++                "responses": {
++                    "204": {
++                        "description": "Обмен отменён"
++                    },
++                    "400": {
++                        "description": "ID не является UUID",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse"
++                        }
++                    },
++                    "401": {
++                        "description": "Пользователь не авторизован",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse"
++                        }
++                    },
++                    "403": {
++                        "description": "Недостаточно прав",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse"
++                        }
++                    },
++                    "404": {
++                        "description": "Обмен не найден",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse"
++                        }
++                    },
++                    "409": {
++                        "description": "Обмен уже завершён или отменён либо объявления находятся в несовместимом состоянии",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse"
++                        }
++                    }
++                }
++            }
++        },
+         "/admin/pickup-points": {
+             "get": {
+                 "security": [
+diff --git a/docs/swagger/swagger.yaml b/docs/swagger/swagger.yaml
+index 8724aca..3ca9168 100644
+--- a/docs/swagger/swagger.yaml
++++ b/docs/swagger/swagger.yaml
+@@ -410,6 +410,50 @@ paths:
+       summary: Статистика для главной страницы админки
+       tags:
+       - admin dashboard
++  /admin/exchanges/{id}/cancel:
++    post:
++      description: Закрывает proposed или confirmed обмен. Для confirmed освобождает
++        объявления и запускает повторный поиск. Решения участников и их статистика
++        не изменяются.
++      parameters:
++      - description: UUID обмена
++        in: path
++        name: id
++        required: true
++        type: string
++      responses:
++        "204":
++          description: Обмен отменён
++        "400":
++          description: ID не является UUID
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse'
++        "401":
++          description: Пользователь не авторизован
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse'
++        "403":
++          description: Недостаточно прав
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse'
++        "404":
++          description: Обмен не найден
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse'
++        "409":
++          description: Обмен уже завершён или отменён либо объявления находятся в
++            несовместимом состоянии
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse'
++        "500":
++          description: Внутренняя ошибка
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ErrorResponse'
++      security:
++      - CookieAuth: []
++      summary: Принудительно отменить обмен
++      tags:
++      - admin
+   /admin/pickup-points:
+     get:
+       description: Доступно только администратору. Возвращает ПВЗ от новых к старым.
+diff --git a/internal/exchange/handler/admin_test.go b/internal/exchange/handler/admin_test.go
+new file mode 100644
+index 0000000..e5252ca
+--- /dev/null
++++ b/internal/exchange/handler/admin_test.go
+@@ -0,0 +1,72 @@
++package handler
++
++import (
++	"context"
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	"github.com/go-chi/chi/v5"
++	"github.com/google/uuid"
++
++	exchangeservice "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/service"
++)
++
++func TestAdminCancelExchange(t *testing.T) {
++	t.Parallel()
++
++	exchangeID := uuid.New()
++	service := &fakeService{adminCancel: func(_ context.Context, actualID uuid.UUID) error {
++		if actualID != exchangeID {
++			t.Fatalf("CancelByAdmin() exchange ID = %s, want %s", actualID, exchangeID)
++		}
++		return nil
++	}}
++
++	response := performAdminRequest(service, "/exchanges/"+exchangeID.String()+"/cancel")
++	if response.Code != http.StatusNoContent {
++		t.Fatalf("status = %d, want %d; body = %s", response.Code, http.StatusNoContent, response.Body.String())
++	}
++}
++
++func TestAdminCancelExchangeErrorStatuses(t *testing.T) {
++	t.Parallel()
++
++	tests := []struct {
++		name       string
++		pathID     string
++		serviceErr error
++		wantStatus int
++	}{
++		{name: "invalid UUID", pathID: "not-a-uuid", wantStatus: http.StatusBadRequest},
++		{name: "not found", pathID: uuid.New().String(), serviceErr: exchangeservice.ErrNotFound, wantStatus: http.StatusNotFound},
++		{name: "conflict", pathID: uuid.New().String(), serviceErr: exchangeservice.ErrConflict, wantStatus: http.StatusConflict},
++		{name: "internal", pathID: uuid.New().String(), serviceErr: errors.New("database unavailable"), wantStatus: http.StatusInternalServerError},
++	}
++
++	for _, test := range tests {
++		test := test
++		t.Run(test.name, func(t *testing.T) {
++			t.Parallel()
++
++			service := &fakeService{adminCancel: func(context.Context, uuid.UUID) error {
++				return test.serviceErr
++			}}
++			response := performAdminRequest(service, "/exchanges/"+test.pathID+"/cancel")
++			if response.Code != test.wantStatus {
++				t.Fatalf("status = %d, want %d; body = %s", response.Code, test.wantStatus, response.Body.String())
++			}
++		})
++	}
++}
++
++func performAdminRequest(service Service, path string) *httptest.ResponseRecorder {
++	router := chi.NewRouter()
++	New(service).RegisterAdminRoutes(router)
++
++	request := httptest.NewRequest(http.MethodPost, path, nil)
++	response := httptest.NewRecorder()
++	router.ServeHTTP(response, request)
++	return response
++}
+diff --git a/internal/exchange/handler/handler.go b/internal/exchange/handler/handler.go
+index 45e2a7b..d7d52b5 100644
+--- a/internal/exchange/handler/handler.go
++++ b/internal/exchange/handler/handler.go
+@@ -23,6 +23,7 @@ type Service interface {
+ 	GetForUser(context.Context, uuid.UUID, uuid.UUID) (exchangemodel.Details, error)
+ 	ConfirmParticipation(context.Context, uuid.UUID, uuid.UUID) error
+ 	DeclineParticipation(context.Context, uuid.UUID, uuid.UUID) error
++	CancelByAdmin(context.Context, uuid.UUID) error
+ 	CompleteParticipation(context.Context, uuid.UUID, uuid.UUID) error
+ 	PostMessage(context.Context, uuid.UUID, uuid.UUID, string) (exchangemodel.Message, error)
+ 	ListMessages(context.Context, uuid.UUID, uuid.UUID) ([]exchangemodel.Message, error)
+@@ -48,6 +49,40 @@ func (h *Handler) RegisterRoutes(router chi.Router, requireAuth func(http.Handle
+ 	router.With(requireAuth).Post("/exchanges/{id}/messages/read", h.markRead)
+ }
+ 
++// RegisterAdminRoutes вызывается только внутри общей /admin-группы, где уже стоят
++// middleware аутентификации и проверки роли администратора.
++func (h *Handler) RegisterAdminRoutes(router chi.Router) {
++	router.Post("/exchanges/{id}/cancel", h.cancelByAdmin)
++}
++
++// @Summary     Принудительно отменить обмен
++// @Description Закрывает proposed или confirmed обмен. Для confirmed освобождает объявления и запускает повторный поиск. Решения участников и их статистика не изменяются.
++// @Tags        admin
++// @Param       id path string true "UUID обмена"
++// @Success     204 "Обмен отменён"
++// @Failure     400 {object} exchangedto.ErrorResponse "ID не является UUID"
++// @Failure     401 {object} exchangedto.ErrorResponse "Пользователь не авторизован"
++// @Failure     403 {object} exchangedto.ErrorResponse "Недостаточно прав"
++// @Failure     404 {object} exchangedto.ErrorResponse "Обмен не найден"
++// @Failure     409 {object} exchangedto.ErrorResponse "Обмен уже завершён или отменён либо объявления находятся в несовместимом состоянии"
++// @Failure     500 {object} exchangedto.ErrorResponse "Внутренняя ошибка"
++// @Security    CookieAuth
++// @Router      /admin/exchanges/{id}/cancel [post]
++func (h *Handler) cancelByAdmin(w http.ResponseWriter, r *http.Request) {
++	exchangeID, err := uuid.Parse(chi.URLParam(r, "id"))
++	if err != nil {
++		writeError(w, http.StatusBadRequest, "invalid exchange id")
++		return
++	}
++
++	if err := h.service.CancelByAdmin(r.Context(), exchangeID); err != nil {
++		handleServiceError(w, err)
++		return
++	}
++
++	w.WriteHeader(http.StatusNoContent)
++}
++
+ // @Summary     Получить свои обмены
+ // @Description Возвращает все найденные обмены текущего пользователя вместе с участниками и объявлениями.
+ // @Tags        exchanges
+diff --git a/internal/exchange/handler/handler_test.go b/internal/exchange/handler/handler_test.go
+index 07f3b44..5e75534 100644
+--- a/internal/exchange/handler/handler_test.go
++++ b/internal/exchange/handler/handler_test.go
+@@ -559,6 +559,7 @@ type fakeService struct {
+ 	postMessage  func(context.Context, uuid.UUID, uuid.UUID, string) (exchangemodel.Message, error)
+ 	listMessages func(context.Context, uuid.UUID, uuid.UUID) ([]exchangemodel.Message, error)
+ 	markRead     func(context.Context, uuid.UUID, uuid.UUID, uuid.UUID) error
++	adminCancel  func(context.Context, uuid.UUID) error
+ }
+ 
+ func (f *fakeService) MarkThreadRead(
+@@ -633,6 +634,13 @@ func (f *fakeService) DeclineParticipation(
+ 	return f.decline(ctx, exchangeID, userID)
+ }
+ 
++func (f *fakeService) CancelByAdmin(ctx context.Context, exchangeID uuid.UUID) error {
++	if f.adminCancel == nil {
++		return nil
++	}
++	return f.adminCancel(ctx, exchangeID)
++}
++
+ func (f *fakeService) CompleteParticipation(
+ 	ctx context.Context,
+ 	exchangeID uuid.UUID,
+diff --git a/internal/exchange/repository/admin.go b/internal/exchange/repository/admin.go
+new file mode 100644
+index 0000000..6a6822e
+--- /dev/null
++++ b/internal/exchange/repository/admin.go
+@@ -0,0 +1,89 @@
++package repository
++
++import (
++	"context"
++	"errors"
++	"fmt"
++
++	"github.com/google/uuid"
++	"github.com/jackc/pgx/v5"
++
++	db "github.com/sweetlife999/chain-of-trades-avito/internal/db"
++	exchangemodel "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/model"
++)
++
++// CancelByAdmin принудительно закрывает proposed или confirmed обмен одной
++// транзакцией. Для confirmed объявления освобождаются; пользовательские решения и
++// счётчики не меняются, потому что отмену инициировал администратор.
++func (r *Repository) CancelByAdmin(
++	ctx context.Context,
++	exchangeID uuid.UUID,
++) ([]exchangemodel.Node, string, error) {
++	var (
++		recoveryNodes []exchangemodel.Node
++		signature     string
++	)
++
++	err := r.transactions.WithinTransaction(ctx, func(queries exchangeWriteQueries) error {
++		// Тот же advisory lock используется при confirm/decline: он не позволяет
++		// административной отмене одновременно резервировать те же объявления.
++		if err := queries.LockExchangeDecisionItems(ctx, pgUUID(exchangeID)); err != nil {
++			return fmt.Errorf("lock admin cancellation items: %w", err)
++		}
++
++		exchange, err := queries.LockExchange(ctx, pgUUID(exchangeID))
++		if errors.Is(err, pgx.ErrNoRows) {
++			return ErrNotFound
++		}
++		if err != nil {
++			return fmt.Errorf("lock exchange for admin cancellation: %w", err)
++		}
++		if exchange.Status != db.ChainStatusProposed && exchange.Status != db.ChainStatusConfirmed {
++			return ErrConflict
++		}
++		signature = exchange.Signature
++
++		items, err := queries.LockExchangeItems(ctx, pgUUID(exchangeID))
++		if err != nil {
++			return fmt.Errorf("lock exchange items for admin cancellation: %w", err)
++		}
++		if len(items) == 0 {
++			return ErrConflict
++		}
++
++		expectedStatus := db.ItemStatusAvailable
++		if exchange.Status == db.ChainStatusConfirmed {
++			expectedStatus = db.ItemStatusReserved
++		}
++		for _, item := range items {
++			if item.Status != expectedStatus {
++				return ErrConflict
++			}
++			recoveryNodes = append(recoveryNodes, exchangemodel.Node{
++				ItemID:  uuid.UUID(item.ID.Bytes),
++				OwnerID: uuid.UUID(item.OwnerID.Bytes),
++			})
++		}
++
++		if exchange.Status == db.ChainStatusConfirmed {
++			released, err := queries.ReleaseExchangeItems(ctx, pgUUID(exchangeID))
++			if err != nil {
++				return fmt.Errorf("release admin-cancelled exchange items: %w", err)
++			}
++			if released != int64(len(items)) {
++				return ErrConflict
++			}
++		}
++
++		if err := queries.CancelExchange(ctx, pgUUID(exchangeID)); err != nil {
++			return fmt.Errorf("cancel exchange by admin: %w", err)
++		}
++
++		return nil
++	})
++	if err != nil {
++		return nil, "", fmt.Errorf("admin cancel exchange: %w", err)
++	}
++
++	return recoveryNodes, signature, nil
++}
+diff --git a/internal/exchange/repository/admin_test.go b/internal/exchange/repository/admin_test.go
+new file mode 100644
+index 0000000..a648ce8
+--- /dev/null
++++ b/internal/exchange/repository/admin_test.go
+@@ -0,0 +1,141 @@
++package repository
++
++import (
++	"context"
++	"errors"
++	"testing"
++
++	"github.com/google/uuid"
++	"github.com/jackc/pgx/v5"
++
++	db "github.com/sweetlife999/chain-of-trades-avito/internal/db"
++)
++
++func TestAdminCancelProposedExchange(t *testing.T) {
++	t.Parallel()
++
++	itemID := uuid.New()
++	ownerID := uuid.New()
++	queries := pendingDecisionQueries()
++	queries.items = []db.LockExchangeItemsRow{{
++		ID:      pgUUID(itemID),
++		OwnerID: pgUUID(ownerID),
++		Status:  db.ItemStatusAvailable,
++	}}
++	transactions := &fakeTransactionManager{queries: queries}
++	repository := newRepository(&fakeNeighborQueries{}, transactions)
++
++	nodes, signature, err := repository.CancelByAdmin(context.Background(), uuid.New())
++	if err != nil {
++		t.Fatalf("CancelByAdmin() error = %v", err)
++	}
++	if len(nodes) != 1 || nodes[0].ItemID != itemID || nodes[0].OwnerID != ownerID {
++		t.Fatalf("recovery nodes = %+v, want item %s owned by %s", nodes, itemID, ownerID)
++	}
++	if signature != queries.chainSignature {
++		t.Fatalf("cancelled signature = %q, want %q", signature, queries.chainSignature)
++	}
++	if !queries.decisionItemsLocked || !queries.cancelled || queries.releaseCalled {
++		t.Fatalf(
++			"locked=%v cancelled=%v releaseCalled=%v",
++			queries.decisionItemsLocked,
++			queries.cancelled,
++			queries.releaseCalled,
++		)
++	}
++	if queries.declined || queries.dealsBrokenCalled || len(queries.refusals) != 0 {
++		t.Fatal("admin cancellation changed participant decision or user statistics")
++	}
++	if !transactions.committed {
++		t.Fatal("admin cancellation transaction was not committed")
++	}
++}
++
++func TestAdminCancelConfirmedExchangeReleasesItems(t *testing.T) {
++	t.Parallel()
++
++	queries := pendingDecisionQueries()
++	queries.chainStatus = db.ChainStatusConfirmed
++	queries.items = []db.LockExchangeItemsRow{
++		{ID: pgUUID(uuid.New()), OwnerID: pgUUID(uuid.New()), Status: db.ItemStatusReserved},
++		{ID: pgUUID(uuid.New()), OwnerID: pgUUID(uuid.New()), Status: db.ItemStatusReserved},
++	}
++	queries.released = 2
++	transactions := &fakeTransactionManager{queries: queries}
++	repository := newRepository(&fakeNeighborQueries{}, transactions)
++
++	nodes, _, err := repository.CancelByAdmin(context.Background(), uuid.New())
++	if err != nil {
++		t.Fatalf("CancelByAdmin() error = %v", err)
++	}
++	if len(nodes) != 2 || !queries.releaseCalled || !queries.cancelled {
++		t.Fatalf("nodes=%d releaseCalled=%v cancelled=%v", len(nodes), queries.releaseCalled, queries.cancelled)
++	}
++	if queries.dealsBrokenCalled {
++		t.Fatal("admin cancellation incremented a user's broken exchange counter")
++	}
++	if !transactions.committed {
++		t.Fatal("admin cancellation transaction was not committed")
++	}
++}
++
++func TestAdminCancelExchangeErrors(t *testing.T) {
++	t.Parallel()
++
++	tests := []struct {
++		name    string
++		prepare func(*fakeExchangeWriteQueries)
++		want    error
++	}{
++		{
++			name: "not found",
++			prepare: func(queries *fakeExchangeWriteQueries) {
++				queries.lockExchangeErr = pgx.ErrNoRows
++			},
++			want: ErrNotFound,
++		},
++		{
++			name: "already closed",
++			prepare: func(queries *fakeExchangeWriteQueries) {
++				queries.chainStatus = db.ChainStatusCancelled
++			},
++			want: ErrConflict,
++		},
++		{
++			name: "reserved item in proposed exchange",
++			prepare: func(queries *fakeExchangeWriteQueries) {
++				queries.items = []db.LockExchangeItemsRow{{Status: db.ItemStatusReserved}}
++			},
++			want: ErrConflict,
++		},
++		{
++			name: "partial release",
++			prepare: func(queries *fakeExchangeWriteQueries) {
++				queries.chainStatus = db.ChainStatusConfirmed
++				queries.items = []db.LockExchangeItemsRow{{Status: db.ItemStatusReserved}}
++				queries.released = 0
++			},
++			want: ErrConflict,
++		},
++	}
++
++	for _, test := range tests {
++		test := test
++		t.Run(test.name, func(t *testing.T) {
++			t.Parallel()
++
++			queries := pendingDecisionQueries()
++			test.prepare(queries)
++			transactions := &fakeTransactionManager{queries: queries}
++			repository := newRepository(&fakeNeighborQueries{}, transactions)
++
++			_, _, err := repository.CancelByAdmin(context.Background(), uuid.New())
++			if !errors.Is(err, test.want) {
++				t.Fatalf("CancelByAdmin() error = %v, want %v", err, test.want)
++			}
++			if transactions.committed {
++				t.Fatal("failed admin cancellation transaction was committed")
++			}
++		})
++	}
++}
+diff --git a/internal/exchange/service/admin_test.go b/internal/exchange/service/admin_test.go
+new file mode 100644
+index 0000000..3ebcb0d
+--- /dev/null
++++ b/internal/exchange/service/admin_test.go
+@@ -0,0 +1,73 @@
++package service
++
++import (
++	"context"
++	"errors"
++	"testing"
++
++	"github.com/google/uuid"
++
++	exchangemodel "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/model"
++)
++
++func TestCancelByAdminRecoversWithoutRecreatingCancelledCycle(t *testing.T) {
++	t.Parallel()
++
++	nodes := makeNodes(3)
++	repository := &fakeRepository{
++		adminCancel: fakeAdminCancellation{
++			recovery:  nodes,
++			signature: cycleKey(nodes),
++		},
++		neighbors: cycleGraph(nodes),
++	}
++	exchangeID := uuid.New()
++
++	if err := New(repository).CancelByAdmin(context.Background(), exchangeID); err != nil {
++		t.Fatalf("CancelByAdmin() error = %v", err)
++	}
++	if repository.adminCancel.exchangeID != exchangeID {
++		t.Fatalf("CancelByAdmin() exchange ID = %s, want %s", repository.adminCancel.exchangeID, exchangeID)
++	}
++	if repository.saveCalls != 0 {
++		t.Fatalf("SaveExchange() calls = %d, want cancelled cycle excluded", repository.saveCalls)
++	}
++}
++
++func TestCancelByAdminRecoversWithAlternativeCycle(t *testing.T) {
++	t.Parallel()
++
++	original := makeNodes(3)
++	alternative := testNode(4)
++	repository := &fakeRepository{
++		adminCancel: fakeAdminCancellation{
++			recovery:  original,
++			signature: cycleKey(original),
++		},
++		neighbors: map[uuid.UUID][]exchangemodel.Node{
++			original[0].ItemID: {original[1]},
++			original[1].ItemID: {original[2], alternative},
++			original[2].ItemID: {original[0]},
++			alternative.ItemID: {original[0]},
++		},
++	}
++
++	if err := New(repository).CancelByAdmin(context.Background(), uuid.New()); err != nil {
++		t.Fatalf("CancelByAdmin() error = %v", err)
++	}
++	if repository.saveCalls != 1 {
++		t.Fatalf("SaveExchange() calls = %d, want one alternative", repository.saveCalls)
++	}
++}
++
++func TestCancelByAdminWrapsRepositoryError(t *testing.T) {
++	t.Parallel()
++
++	databaseError := errors.New("database unavailable")
++	repository := &fakeRepository{adminCancel: fakeAdminCancellation{err: databaseError}}
++
++	err := New(repository).CancelByAdmin(context.Background(), uuid.New())
++	if !errors.Is(err, databaseError) {
++		t.Fatalf("CancelByAdmin() error = %v, want wrapped %v", err, databaseError)
++	}
++}
+diff --git a/internal/exchange/service/service.go b/internal/exchange/service/service.go
+index 1480b6d..95f679a 100644
+--- a/internal/exchange/service/service.go
++++ b/internal/exchange/service/service.go
+@@ -38,6 +38,7 @@ type Repository interface {
+ 	GetByID(context.Context, uuid.UUID, uuid.UUID) (exchangemodel.Details, error)
+ 	ConfirmParticipation(context.Context, uuid.UUID, uuid.UUID) error
+ 	DeclineParticipation(context.Context, uuid.UUID, uuid.UUID) ([]exchangemodel.Node, string, error)
++	CancelByAdmin(context.Context, uuid.UUID) ([]exchangemodel.Node, string, error)
+ 	CompleteParticipation(context.Context, uuid.UUID, uuid.UUID) error
+ 	ExchangeAccess(context.Context, uuid.UUID, uuid.UUID) (string, bool, error)
+ 	CreateMessage(context.Context, uuid.UUID, uuid.UUID, string) (exchangemodel.Message, error)
+@@ -287,6 +288,22 @@ func (s *Service) DeclineParticipation(
+ 	return nil
+ }
+ 
++// CancelByAdmin принудительно закрывает активный обмен. В отличие от отказа
++// участника, административная отмена не помечает никого виновным и не меняет
++// пользовательскую статистику. Освободившиеся объявления сразу возвращаются в поиск.
++func (s *Service) CancelByAdmin(ctx context.Context, exchangeID uuid.UUID) error {
++	recoveryNodes, cancelledSignature, err := s.repository.CancelByAdmin(ctx, exchangeID)
++	if err != nil {
++		return fmt.Errorf("cancel exchange by admin: %w", err)
++	}
++
++	// Сама отмена уже зафиксирована транзакцией. Повторный поиск — best effort:
++	// его сбой не должен превращать успешный административный запрос в HTTP 500.
++	s.recoverExchanges(ctx, recoveryNodes, cancelledSignature)
++
++	return nil
++}
++
+ func (s *Service) recoverExchanges(
+ 	ctx context.Context,
+ 	nodes []exchangemodel.Node,
+diff --git a/internal/exchange/service/service_test.go b/internal/exchange/service/service_test.go
+index 91661b8..34e1ee1 100644
+--- a/internal/exchange/service/service_test.go
++++ b/internal/exchange/service/service_test.go
+@@ -1027,6 +1027,7 @@ type fakeRepository struct {
+ 	declineRecovery     []exchangemodel.Node
+ 	declineSignature    string
+ 	declineErr          error
++	adminCancel         fakeAdminCancellation
+ 	blockConflicts      map[uuid.UUID]bool
+ 	blockConflictErrors map[uuid.UUID]error
+ 	blockChecks         map[uuid.UUID][]uuid.UUID
+@@ -1182,6 +1183,23 @@ func (f *fakeRepository) DeclineParticipation(
+ 	return append([]exchangemodel.Node(nil), f.declineRecovery...), f.declineSignature, f.declineErr
+ }
+ 
++func (f *fakeRepository) CancelByAdmin(
++	_ context.Context,
++	exchangeID uuid.UUID,
++) ([]exchangemodel.Node, string, error) {
++	f.adminCancel.exchangeID = exchangeID
++	return append([]exchangemodel.Node(nil), f.adminCancel.recovery...),
++		f.adminCancel.signature,
++		f.adminCancel.err
++}
++
++type fakeAdminCancellation struct {
++	exchangeID uuid.UUID
++	recovery   []exchangemodel.Node
++	signature  string
++	err        error
++}
++
+ func (f *fakeRepository) CompleteParticipation(
+ 	_ context.Context,
+ 	exchangeID uuid.UUID,

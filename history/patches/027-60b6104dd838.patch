@@ -1,0 +1,1877 @@
+From 60b6104dd8385836de8f14248c9826589721677b Mon Sep 17 00:00:00 2001
+From: tresfour707 <businessqq34@outlook.com>
+Date: Sat, 8 Aug 2026 20:52:21 +0300
+Subject: [PATCH] feat(admin): add user active exchanges view
+
+
+diff --git a/cmd/api/main.go b/cmd/api/main.go
+index 1896ea1..3376d75 100644
+--- a/cmd/api/main.go
++++ b/cmd/api/main.go
+@@ -15,6 +15,8 @@ import (
+ 	admindashboardhandler "github.com/sweetlife999/chain-of-trades-avito/internal/admindashboard/handler"
+ 	admindashboardrepository "github.com/sweetlife999/chain-of-trades-avito/internal/admindashboard/repository"
+ 	admindashboardservice "github.com/sweetlife999/chain-of-trades-avito/internal/admindashboard/service"
++	adminexchangehandler "github.com/sweetlife999/chain-of-trades-avito/internal/adminexchange/handler"
++	adminexchangeservice "github.com/sweetlife999/chain-of-trades-avito/internal/adminexchange/service"
+ 	authhandler "github.com/sweetlife999/chain-of-trades-avito/internal/auth/handler"
+ 	authmiddleware "github.com/sweetlife999/chain-of-trades-avito/internal/auth/middleware"
+ 	authservice "github.com/sweetlife999/chain-of-trades-avito/internal/auth/service"
+@@ -79,6 +81,7 @@ func main() {
+ 	items := itemservice.New(itemrepository.New(pool), exchanges)
+ 	pickupPoints := pickuppointservice.New(pickuppointrepository.New(queries))
+ 	adminDashboard := admindashboardservice.New(admindashboardrepository.New(queries))
++	adminExchanges := adminexchangeservice.New(usersRepository, exchangesRepository)
+ 
+ 	tokens := authtoken.NewManager(cfg.JWTSecret, authTokenTTL)
+ 	authenticator := authmiddleware.New(tokens)
+@@ -97,6 +100,7 @@ func main() {
+ 		adminRouter.Use(authenticator.RequireAuthentication)
+ 		adminRouter.Use(adminAuthorizer.RequireAdmin)
+ 		admindashboardhandler.New(adminDashboard).RegisterRoutes(adminRouter)
++		adminexchangehandler.New(adminExchanges).RegisterRoutes(adminRouter)
+ 		pickuppointhandler.New(pickupPoints).RegisterRoutes(adminRouter)
+ 	})
+ 
+diff --git a/docs/admin-user-exchanges.md b/docs/admin-user-exchanges.md
+new file mode 100644
+index 0000000..d0ad908
+--- /dev/null
++++ b/docs/admin-user-exchanges.md
+@@ -0,0 +1,19 @@
++# Активные обмены пользователя для администратора
++
++Администратор может посмотреть, в каких незавершённых обменах участвует конкретный
++пользователь:
++
++```text
++GET /admin/users/{user_id}/exchanges?limit=20&offset=0
++```
++
++Ручка возвращает только обмены в статусах `proposed` и `confirmed`. Завершённые и
++отменённые обмены в этот список не входят.
++
++В каждом обмене возвращаются его статус и даты, все участники, отдаваемые и получаемые
++вещи, а также решение каждого участника. Ответ содержит объект `pagination` с полями
++`limit`, `offset` и `total`.
++
++Сначала middleware проверяет JWT-cookie `access_token`, затем читает актуальное поле
++`users.is_admin` из базы данных. Поэтому без входа сервер отвечает `401`, обычному
++пользователю — `403`, а для неизвестного `user_id` — `404`.
+diff --git a/docs/swagger/docs.go b/docs/swagger/docs.go
+index b1de391..f282b6a 100644
+--- a/docs/swagger/docs.go
++++ b/docs/swagger/docs.go
+@@ -368,6 +368,87 @@ const docTemplate = `{
+                 }
+             }
+         },
++        "/admin/users/{user_id}/exchanges": {
++            "get": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Доступно только администратору. Возвращает proposed и confirmed обмены пользователя вместе с участниками и вещами.",
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin exchanges"
++                ],
++                "summary": "Получить активные обмены пользователя",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID пользователя",
++                        "name": "user_id",
++                        "in": "path",
++                        "required": true
++                    },
++                    {
++                        "maximum": 100,
++                        "minimum": 1,
++                        "type": "integer",
++                        "default": 20,
++                        "description": "Размер страницы (1–100)",
++                        "name": "limit",
++                        "in": "query"
++                    },
++                    {
++                        "minimum": 0,
++                        "type": "integer",
++                        "default": 0,
++                        "description": "Смещение от начала списка",
++                        "name": "offset",
++                        "in": "query"
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "Активные обмены пользователя",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ListResponse"
++                        }
++                    },
++                    "400": {
++                        "description": "Некорректный UUID или пагинация",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ErrorResponse"
++                        }
++                    },
++                    "401": {
++                        "description": "Пользователь не авторизован",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ErrorResponse"
++                        }
++                    },
++                    "403": {
++                        "description": "Недостаточно прав",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ErrorResponse"
++                        }
++                    },
++                    "404": {
++                        "description": "Пользователь не найден",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ErrorResponse"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ErrorResponse"
++                        }
++                    }
++                }
++            }
++        },
+         "/auth/login": {
+             "post": {
+                 "description": "Проверяет nickname и password, кладёт JWT на 12 часов в HttpOnly cookie ` + "`" + `access_token` + "`" + `. Из Swagger UI cookie сохранится в браузере, дальше защищённые запросы уйдут с ней автоматически.",
+@@ -521,7 +602,7 @@ const docTemplate = `{
+                         "schema": {
+                             "type": "array",
+                             "items": {
+-                                "$ref": "#/definitions/dto.ExchangeResponse"
++                                "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ExchangeResponse"
+                             }
+                         }
+                     },
+@@ -569,7 +650,7 @@ const docTemplate = `{
+                     "200": {
+                         "description": "Обмен",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.ExchangeResponse"
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ExchangeResponse"
+                         }
+                     },
+                     "400": {
+@@ -1804,35 +1885,6 @@ const docTemplate = `{
+                 }
+             }
+         },
+-        "dto.ExchangeResponse": {
+-            "type": "object",
+-            "properties": {
+-                "closed_at": {
+-                    "type": "string"
+-                },
+-                "created_at": {
+-                    "type": "string"
+-                },
+-                "id": {
+-                    "type": "string"
+-                },
+-                "participants": {
+-                    "type": "array",
+-                    "items": {
+-                        "$ref": "#/definitions/dto.ParticipantResponse"
+-                    }
+-                },
+-                "status": {
+-                    "type": "string"
+-                },
+-                "unread_count": {
+-                    "type": "integer"
+-                },
+-                "updated_at": {
+-                    "type": "string"
+-                }
+-            }
+-        },
+         "dto.ExchangeStatisticsResponse": {
+             "type": "object",
+             "properties": {
+@@ -1922,6 +1974,20 @@ const docTemplate = `{
+                 }
+             }
+         },
++        "dto.ListResponse": {
++            "type": "object",
++            "properties": {
++                "exchanges": {
++                    "type": "array",
++                    "items": {
++                        "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ExchangeResponse"
++                    }
++                },
++                "pagination": {
++                    "$ref": "#/definitions/dto.PaginationResponse"
++                }
++            }
++        },
+         "dto.LoginRequest": {
+             "type": "object",
+             "properties": {
+@@ -1979,6 +2045,20 @@ const docTemplate = `{
+                 }
+             }
+         },
++        "dto.PaginationResponse": {
++            "type": "object",
++            "properties": {
++                "limit": {
++                    "type": "integer"
++                },
++                "offset": {
++                    "type": "integer"
++                },
++                "total": {
++                    "type": "integer"
++                }
++            }
++        },
+         "dto.ParticipantItemResponse": {
+             "type": "object",
+             "properties": {
+@@ -2162,6 +2242,41 @@ const docTemplate = `{
+                 }
+             }
+         },
++        "github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ErrorResponse": {
++            "type": "object",
++            "properties": {
++                "error": {
++                    "type": "string"
++                }
++            }
++        },
++        "github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ExchangeResponse": {
++            "type": "object",
++            "properties": {
++                "created_at": {
++                    "type": "string"
++                },
++                "id": {
++                    "type": "string"
++                },
++                "participants": {
++                    "type": "array",
++                    "items": {
++                        "$ref": "#/definitions/dto.ParticipantResponse"
++                    }
++                },
++                "status": {
++                    "type": "string",
++                    "enum": [
++                        "proposed",
++                        "confirmed"
++                    ]
++                },
++                "updated_at": {
++                    "type": "string"
++                }
++            }
++        },
+         "github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.CategoryResponse": {
+             "type": "object",
+             "properties": {
+@@ -2181,6 +2296,35 @@ const docTemplate = `{
+                 }
+             }
+         },
++        "github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ExchangeResponse": {
++            "type": "object",
++            "properties": {
++                "closed_at": {
++                    "type": "string"
++                },
++                "created_at": {
++                    "type": "string"
++                },
++                "id": {
++                    "type": "string"
++                },
++                "participants": {
++                    "type": "array",
++                    "items": {
++                        "$ref": "#/definitions/dto.ParticipantResponse"
++                    }
++                },
++                "status": {
++                    "type": "string"
++                },
++                "unread_count": {
++                    "type": "integer"
++                },
++                "updated_at": {
++                    "type": "string"
++                }
++            }
++        },
+         "github_com_sweetlife999_chain-of-trades-avito_internal_item_dto.CategoryResponse": {
+             "type": "object",
+             "properties": {
+diff --git a/docs/swagger/swagger.json b/docs/swagger/swagger.json
+index 3a26fe5..01f4c92 100644
+--- a/docs/swagger/swagger.json
++++ b/docs/swagger/swagger.json
+@@ -361,6 +361,87 @@
+                 }
+             }
+         },
++        "/admin/users/{user_id}/exchanges": {
++            "get": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Доступно только администратору. Возвращает proposed и confirmed обмены пользователя вместе с участниками и вещами.",
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin exchanges"
++                ],
++                "summary": "Получить активные обмены пользователя",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID пользователя",
++                        "name": "user_id",
++                        "in": "path",
++                        "required": true
++                    },
++                    {
++                        "maximum": 100,
++                        "minimum": 1,
++                        "type": "integer",
++                        "default": 20,
++                        "description": "Размер страницы (1–100)",
++                        "name": "limit",
++                        "in": "query"
++                    },
++                    {
++                        "minimum": 0,
++                        "type": "integer",
++                        "default": 0,
++                        "description": "Смещение от начала списка",
++                        "name": "offset",
++                        "in": "query"
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "Активные обмены пользователя",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ListResponse"
++                        }
++                    },
++                    "400": {
++                        "description": "Некорректный UUID или пагинация",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ErrorResponse"
++                        }
++                    },
++                    "401": {
++                        "description": "Пользователь не авторизован",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ErrorResponse"
++                        }
++                    },
++                    "403": {
++                        "description": "Недостаточно прав",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ErrorResponse"
++                        }
++                    },
++                    "404": {
++                        "description": "Пользователь не найден",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ErrorResponse"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ErrorResponse"
++                        }
++                    }
++                }
++            }
++        },
+         "/auth/login": {
+             "post": {
+                 "description": "Проверяет nickname и password, кладёт JWT на 12 часов в HttpOnly cookie `access_token`. Из Swagger UI cookie сохранится в браузере, дальше защищённые запросы уйдут с ней автоматически.",
+@@ -514,7 +595,7 @@
+                         "schema": {
+                             "type": "array",
+                             "items": {
+-                                "$ref": "#/definitions/dto.ExchangeResponse"
++                                "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ExchangeResponse"
+                             }
+                         }
+                     },
+@@ -562,7 +643,7 @@
+                     "200": {
+                         "description": "Обмен",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.ExchangeResponse"
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ExchangeResponse"
+                         }
+                     },
+                     "400": {
+@@ -1797,35 +1878,6 @@
+                 }
+             }
+         },
+-        "dto.ExchangeResponse": {
+-            "type": "object",
+-            "properties": {
+-                "closed_at": {
+-                    "type": "string"
+-                },
+-                "created_at": {
+-                    "type": "string"
+-                },
+-                "id": {
+-                    "type": "string"
+-                },
+-                "participants": {
+-                    "type": "array",
+-                    "items": {
+-                        "$ref": "#/definitions/dto.ParticipantResponse"
+-                    }
+-                },
+-                "status": {
+-                    "type": "string"
+-                },
+-                "unread_count": {
+-                    "type": "integer"
+-                },
+-                "updated_at": {
+-                    "type": "string"
+-                }
+-            }
+-        },
+         "dto.ExchangeStatisticsResponse": {
+             "type": "object",
+             "properties": {
+@@ -1915,6 +1967,20 @@
+                 }
+             }
+         },
++        "dto.ListResponse": {
++            "type": "object",
++            "properties": {
++                "exchanges": {
++                    "type": "array",
++                    "items": {
++                        "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ExchangeResponse"
++                    }
++                },
++                "pagination": {
++                    "$ref": "#/definitions/dto.PaginationResponse"
++                }
++            }
++        },
+         "dto.LoginRequest": {
+             "type": "object",
+             "properties": {
+@@ -1972,6 +2038,20 @@
+                 }
+             }
+         },
++        "dto.PaginationResponse": {
++            "type": "object",
++            "properties": {
++                "limit": {
++                    "type": "integer"
++                },
++                "offset": {
++                    "type": "integer"
++                },
++                "total": {
++                    "type": "integer"
++                }
++            }
++        },
+         "dto.ParticipantItemResponse": {
+             "type": "object",
+             "properties": {
+@@ -2155,6 +2235,41 @@
+                 }
+             }
+         },
++        "github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ErrorResponse": {
++            "type": "object",
++            "properties": {
++                "error": {
++                    "type": "string"
++                }
++            }
++        },
++        "github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ExchangeResponse": {
++            "type": "object",
++            "properties": {
++                "created_at": {
++                    "type": "string"
++                },
++                "id": {
++                    "type": "string"
++                },
++                "participants": {
++                    "type": "array",
++                    "items": {
++                        "$ref": "#/definitions/dto.ParticipantResponse"
++                    }
++                },
++                "status": {
++                    "type": "string",
++                    "enum": [
++                        "proposed",
++                        "confirmed"
++                    ]
++                },
++                "updated_at": {
++                    "type": "string"
++                }
++            }
++        },
+         "github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.CategoryResponse": {
+             "type": "object",
+             "properties": {
+@@ -2174,6 +2289,35 @@
+                 }
+             }
+         },
++        "github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ExchangeResponse": {
++            "type": "object",
++            "properties": {
++                "closed_at": {
++                    "type": "string"
++                },
++                "created_at": {
++                    "type": "string"
++                },
++                "id": {
++                    "type": "string"
++                },
++                "participants": {
++                    "type": "array",
++                    "items": {
++                        "$ref": "#/definitions/dto.ParticipantResponse"
++                    }
++                },
++                "status": {
++                    "type": "string"
++                },
++                "unread_count": {
++                    "type": "integer"
++                },
++                "updated_at": {
++                    "type": "string"
++                }
++            }
++        },
+         "github_com_sweetlife999_chain-of-trades-avito_internal_item_dto.CategoryResponse": {
+             "type": "object",
+             "properties": {
+diff --git a/docs/swagger/swagger.yaml b/docs/swagger/swagger.yaml
+index 8724aca..c3fc5ee 100644
+--- a/docs/swagger/swagger.yaml
++++ b/docs/swagger/swagger.yaml
+@@ -106,25 +106,6 @@ definitions:
+       users_total:
+         type: integer
+     type: object
+-  dto.ExchangeResponse:
+-    properties:
+-      closed_at:
+-        type: string
+-      created_at:
+-        type: string
+-      id:
+-        type: string
+-      participants:
+-        items:
+-          $ref: '#/definitions/dto.ParticipantResponse'
+-        type: array
+-      status:
+-        type: string
+-      unread_count:
+-        type: integer
+-      updated_at:
+-        type: string
+-    type: object
+   dto.ExchangeStatisticsResponse:
+     properties:
+       cancelled:
+@@ -183,6 +164,15 @@ definitions:
+       withdrawn:
+         type: integer
+     type: object
++  dto.ListResponse:
++    properties:
++      exchanges:
++        items:
++          $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ExchangeResponse'
++        type: array
++      pagination:
++        $ref: '#/definitions/dto.PaginationResponse'
++    type: object
+   dto.LoginRequest:
+     properties:
+       nickname:
+@@ -222,6 +212,15 @@ definitions:
+         - exchange_superseded
+         type: string
+     type: object
++  dto.PaginationResponse:
++    properties:
++      limit:
++        type: integer
++      offset:
++        type: integer
++      total:
++        type: integer
++    type: object
+   dto.ParticipantItemResponse:
+     properties:
+       category:
+@@ -343,6 +342,29 @@ definitions:
+       updated_at:
+         type: string
+     type: object
++  github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ErrorResponse:
++    properties:
++      error:
++        type: string
++    type: object
++  github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ExchangeResponse:
++    properties:
++      created_at:
++        type: string
++      id:
++        type: string
++      participants:
++        items:
++          $ref: '#/definitions/dto.ParticipantResponse'
++        type: array
++      status:
++        enum:
++        - proposed
++        - confirmed
++        type: string
++      updated_at:
++        type: string
++    type: object
+   github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.CategoryResponse:
+     properties:
+       name:
+@@ -355,6 +377,25 @@ definitions:
+       error:
+         type: string
+     type: object
++  github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ExchangeResponse:
++    properties:
++      closed_at:
++        type: string
++      created_at:
++        type: string
++      id:
++        type: string
++      participants:
++        items:
++          $ref: '#/definitions/dto.ParticipantResponse'
++        type: array
++      status:
++        type: string
++      unread_count:
++        type: integer
++      updated_at:
++        type: string
++    type: object
+   github_com_sweetlife999_chain-of-trades-avito_internal_item_dto.CategoryResponse:
+     properties:
+       name:
+@@ -610,6 +651,61 @@ paths:
+       summary: Изменить ПВЗ
+       tags:
+       - admin pickup-points
++  /admin/users/{user_id}/exchanges:
++    get:
++      description: Доступно только администратору. Возвращает proposed и confirmed
++        обмены пользователя вместе с участниками и вещами.
++      parameters:
++      - description: UUID пользователя
++        in: path
++        name: user_id
++        required: true
++        type: string
++      - default: 20
++        description: Размер страницы (1–100)
++        in: query
++        maximum: 100
++        minimum: 1
++        name: limit
++        type: integer
++      - default: 0
++        description: Смещение от начала списка
++        in: query
++        minimum: 0
++        name: offset
++        type: integer
++      produces:
++      - application/json
++      responses:
++        "200":
++          description: Активные обмены пользователя
++          schema:
++            $ref: '#/definitions/dto.ListResponse'
++        "400":
++          description: Некорректный UUID или пагинация
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ErrorResponse'
++        "401":
++          description: Пользователь не авторизован
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ErrorResponse'
++        "403":
++          description: Недостаточно прав
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ErrorResponse'
++        "404":
++          description: Пользователь не найден
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ErrorResponse'
++        "500":
++          description: Внутренняя ошибка
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ErrorResponse'
++      security:
++      - CookieAuth: []
++      summary: Получить активные обмены пользователя
++      tags:
++      - admin exchanges
+   /auth/login:
+     post:
+       consumes:
+@@ -711,7 +807,7 @@ paths:
+           description: Список обменов; если обменов нет, возвращается []
+           schema:
+             items:
+-              $ref: '#/definitions/dto.ExchangeResponse'
++              $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ExchangeResponse'
+             type: array
+         "401":
+           description: Пользователь не авторизован
+@@ -742,7 +838,7 @@ paths:
+         "200":
+           description: Обмен
+           schema:
+-            $ref: '#/definitions/dto.ExchangeResponse'
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.ExchangeResponse'
+         "400":
+           description: ID не является UUID
+           schema:
+diff --git a/internal/adminexchange/dto/dto.go b/internal/adminexchange/dto/dto.go
+new file mode 100644
+index 0000000..652d5b8
+--- /dev/null
++++ b/internal/adminexchange/dto/dto.go
+@@ -0,0 +1,59 @@
++package dto
++
++import (
++	"time"
++
++	adminexchangemodel "github.com/sweetlife999/chain-of-trades-avito/internal/adminexchange/model"
++	exchangedto "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/dto"
++	exchangemodel "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/model"
++)
++
++type ListResponse struct {
++	Exchanges  []ExchangeResponse `json:"exchanges"`
++	Pagination PaginationResponse `json:"pagination"`
++}
++
++type ExchangeResponse struct {
++	ID           string                            `json:"id"`
++	Status       string                            `json:"status" enums:"proposed,confirmed"`
++	Participants []exchangedto.ParticipantResponse `json:"participants"`
++	CreatedAt    time.Time                         `json:"created_at"`
++	UpdatedAt    time.Time                         `json:"updated_at"`
++}
++
++type PaginationResponse struct {
++	Limit  int32 `json:"limit"`
++	Offset int32 `json:"offset"`
++	Total  int64 `json:"total"`
++}
++
++type ErrorResponse struct {
++	Error string `json:"error"`
++}
++
++func FromModel(page adminexchangemodel.Page) ListResponse {
++	exchanges := make([]ExchangeResponse, len(page.Exchanges))
++	for index, exchange := range page.Exchanges {
++		exchanges[index] = exchangeFromModel(exchange)
++	}
++
++	return ListResponse{
++		Exchanges: exchanges,
++		Pagination: PaginationResponse{
++			Limit:  page.Limit,
++			Offset: page.Offset,
++			Total:  page.Total,
++		},
++	}
++}
++
++func exchangeFromModel(exchange exchangemodel.Details) ExchangeResponse {
++	response := exchangedto.FromModel(exchange)
++	return ExchangeResponse{
++		ID:           response.ID,
++		Status:       response.Status,
++		Participants: response.Participants,
++		CreatedAt:    response.CreatedAt,
++		UpdatedAt:    response.UpdatedAt,
++	}
++}
+diff --git a/internal/adminexchange/handler/handler.go b/internal/adminexchange/handler/handler.go
+new file mode 100644
+index 0000000..ede7148
+--- /dev/null
++++ b/internal/adminexchange/handler/handler.go
+@@ -0,0 +1,113 @@
++package handler
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"log"
++	"net/http"
++	"strconv"
++
++	"github.com/go-chi/chi/v5"
++	"github.com/google/uuid"
++
++	adminexchangedto "github.com/sweetlife999/chain-of-trades-avito/internal/adminexchange/dto"
++	adminexchangemodel "github.com/sweetlife999/chain-of-trades-avito/internal/adminexchange/model"
++	adminexchangeservice "github.com/sweetlife999/chain-of-trades-avito/internal/adminexchange/service"
++)
++
++type Service interface {
++	ListActiveByUser(context.Context, uuid.UUID, int32, int32) (adminexchangemodel.Page, error)
++}
++
++type Handler struct {
++	service Service
++}
++
++func New(service Service) *Handler {
++	return &Handler{service: service}
++}
++
++// RegisterRoutes вызывается только внутри уже защищённой группы /admin.
++func (h *Handler) RegisterRoutes(router chi.Router) {
++	router.Get("/users/{user_id}/exchanges", h.listActiveByUser)
++}
++
++// listActiveByUser godoc
++// @Summary     Получить активные обмены пользователя
++// @Description Доступно только администратору. Возвращает proposed и confirmed обмены пользователя вместе с участниками и вещами.
++// @Tags        admin exchanges
++// @Produce     json
++// @Param       user_id path  string true  "UUID пользователя"
++// @Param       limit   query int    false "Размер страницы (1–100)" default(20) minimum(1) maximum(100)
++// @Param       offset  query int    false "Смещение от начала списка" default(0) minimum(0)
++// @Success     200 {object} adminexchangedto.ListResponse "Активные обмены пользователя"
++// @Failure     400 {object} adminexchangedto.ErrorResponse "Некорректный UUID или пагинация"
++// @Failure     401 {object} adminexchangedto.ErrorResponse "Пользователь не авторизован"
++// @Failure     403 {object} adminexchangedto.ErrorResponse "Недостаточно прав"
++// @Failure     404 {object} adminexchangedto.ErrorResponse "Пользователь не найден"
++// @Failure     500 {object} adminexchangedto.ErrorResponse "Внутренняя ошибка"
++// @Security    CookieAuth
++// @Router      /admin/users/{user_id}/exchanges [get]
++func (h *Handler) listActiveByUser(w http.ResponseWriter, r *http.Request) {
++	userID, err := uuid.Parse(chi.URLParam(r, "user_id"))
++	if err != nil {
++		writeError(w, http.StatusBadRequest, "invalid user id")
++		return
++	}
++
++	limit, err := queryInt32(r, "limit", adminexchangeservice.DefaultLimit)
++	if err != nil {
++		writeError(w, http.StatusBadRequest, "invalid limit")
++		return
++	}
++	offset, err := queryInt32(r, "offset", 0)
++	if err != nil {
++		writeError(w, http.StatusBadRequest, "invalid offset")
++		return
++	}
++
++	page, err := h.service.ListActiveByUser(r.Context(), userID, limit, offset)
++	if err != nil {
++		handleServiceError(w, err)
++		return
++	}
++
++	writeJSON(w, http.StatusOK, adminexchangedto.FromModel(page))
++}
++
++func queryInt32(r *http.Request, name string, defaultValue int32) (int32, error) {
++	raw := r.URL.Query().Get(name)
++	if raw == "" {
++		return defaultValue, nil
++	}
++
++	value, err := strconv.ParseInt(raw, 10, 32)
++	if err != nil {
++		return 0, err
++	}
++
++	return int32(value), nil
++}
++
++func handleServiceError(w http.ResponseWriter, err error) {
++	switch {
++	case errors.Is(err, adminexchangeservice.ErrValidation):
++		writeError(w, http.StatusBadRequest, "invalid pagination")
++	case errors.Is(err, adminexchangeservice.ErrNotFound):
++		writeError(w, http.StatusNotFound, "user not found")
++	default:
++		log.Printf("admin exchanges handler: %v", err)
++		writeError(w, http.StatusInternalServerError, "internal server error")
++	}
++}
++
++func writeJSON(w http.ResponseWriter, status int, body any) {
++	w.Header().Set("Content-Type", "application/json")
++	w.WriteHeader(status)
++	_ = json.NewEncoder(w).Encode(body)
++}
++
++func writeError(w http.ResponseWriter, status int, message string) {
++	writeJSON(w, status, adminexchangedto.ErrorResponse{Error: message})
++}
+diff --git a/internal/adminexchange/handler/handler_test.go b/internal/adminexchange/handler/handler_test.go
+new file mode 100644
+index 0000000..860a1a3
+--- /dev/null
++++ b/internal/adminexchange/handler/handler_test.go
+@@ -0,0 +1,191 @@
++package handler
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++	"time"
++
++	"github.com/go-chi/chi/v5"
++	"github.com/google/uuid"
++
++	adminexchangedto "github.com/sweetlife999/chain-of-trades-avito/internal/adminexchange/dto"
++	adminexchangemodel "github.com/sweetlife999/chain-of-trades-avito/internal/adminexchange/model"
++	adminexchangeservice "github.com/sweetlife999/chain-of-trades-avito/internal/adminexchange/service"
++	authmiddleware "github.com/sweetlife999/chain-of-trades-avito/internal/auth/middleware"
++	exchangemodel "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/model"
++)
++
++type fakeService struct {
++	page      adminexchangemodel.Page
++	err       error
++	called    bool
++	gotUserID uuid.UUID
++	gotLimit  int32
++	gotOffset int32
++}
++
++func (f *fakeService) ListActiveByUser(
++	_ context.Context,
++	userID uuid.UUID,
++	limit int32,
++	offset int32,
++) (adminexchangemodel.Page, error) {
++	f.called = true
++	f.gotUserID = userID
++	f.gotLimit = limit
++	f.gotOffset = offset
++	return f.page, f.err
++}
++
++func newRouter(service Service) http.Handler {
++	router := chi.NewRouter()
++	New(service).RegisterRoutes(router)
++	return router
++}
++
++func TestListActiveExchangesByUser(t *testing.T) {
++	t.Parallel()
++
++	userID := uuid.New()
++	exchangeID := uuid.New()
++	now := time.Now().UTC()
++	service := &fakeService{page: adminexchangemodel.Page{
++		Exchanges: []exchangemodel.Details{{
++			ID: exchangeID, Status: "confirmed", CreatedAt: now, UpdatedAt: now,
++		}},
++		Limit: 10, Offset: 5, Total: 1,
++	}}
++
++	request := httptest.NewRequest(
++		http.MethodGet,
++		"/users/"+userID.String()+"/exchanges?limit=10&offset=5",
++		nil,
++	)
++	response := httptest.NewRecorder()
++	newRouter(service).ServeHTTP(response, request)
++
++	if response.Code != http.StatusOK {
++		t.Fatalf("status = %d, want 200; body = %s", response.Code, response.Body.String())
++	}
++	if service.gotUserID != userID || service.gotLimit != 10 || service.gotOffset != 5 {
++		t.Fatalf("arguments = %v, %d, %d", service.gotUserID, service.gotLimit, service.gotOffset)
++	}
++
++	var body adminexchangedto.ListResponse
++	if err := json.NewDecoder(response.Body).Decode(&body); err != nil {
++		t.Fatalf("decode response: %v", err)
++	}
++	if len(body.Exchanges) != 1 || body.Exchanges[0].ID != exchangeID.String() || body.Pagination.Total != 1 {
++		t.Fatalf("body = %+v", body)
++	}
++}
++
++func TestListActiveExchangesByUserUsesPaginationDefaults(t *testing.T) {
++	t.Parallel()
++
++	service := &fakeService{page: adminexchangemodel.Page{Exchanges: []exchangemodel.Details{}}}
++	request := httptest.NewRequest(http.MethodGet, "/users/"+uuid.NewString()+"/exchanges", nil)
++	response := httptest.NewRecorder()
++	newRouter(service).ServeHTTP(response, request)
++
++	if response.Code != http.StatusOK {
++		t.Fatalf("status = %d; body = %s", response.Code, response.Body.String())
++	}
++	if service.gotLimit != adminexchangeservice.DefaultLimit || service.gotOffset != 0 {
++		t.Fatalf("defaults = %d/%d", service.gotLimit, service.gotOffset)
++	}
++}
++
++func TestListActiveExchangesByUserErrors(t *testing.T) {
++	t.Parallel()
++
++	userID := uuid.NewString()
++	tests := []struct {
++		name       string
++		path       string
++		serviceErr error
++		wantStatus int
++	}{
++		{name: "invalid user id", path: "/users/not-a-uuid/exchanges", wantStatus: http.StatusBadRequest},
++		{name: "invalid limit", path: "/users/" + userID + "/exchanges?limit=text", wantStatus: http.StatusBadRequest},
++		{name: "invalid offset", path: "/users/" + userID + "/exchanges?offset=text", wantStatus: http.StatusBadRequest},
++		{name: "invalid pagination", path: "/users/" + userID + "/exchanges?limit=0", serviceErr: adminexchangeservice.ErrValidation, wantStatus: http.StatusBadRequest},
++		{name: "user not found", path: "/users/" + userID + "/exchanges", serviceErr: adminexchangeservice.ErrNotFound, wantStatus: http.StatusNotFound},
++		{name: "internal error", path: "/users/" + userID + "/exchanges", serviceErr: errors.New("database unavailable"), wantStatus: http.StatusInternalServerError},
++	}
++
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			t.Parallel()
++			response := httptest.NewRecorder()
++			newRouter(&fakeService{err: test.serviceErr}).ServeHTTP(
++				response,
++				httptest.NewRequest(http.MethodGet, test.path, nil),
++			)
++			if response.Code != test.wantStatus {
++				t.Fatalf("status = %d, want %d; body = %s", response.Code, test.wantStatus, response.Body.String())
++			}
++		})
++	}
++}
++
++type fakeTokenParser struct{ userID uuid.UUID }
++
++func (f fakeTokenParser) Parse(string) (uuid.UUID, error) { return f.userID, nil }
++
++type fakeAdminChecker struct{ admin bool }
++
++func (f fakeAdminChecker) IsAdmin(context.Context, uuid.UUID) (bool, error) { return f.admin, nil }
++
++func TestAdminExchangeRouteRequiresAdministrator(t *testing.T) {
++	t.Parallel()
++
++	tests := []struct {
++		name       string
++		cookie     bool
++		admin      bool
++		wantStatus int
++		wantCall   bool
++	}{
++		{name: "unauthenticated", wantStatus: http.StatusUnauthorized},
++		{name: "regular user", cookie: true, wantStatus: http.StatusForbidden},
++		{name: "administrator", cookie: true, admin: true, wantStatus: http.StatusOK, wantCall: true},
++	}
++
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			t.Parallel()
++			service := &fakeService{page: adminexchangemodel.Page{Exchanges: []exchangemodel.Details{}}}
++			authenticator := authmiddleware.New(fakeTokenParser{userID: uuid.New()})
++			authorizer := authmiddleware.NewAdminAuthorizer(fakeAdminChecker{admin: test.admin})
++			router := chi.NewRouter()
++			router.Route("/admin", func(admin chi.Router) {
++				admin.Use(authenticator.RequireAuthentication)
++				admin.Use(authorizer.RequireAdmin)
++				New(service).RegisterRoutes(admin)
++			})
++
++			request := httptest.NewRequest(
++				http.MethodGet,
++				"/admin/users/"+uuid.NewString()+"/exchanges",
++				nil,
++			)
++			if test.cookie {
++				request.AddCookie(&http.Cookie{Name: authmiddleware.CookieName, Value: "valid-token"})
++			}
++			response := httptest.NewRecorder()
++			router.ServeHTTP(response, request)
++
++			if response.Code != test.wantStatus {
++				t.Fatalf("status = %d, want %d; body = %s", response.Code, test.wantStatus, response.Body.String())
++			}
++			if service.called != test.wantCall {
++				t.Fatalf("service called = %v, want %v", service.called, test.wantCall)
++			}
++		})
++	}
++}
+diff --git a/internal/adminexchange/model/page.go b/internal/adminexchange/model/page.go
+new file mode 100644
+index 0000000..a4a06f0
+--- /dev/null
++++ b/internal/adminexchange/model/page.go
+@@ -0,0 +1,10 @@
++package model
++
++import exchangemodel "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/model"
++
++type Page struct {
++	Exchanges []exchangemodel.Details
++	Limit     int32
++	Offset    int32
++	Total     int64
++}
+diff --git a/internal/adminexchange/service/service.go b/internal/adminexchange/service/service.go
+new file mode 100644
+index 0000000..3ccddd7
+--- /dev/null
++++ b/internal/adminexchange/service/service.go
+@@ -0,0 +1,77 @@
++package service
++
++import (
++	"context"
++	"errors"
++	"fmt"
++
++	"github.com/google/uuid"
++
++	adminexchangemodel "github.com/sweetlife999/chain-of-trades-avito/internal/adminexchange/model"
++	exchangemodel "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/model"
++	usermodel "github.com/sweetlife999/chain-of-trades-avito/internal/user/model"
++	userrepository "github.com/sweetlife999/chain-of-trades-avito/internal/user/repository"
++)
++
++const (
++	DefaultLimit int32 = 20
++	MaxLimit     int32 = 100
++)
++
++var (
++	ErrNotFound   = userrepository.ErrNotFound
++	ErrValidation = errors.New("validation error")
++)
++
++type UserRepository interface {
++	GetByID(context.Context, uuid.UUID) (usermodel.User, error)
++}
++
++type ExchangeRepository interface {
++	ListActiveByUser(context.Context, uuid.UUID, int32, int32) ([]exchangemodel.Details, error)
++	CountActiveByUser(context.Context, uuid.UUID) (int64, error)
++}
++
++type Service struct {
++	users     UserRepository
++	exchanges ExchangeRepository
++}
++
++func New(users UserRepository, exchanges ExchangeRepository) *Service {
++	return &Service{users: users, exchanges: exchanges}
++}
++
++func (s *Service) ListActiveByUser(
++	ctx context.Context,
++	userID uuid.UUID,
++	limit int32,
++	offset int32,
++) (adminexchangemodel.Page, error) {
++	if limit < 1 || limit > MaxLimit || offset < 0 {
++		return adminexchangemodel.Page{}, ErrValidation
++	}
++
++	if _, err := s.users.GetByID(ctx, userID); err != nil {
++		return adminexchangemodel.Page{}, fmt.Errorf("get user: %w", err)
++	}
++
++	exchanges, err := s.exchanges.ListActiveByUser(ctx, userID, limit, offset)
++	if err != nil {
++		return adminexchangemodel.Page{}, fmt.Errorf("list active exchanges: %w", err)
++	}
++	if exchanges == nil {
++		exchanges = []exchangemodel.Details{}
++	}
++
++	total, err := s.exchanges.CountActiveByUser(ctx, userID)
++	if err != nil {
++		return adminexchangemodel.Page{}, fmt.Errorf("count active exchanges: %w", err)
++	}
++
++	return adminexchangemodel.Page{
++		Exchanges: exchanges,
++		Limit:     limit,
++		Offset:    offset,
++		Total:     total,
++	}, nil
++}
+diff --git a/internal/adminexchange/service/service_test.go b/internal/adminexchange/service/service_test.go
+new file mode 100644
+index 0000000..36305ac
+--- /dev/null
++++ b/internal/adminexchange/service/service_test.go
+@@ -0,0 +1,146 @@
++package service
++
++import (
++	"context"
++	"errors"
++	"testing"
++
++	"github.com/google/uuid"
++
++	exchangemodel "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/model"
++	usermodel "github.com/sweetlife999/chain-of-trades-avito/internal/user/model"
++	userrepository "github.com/sweetlife999/chain-of-trades-avito/internal/user/repository"
++)
++
++type fakeUsers struct {
++	err    error
++	gotID  uuid.UUID
++	called bool
++}
++
++func (f *fakeUsers) GetByID(_ context.Context, id uuid.UUID) (usermodel.User, error) {
++	f.called = true
++	f.gotID = id
++	return usermodel.User{ID: id}, f.err
++}
++
++type fakeExchanges struct {
++	items      []exchangemodel.Details
++	total      int64
++	listErr    error
++	countErr   error
++	gotUserID  uuid.UUID
++	gotLimit   int32
++	gotOffset  int32
++	listCalled bool
++}
++
++func (f *fakeExchanges) ListActiveByUser(
++	_ context.Context,
++	userID uuid.UUID,
++	limit int32,
++	offset int32,
++) ([]exchangemodel.Details, error) {
++	f.listCalled = true
++	f.gotUserID = userID
++	f.gotLimit = limit
++	f.gotOffset = offset
++	return f.items, f.listErr
++}
++
++func (f *fakeExchanges) CountActiveByUser(context.Context, uuid.UUID) (int64, error) {
++	return f.total, f.countErr
++}
++
++func TestListActiveByUser(t *testing.T) {
++	t.Parallel()
++
++	userID := uuid.New()
++	exchangeID := uuid.New()
++	users := &fakeUsers{}
++	exchanges := &fakeExchanges{
++		items: []exchangemodel.Details{{ID: exchangeID, Status: "proposed"}},
++		total: 3,
++	}
++
++	page, err := New(users, exchanges).ListActiveByUser(context.Background(), userID, 10, 20)
++	if err != nil {
++		t.Fatalf("ListActiveByUser() error = %v", err)
++	}
++	if users.gotID != userID || exchanges.gotUserID != userID {
++		t.Fatalf("user IDs = %v / %v, want %v", users.gotID, exchanges.gotUserID, userID)
++	}
++	if exchanges.gotLimit != 10 || exchanges.gotOffset != 20 {
++		t.Fatalf("pagination = %d/%d", exchanges.gotLimit, exchanges.gotOffset)
++	}
++	if len(page.Exchanges) != 1 || page.Exchanges[0].ID != exchangeID || page.Total != 3 {
++		t.Fatalf("page = %+v", page)
++	}
++}
++
++func TestListActiveByUserReturnsEmptyArray(t *testing.T) {
++	t.Parallel()
++
++	page, err := New(&fakeUsers{}, &fakeExchanges{}).
++		ListActiveByUser(context.Background(), uuid.New(), DefaultLimit, 0)
++	if err != nil {
++		t.Fatalf("ListActiveByUser() error = %v", err)
++	}
++	if page.Exchanges == nil {
++		t.Fatal("Exchanges = nil, want []")
++	}
++}
++
++func TestListActiveByUserValidationStopsBeforeRepositories(t *testing.T) {
++	t.Parallel()
++
++	tests := []struct {
++		name   string
++		limit  int32
++		offset int32
++	}{
++		{name: "zero limit", limit: 0},
++		{name: "too large limit", limit: MaxLimit + 1},
++		{name: "negative offset", limit: DefaultLimit, offset: -1},
++	}
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			users := &fakeUsers{}
++			exchanges := &fakeExchanges{}
++			_, err := New(users, exchanges).
++				ListActiveByUser(context.Background(), uuid.New(), test.limit, test.offset)
++			if !errors.Is(err, ErrValidation) {
++				t.Fatalf("error = %v, want %v", err, ErrValidation)
++			}
++			if users.called || exchanges.listCalled {
++				t.Fatal("repositories were called for invalid pagination")
++			}
++		})
++	}
++}
++
++func TestListActiveByUserReturnsNotFound(t *testing.T) {
++	t.Parallel()
++
++	users := &fakeUsers{err: userrepository.ErrNotFound}
++	exchanges := &fakeExchanges{}
++	_, err := New(users, exchanges).
++		ListActiveByUser(context.Background(), uuid.New(), DefaultLimit, 0)
++	if !errors.Is(err, ErrNotFound) {
++		t.Fatalf("error = %v, want %v", err, ErrNotFound)
++	}
++	if exchanges.listCalled {
++		t.Fatal("exchange repository called for missing user")
++	}
++}
++
++func TestListActiveByUserWrapsRepositoryErrors(t *testing.T) {
++	t.Parallel()
++
++	databaseError := errors.New("database unavailable")
++	_, err := New(&fakeUsers{}, &fakeExchanges{listErr: databaseError}).
++		ListActiveByUser(context.Background(), uuid.New(), DefaultLimit, 0)
++	if !errors.Is(err, databaseError) {
++		t.Fatalf("error = %v, want wrapped %v", err, databaseError)
++	}
++}
+diff --git a/internal/db/exchange_read.sql.go b/internal/db/exchange_read.sql.go
+index 43061c9..1ac73ab 100644
+--- a/internal/db/exchange_read.sql.go
++++ b/internal/db/exchange_read.sql.go
+@@ -11,6 +11,22 @@ import (
+ 	"github.com/jackc/pgx/v5/pgtype"
+ )
+ 
++const countActiveExchangesByUserForAdmin = `-- name: CountActiveExchangesByUserForAdmin :one
++SELECT count(*)
++FROM chains AS exchange
++JOIN chain_participants AS participant
++    ON participant.chain_id = exchange.id
++   AND participant.user_id = $1
++WHERE exchange.status IN ('proposed', 'confirmed')
++`
++
++func (q *Queries) CountActiveExchangesByUserForAdmin(ctx context.Context, userID pgtype.UUID) (int64, error) {
++	row := q.db.QueryRow(ctx, countActiveExchangesByUserForAdmin, userID)
++	var count int64
++	err := row.Scan(&count)
++	return count, err
++}
++
+ const getExchangeByID = `-- name: GetExchangeByID :many
+ SELECT
+     exchange.id          AS exchange_id,
+@@ -145,6 +161,142 @@ func (q *Queries) GetExchangeByID(ctx context.Context, arg GetExchangeByIDParams
+ 	return items, nil
+ }
+ 
++const listActiveExchangesByUserForAdmin = `-- name: ListActiveExchangesByUserForAdmin :many
++WITH selected_exchanges AS (
++    SELECT exchange.id, exchange.created_at
++    FROM chains AS exchange
++    JOIN chain_participants AS selected_participant
++        ON selected_participant.chain_id = exchange.id
++       AND selected_participant.user_id = $1
++    WHERE exchange.status IN ('proposed', 'confirmed')
++    ORDER BY exchange.created_at DESC, exchange.id
++    LIMIT $3
++    OFFSET $2
++)
++SELECT
++    exchange.id          AS exchange_id,
++    exchange.status      AS exchange_status,
++    exchange.created_at  AS exchange_created_at,
++    exchange.updated_at  AS exchange_updated_at,
++    exchange.closed_at   AS exchange_closed_at,
++    participant.user_id,
++    participant.position,
++    participant.status   AS participant_status,
++    participant.decided_at,
++    participant.completion_confirmed_at,
++    exchange_user.nickname,
++    exchange_user.photo_url AS user_photo_url,
++    gives_item.id          AS gives_item_id,
++    gives_item.title       AS gives_item_title,
++    gives_item.description AS gives_item_description,
++    gives_item.status      AS gives_item_status,
++    gives_category.slug    AS gives_category_slug,
++    gives_category.name    AS gives_category_name,
++    receives_item.id          AS receives_item_id,
++    receives_item.title       AS receives_item_title,
++    receives_item.description AS receives_item_description,
++    receives_item.status      AS receives_item_status,
++    receives_category.slug    AS receives_category_slug,
++    receives_category.name    AS receives_category_name,
++    0::bigint AS unread_count
++FROM selected_exchanges AS selected
++JOIN chains AS exchange
++    ON exchange.id = selected.id
++JOIN chain_participants AS participant
++    ON participant.chain_id = exchange.id
++JOIN users AS exchange_user
++    ON exchange_user.id = participant.user_id
++JOIN items AS gives_item
++    ON gives_item.id = participant.gives_item_id
++JOIN categories AS gives_category
++    ON gives_category.id = gives_item.category_id
++JOIN items AS receives_item
++    ON receives_item.id = participant.receives_item_id
++JOIN categories AS receives_category
++    ON receives_category.id = receives_item.category_id
++ORDER BY exchange.created_at DESC, exchange.id, participant.position
++`
++
++type ListActiveExchangesByUserForAdminParams struct {
++	UserID     pgtype.UUID
++	PageOffset int32
++	PageLimit  int32
++}
++
++type ListActiveExchangesByUserForAdminRow struct {
++	ExchangeID              pgtype.UUID
++	ExchangeStatus          ChainStatus
++	ExchangeCreatedAt       pgtype.Timestamptz
++	ExchangeUpdatedAt       pgtype.Timestamptz
++	ExchangeClosedAt        pgtype.Timestamptz
++	UserID                  pgtype.UUID
++	Position                int32
++	ParticipantStatus       ParticipantStatus
++	DecidedAt               pgtype.Timestamptz
++	CompletionConfirmedAt   pgtype.Timestamptz
++	Nickname                string
++	UserPhotoUrl            pgtype.Text
++	GivesItemID             pgtype.UUID
++	GivesItemTitle          string
++	GivesItemDescription    string
++	GivesItemStatus         ItemStatus
++	GivesCategorySlug       string
++	GivesCategoryName       string
++	ReceivesItemID          pgtype.UUID
++	ReceivesItemTitle       string
++	ReceivesItemDescription string
++	ReceivesItemStatus      ItemStatus
++	ReceivesCategorySlug    string
++	ReceivesCategoryName    string
++	UnreadCount             int64
++}
++
++func (q *Queries) ListActiveExchangesByUserForAdmin(ctx context.Context, arg ListActiveExchangesByUserForAdminParams) ([]ListActiveExchangesByUserForAdminRow, error) {
++	rows, err := q.db.Query(ctx, listActiveExchangesByUserForAdmin, arg.UserID, arg.PageOffset, arg.PageLimit)
++	if err != nil {
++		return nil, err
++	}
++	defer rows.Close()
++	var items []ListActiveExchangesByUserForAdminRow
++	for rows.Next() {
++		var i ListActiveExchangesByUserForAdminRow
++		if err := rows.Scan(
++			&i.ExchangeID,
++			&i.ExchangeStatus,
++			&i.ExchangeCreatedAt,
++			&i.ExchangeUpdatedAt,
++			&i.ExchangeClosedAt,
++			&i.UserID,
++			&i.Position,
++			&i.ParticipantStatus,
++			&i.DecidedAt,
++			&i.CompletionConfirmedAt,
++			&i.Nickname,
++			&i.UserPhotoUrl,
++			&i.GivesItemID,
++			&i.GivesItemTitle,
++			&i.GivesItemDescription,
++			&i.GivesItemStatus,
++			&i.GivesCategorySlug,
++			&i.GivesCategoryName,
++			&i.ReceivesItemID,
++			&i.ReceivesItemTitle,
++			&i.ReceivesItemDescription,
++			&i.ReceivesItemStatus,
++			&i.ReceivesCategorySlug,
++			&i.ReceivesCategoryName,
++			&i.UnreadCount,
++		); err != nil {
++			return nil, err
++		}
++		items = append(items, i)
++	}
++	if err := rows.Err(); err != nil {
++		return nil, err
++	}
++	return items, nil
++}
++
+ const listExchangesByUser = `-- name: ListExchangesByUser :many
+ SELECT
+     exchange.id          AS exchange_id,
+diff --git a/internal/exchange/repository/read.go b/internal/exchange/repository/read.go
+index 65cc728..857a36d 100644
+--- a/internal/exchange/repository/read.go
++++ b/internal/exchange/repository/read.go
+@@ -17,6 +17,11 @@ var ErrNotFound = errors.New("exchange not found")
+ 
+ type exchangeReadQueries interface {
+ 	ListExchangesByUser(context.Context, pgtype.UUID) ([]db.ListExchangesByUserRow, error)
++	ListActiveExchangesByUserForAdmin(
++		context.Context,
++		db.ListActiveExchangesByUserForAdminParams,
++	) ([]db.ListActiveExchangesByUserForAdminRow, error)
++	CountActiveExchangesByUserForAdmin(context.Context, pgtype.UUID) (int64, error)
+ 	GetExchangeByID(context.Context, db.GetExchangeByIDParams) ([]db.GetExchangeByIDRow, error)
+ }
+ 
+@@ -62,6 +67,41 @@ func (r *Repository) ListByUser(ctx context.Context, userID uuid.UUID) ([]exchan
+ 	return groupExchangeRecords(records), nil
+ }
+ 
++func (r *Repository) ListActiveByUser(
++	ctx context.Context,
++	userID uuid.UUID,
++	limit int32,
++	offset int32,
++) ([]exchangemodel.Details, error) {
++	rows, err := r.reads.ListActiveExchangesByUserForAdmin(
++		ctx,
++		db.ListActiveExchangesByUserForAdminParams{
++			UserID:     pgUUID(userID),
++			PageLimit:  limit,
++			PageOffset: offset,
++		},
++	)
++	if err != nil {
++		return nil, fmt.Errorf("list active exchanges by user: %w", err)
++	}
++
++	records := make([]exchangeRecord, len(rows))
++	for index, row := range rows {
++		records[index] = recordFromAdminListRow(row)
++	}
++
++	return groupExchangeRecords(records), nil
++}
++
++func (r *Repository) CountActiveByUser(ctx context.Context, userID uuid.UUID) (int64, error) {
++	total, err := r.reads.CountActiveExchangesByUserForAdmin(ctx, pgUUID(userID))
++	if err != nil {
++		return 0, fmt.Errorf("count active exchanges by user: %w", err)
++	}
++
++	return total, nil
++}
++
+ func (r *Repository) GetByID(
+ 	ctx context.Context,
+ 	exchangeID uuid.UUID,
+@@ -182,6 +222,36 @@ func recordFromListRow(row db.ListExchangesByUserRow) exchangeRecord {
+ 	}
+ }
+ 
++func recordFromAdminListRow(row db.ListActiveExchangesByUserForAdminRow) exchangeRecord {
++	return exchangeRecord{
++		ExchangeID:              row.ExchangeID,
++		ExchangeStatus:          row.ExchangeStatus,
++		ExchangeCreatedAt:       row.ExchangeCreatedAt,
++		ExchangeUpdatedAt:       row.ExchangeUpdatedAt,
++		ExchangeClosedAt:        row.ExchangeClosedAt,
++		UserID:                  row.UserID,
++		Position:                row.Position,
++		ParticipantStatus:       row.ParticipantStatus,
++		DecidedAt:               row.DecidedAt,
++		CompletionConfirmedAt:   row.CompletionConfirmedAt,
++		Nickname:                row.Nickname,
++		UserPhotoURL:            row.UserPhotoUrl,
++		GivesItemID:             row.GivesItemID,
++		GivesItemTitle:          row.GivesItemTitle,
++		GivesItemDescription:    row.GivesItemDescription,
++		GivesItemStatus:         row.GivesItemStatus,
++		GivesCategorySlug:       row.GivesCategorySlug,
++		GivesCategoryName:       row.GivesCategoryName,
++		ReceivesItemID:          row.ReceivesItemID,
++		ReceivesItemTitle:       row.ReceivesItemTitle,
++		ReceivesItemDescription: row.ReceivesItemDescription,
++		ReceivesItemStatus:      row.ReceivesItemStatus,
++		ReceivesCategorySlug:    row.ReceivesCategorySlug,
++		ReceivesCategoryName:    row.ReceivesCategoryName,
++		UnreadCount:             row.UnreadCount,
++	}
++}
++
+ func recordFromGetRow(row db.GetExchangeByIDRow) exchangeRecord {
+ 	return exchangeRecord{
+ 		ExchangeID:              row.ExchangeID,
+diff --git a/internal/exchange/repository/read_test.go b/internal/exchange/repository/read_test.go
+index 61c8bcd..85abb14 100644
+--- a/internal/exchange/repository/read_test.go
++++ b/internal/exchange/repository/read_test.go
+@@ -97,6 +97,41 @@ func TestListByUserError(t *testing.T) {
+ 	}
+ }
+ 
++func TestListActiveByUserForAdminUsesPaginationAndGroupsParticipants(t *testing.T) {
++	t.Parallel()
++
++	userID := uuid.New()
++	exchangeID := uuid.New()
++	first := activeExchangeRow(exchangeID, userID, 0)
++	second := activeExchangeRow(exchangeID, uuid.New(), 1)
++	queries := &fakeExchangeReadQueries{
++		activeRows:  []db.ListActiveExchangesByUserForAdminRow{first, second},
++		activeCount: 4,
++	}
++	repository := newRepositoryWithReads(queries)
++
++	exchanges, err := repository.ListActiveByUser(context.Background(), userID, 2, 1)
++	if err != nil {
++		t.Fatalf("ListActiveByUser() error = %v", err)
++	}
++	if queries.activeParams != (db.ListActiveExchangesByUserForAdminParams{
++		UserID: pgUUID(userID), PageLimit: 2, PageOffset: 1,
++	}) {
++		t.Fatalf("params = %+v", queries.activeParams)
++	}
++	if len(exchanges) != 1 || exchanges[0].ID != exchangeID || len(exchanges[0].Participants) != 2 {
++		t.Fatalf("exchanges = %+v", exchanges)
++	}
++
++	total, err := repository.CountActiveByUser(context.Background(), userID)
++	if err != nil {
++		t.Fatalf("CountActiveByUser() error = %v", err)
++	}
++	if total != 4 || queries.countUserID != pgUUID(userID) {
++		t.Fatalf("total = %d, count user = %v", total, queries.countUserID)
++	}
++}
++
+ func TestGetByID(t *testing.T) {
+ 	t.Parallel()
+ 
+@@ -173,12 +208,34 @@ type fakeExchangeReadQueries struct {
+ 	listRows      []db.ListExchangesByUserRow
+ 	listErr       error
+ 	listUserID    pgtype.UUID
++	activeRows    []db.ListActiveExchangesByUserForAdminRow
++	activeErr     error
++	activeParams  db.ListActiveExchangesByUserForAdminParams
++	activeCount   int64
++	countErr      error
++	countUserID   pgtype.UUID
+ 	getRows       []db.GetExchangeByIDRow
+ 	getErr        error
+ 	getExchangeID pgtype.UUID
+ 	getUserID     pgtype.UUID
+ }
+ 
++func (f *fakeExchangeReadQueries) ListActiveExchangesByUserForAdmin(
++	_ context.Context,
++	params db.ListActiveExchangesByUserForAdminParams,
++) ([]db.ListActiveExchangesByUserForAdminRow, error) {
++	f.activeParams = params
++	return f.activeRows, f.activeErr
++}
++
++func (f *fakeExchangeReadQueries) CountActiveExchangesByUserForAdmin(
++	_ context.Context,
++	userID pgtype.UUID,
++) (int64, error) {
++	f.countUserID = userID
++	return f.activeCount, f.countErr
++}
++
+ func (f *fakeExchangeReadQueries) ListExchangesByUser(
+ 	_ context.Context,
+ 	userID pgtype.UUID,
+@@ -249,3 +306,37 @@ func getExchangeRow(exchangeID, userID uuid.UUID, position int32) db.GetExchange
+ 		ReceivesCategoryName:    listRow.ReceivesCategoryName,
+ 	}
+ }
++
++func activeExchangeRow(
++	exchangeID uuid.UUID,
++	userID uuid.UUID,
++	position int32,
++) db.ListActiveExchangesByUserForAdminRow {
++	row := listExchangeRow(exchangeID, userID, position)
++	return db.ListActiveExchangesByUserForAdminRow{
++		ExchangeID:              row.ExchangeID,
++		ExchangeStatus:          row.ExchangeStatus,
++		ExchangeCreatedAt:       row.ExchangeCreatedAt,
++		ExchangeUpdatedAt:       row.ExchangeUpdatedAt,
++		ExchangeClosedAt:        row.ExchangeClosedAt,
++		UserID:                  row.UserID,
++		Position:                row.Position,
++		ParticipantStatus:       row.ParticipantStatus,
++		DecidedAt:               row.DecidedAt,
++		CompletionConfirmedAt:   row.CompletionConfirmedAt,
++		Nickname:                row.Nickname,
++		UserPhotoUrl:            row.UserPhotoUrl,
++		GivesItemID:             row.GivesItemID,
++		GivesItemTitle:          row.GivesItemTitle,
++		GivesItemDescription:    row.GivesItemDescription,
++		GivesItemStatus:         row.GivesItemStatus,
++		GivesCategorySlug:       row.GivesCategorySlug,
++		GivesCategoryName:       row.GivesCategoryName,
++		ReceivesItemID:          row.ReceivesItemID,
++		ReceivesItemTitle:       row.ReceivesItemTitle,
++		ReceivesItemDescription: row.ReceivesItemDescription,
++		ReceivesItemStatus:      row.ReceivesItemStatus,
++		ReceivesCategorySlug:    row.ReceivesCategorySlug,
++		ReceivesCategoryName:    row.ReceivesCategoryName,
++	}
++}
+diff --git a/queries/exchange_read.sql b/queries/exchange_read.sql
+index f0f9cd1..72079b7 100644
+--- a/queries/exchange_read.sql
++++ b/queries/exchange_read.sql
+@@ -108,3 +108,66 @@ JOIN categories AS receives_category
+     ON receives_category.id = receives_item.category_id
+ WHERE exchange.id = sqlc.arg(exchange_id)
+ ORDER BY participant.position;
++
++-- name: ListActiveExchangesByUserForAdmin :many
++WITH selected_exchanges AS (
++    SELECT exchange.id, exchange.created_at
++    FROM chains AS exchange
++    JOIN chain_participants AS selected_participant
++        ON selected_participant.chain_id = exchange.id
++       AND selected_participant.user_id = sqlc.arg(user_id)
++    WHERE exchange.status IN ('proposed', 'confirmed')
++    ORDER BY exchange.created_at DESC, exchange.id
++    LIMIT sqlc.arg(page_limit)
++    OFFSET sqlc.arg(page_offset)
++)
++SELECT
++    exchange.id          AS exchange_id,
++    exchange.status      AS exchange_status,
++    exchange.created_at  AS exchange_created_at,
++    exchange.updated_at  AS exchange_updated_at,
++    exchange.closed_at   AS exchange_closed_at,
++    participant.user_id,
++    participant.position,
++    participant.status   AS participant_status,
++    participant.decided_at,
++    participant.completion_confirmed_at,
++    exchange_user.nickname,
++    exchange_user.photo_url AS user_photo_url,
++    gives_item.id          AS gives_item_id,
++    gives_item.title       AS gives_item_title,
++    gives_item.description AS gives_item_description,
++    gives_item.status      AS gives_item_status,
++    gives_category.slug    AS gives_category_slug,
++    gives_category.name    AS gives_category_name,
++    receives_item.id          AS receives_item_id,
++    receives_item.title       AS receives_item_title,
++    receives_item.description AS receives_item_description,
++    receives_item.status      AS receives_item_status,
++    receives_category.slug    AS receives_category_slug,
++    receives_category.name    AS receives_category_name,
++    0::bigint AS unread_count
++FROM selected_exchanges AS selected
++JOIN chains AS exchange
++    ON exchange.id = selected.id
++JOIN chain_participants AS participant
++    ON participant.chain_id = exchange.id
++JOIN users AS exchange_user
++    ON exchange_user.id = participant.user_id
++JOIN items AS gives_item
++    ON gives_item.id = participant.gives_item_id
++JOIN categories AS gives_category
++    ON gives_category.id = gives_item.category_id
++JOIN items AS receives_item
++    ON receives_item.id = participant.receives_item_id
++JOIN categories AS receives_category
++    ON receives_category.id = receives_item.category_id
++ORDER BY exchange.created_at DESC, exchange.id, participant.position;
++
++-- name: CountActiveExchangesByUserForAdmin :one
++SELECT count(*)
++FROM chains AS exchange
++JOIN chain_participants AS participant
++    ON participant.chain_id = exchange.id
++   AND participant.user_id = sqlc.arg(user_id)
++WHERE exchange.status IN ('proposed', 'confirmed');

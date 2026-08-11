@@ -1,0 +1,3560 @@
+From 5e572022208ad94f1bd71c76cb91f76c3ff69f51 Mon Sep 17 00:00:00 2001
+From: tresfour707 <businessqq34@outlook.com>
+Date: Sun, 9 Aug 2026 17:49:05 +0300
+Subject: [PATCH] feat(admin): add global user blocks and audit log
+
+
+diff --git a/Makefile b/Makefile
+index e061e19..2a123c5 100644
+--- a/Makefile
++++ b/Makefile
+@@ -2,7 +2,7 @@
+ export
+ 
+ 
+-.PHONY: lint run up db down reset migrate-up migrate-down migrate-status sqlc smoke swagger test-exchange-integration test-user-blocks-integration test-exchange-recovery-integration test-exchange-refusal-integration test-exchange-messages-integration test-delivery-integration test-reports-integration
++.PHONY: lint run up db down reset migrate-up migrate-down migrate-status sqlc smoke swagger test-exchange-integration test-user-blocks-integration test-exchange-recovery-integration test-exchange-refusal-integration test-exchange-messages-integration test-delivery-integration test-reports-integration test-admin-audit-integration
+ 
+ # Линтер. Требует golangci-lint v2 той же версии, что пиннится в CI:
+ # go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.12.2
+@@ -89,3 +89,9 @@ test-delivery-integration:
+ test-reports-integration:
+ 	go test -tags=integration ./internal/report/handler \
+ 		-run TestReportsIntegration -count=1
++
++# Живой сценарий глобальной блокировки: атомарная запись аудита и немедленный
++# запрет уже выданного JWT через актуальное состояние аккаунта в БД.
++test-admin-audit-integration:
++	go test -tags=integration ./internal/adminaudit/handler \
++		-run TestAdminUserBlockAuditIntegration -count=1
+diff --git a/cmd/api/main.go b/cmd/api/main.go
+index cdfc37a..694ec29 100644
+--- a/cmd/api/main.go
++++ b/cmd/api/main.go
+@@ -12,6 +12,9 @@ import (
+ 
+ 	// Регистрирует сгенерированную спеку, которую отдаёт /swagger. Обновляется через make swagger.
+ 	_ "github.com/sweetlife999/chain-of-trades-avito/docs/swagger"
++	adminaudithandler "github.com/sweetlife999/chain-of-trades-avito/internal/adminaudit/handler"
++	adminauditrepository "github.com/sweetlife999/chain-of-trades-avito/internal/adminaudit/repository"
++	adminauditservice "github.com/sweetlife999/chain-of-trades-avito/internal/adminaudit/service"
+ 	admindashboardhandler "github.com/sweetlife999/chain-of-trades-avito/internal/admindashboard/handler"
+ 	admindashboardrepository "github.com/sweetlife999/chain-of-trades-avito/internal/admindashboard/repository"
+ 	admindashboardservice "github.com/sweetlife999/chain-of-trades-avito/internal/admindashboard/service"
+@@ -89,9 +92,10 @@ func main() {
+ 	reportsRepository := reportrepository.New(queries)
+ 	reports := reportservice.New(reportsRepository)
+ 	adminReports := reportservice.NewAdmin(reportsRepository, exchangesRepository)
++	adminAudit := adminauditservice.New(adminauditrepository.New(queries))
+ 
+ 	tokens := authtoken.NewManager(cfg.JWTSecret, authTokenTTL)
+-	authenticator := authmiddleware.New(tokens)
++	authenticator := authmiddleware.New(tokens, users)
+ 	adminAuthorizer := authmiddleware.NewAdminAuthorizer(users)
+ 	auth := authservice.New(usersRepository, tokens)
+ 
+@@ -117,6 +121,7 @@ func main() {
+ 		pickupPointsHandler.RegisterRoutes(adminRouter)
+ 		exchangesHandler.RegisterAdminRoutes(adminRouter)
+ 		reporthandler.NewAdmin(adminReports).RegisterRoutes(adminRouter)
++		adminaudithandler.New(adminAudit).RegisterRoutes(adminRouter)
+ 	})
+ 
+ 	router.Get("/health", health)
+diff --git a/docs/admin-audit.md b/docs/admin-audit.md
+new file mode 100644
+index 0000000..0005254
+--- /dev/null
++++ b/docs/admin-audit.md
+@@ -0,0 +1,41 @@
++# Блокировка пользователей и аудит администраторов
++
++Этот модуль решает две связанные задачи: администратор может глобально закрыть
++пользователю доступ к приложению, а команда видит, кто и когда совершил важное
++административное действие.
++
++## Глобальная и личная блокировки — разные вещи
++
++`user_blocks` остаётся личным списком пользователя. Он нужен только для того,
++чтобы нежелательный человек больше не участвовал с ним в подборе обменов.
++
++Глобальная блокировка хранится в `users.is_blocked`. Она запрещает вход и любые
++защищённые запросы. Middleware сверяет состояние аккаунта с БД после проверки JWT,
++поэтому блокировка действует даже на cookie, полученную до блокировки.
++
++## Ручки
++
++- `POST /admin/users/{id}/block` — глобально заблокировать аккаунт;
++- `POST /admin/users/{id}/unblock` — снять блокировку;
++- `GET /admin/audit-log` — получить историю действий.
++
++Журнал поддерживает `admin_id`, `action`, `from`, `to`, `limit` и `offset`.
++Даты `from` и `to` передаются в RFC3339.
++
++## Какие действия записываются
++
++- назначение жалобы администратору;
++- подтверждение или отклонение жалобы;
++- просмотр переписки по жалобе;
++- блокировка и разблокировка пользователя;
++- принудительная отмена обмена.
++
++В каждой записи есть UUID администратора, тип действия, тип и UUID объекта,
++дополнительные данные в JSON и время.
++
++## Атомарность
++
++Блокировка аккаунта и запись аудита выполняются одним SQL-запросом. Назначение и
++решение жалобы устроены так же. Принудительная отмена обмена пишет аудит внутри той
++же транзакции, где меняется обмен. Поэтому состояние не может измениться без
++соответствующей записи в истории.
+diff --git a/docs/swagger/docs.go b/docs/swagger/docs.go
+index f978ece..8a97ddb 100644
+--- a/docs/swagger/docs.go
++++ b/docs/swagger/docs.go
+@@ -15,6 +15,89 @@ const docTemplate = `{
+     "host": "{{.Host}}",
+     "basePath": "{{.BasePath}}",
+     "paths": {
++        "/admin/audit-log": {
++            "get": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Возвращает журнал действий с фильтрами по администратору, действию и диапазону дат RFC3339.",
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin-audit"
++                ],
++                "summary": "История действий администраторов",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID администратора",
++                        "name": "admin_id",
++                        "in": "query"
++                    },
++                    {
++                        "type": "string",
++                        "description": "Тип действия",
++                        "name": "action",
++                        "in": "query"
++                    },
++                    {
++                        "type": "string",
++                        "description": "Начало периода RFC3339",
++                        "name": "from",
++                        "in": "query"
++                    },
++                    {
++                        "type": "string",
++                        "description": "Конец периода RFC3339",
++                        "name": "to",
++                        "in": "query"
++                    },
++                    {
++                        "type": "integer",
++                        "default": 20,
++                        "description": "Размер страницы (1-100)",
++                        "name": "limit",
++                        "in": "query"
++                    },
++                    {
++                        "type": "integer",
++                        "default": 0,
++                        "description": "Смещение",
++                        "name": "offset",
++                        "in": "query"
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "OK",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PageResponse"
++                        }
++                    },
++                    "400": {
++                        "description": "Bad Request",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse"
++                        }
++                    },
++                    "401": {
++                        "description": "Unauthorized",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse"
++                        }
++                    },
++                    "403": {
++                        "description": "Forbidden",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse"
++                        }
++                    }
++                }
++            }
++        },
+         "/admin/dashboard": {
+             "get": {
+                 "security": [
+@@ -887,6 +970,133 @@ const docTemplate = `{
+                 }
+             }
+         },
++        "/admin/users/{id}/block": {
++            "post": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Блокировка сразу запрещает новый вход и использование ранее выданного JWT. Личный список user_blocks не изменяется.",
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin-audit"
++                ],
++                "summary": "Глобально заблокировать пользователя",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID пользователя",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "OK",
++                        "schema": {
++                            "$ref": "#/definitions/dto.UserBlockResponse"
++                        }
++                    },
++                    "400": {
++                        "description": "Bad Request",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse"
++                        }
++                    },
++                    "401": {
++                        "description": "Unauthorized",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse"
++                        }
++                    },
++                    "403": {
++                        "description": "Forbidden",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse"
++                        }
++                    },
++                    "404": {
++                        "description": "Not Found",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse"
++                        }
++                    },
++                    "409": {
++                        "description": "Conflict",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse"
++                        }
++                    }
++                }
++            }
++        },
++        "/admin/users/{id}/unblock": {
++            "post": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin-audit"
++                ],
++                "summary": "Снять глобальную блокировку пользователя",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID пользователя",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "OK",
++                        "schema": {
++                            "$ref": "#/definitions/dto.UserBlockResponse"
++                        }
++                    },
++                    "400": {
++                        "description": "Bad Request",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse"
++                        }
++                    },
++                    "401": {
++                        "description": "Unauthorized",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse"
++                        }
++                    },
++                    "403": {
++                        "description": "Forbidden",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse"
++                        }
++                    },
++                    "404": {
++                        "description": "Not Found",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse"
++                        }
++                    },
++                    "409": {
++                        "description": "Conflict",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse"
++                        }
++                    }
++                }
++            }
++        },
+         "/admin/users/{user_id}/exchanges": {
+             "get": {
+                 "security": [
+@@ -1011,6 +1221,12 @@ const docTemplate = `{
+                             "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse"
+                         }
+                     },
++                    "403": {
++                        "description": "Аккаунт глобально заблокирован",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse"
++                        }
++                    },
+                     "500": {
+                         "description": "Внутренняя ошибка",
+                         "schema": {
+@@ -2874,6 +3090,32 @@ const docTemplate = `{
+                 }
+             }
+         },
++        "dto.EntryResponse": {
++            "type": "object",
++            "properties": {
++                "action": {
++                    "type": "string"
++                },
++                "admin_id": {
++                    "type": "string"
++                },
++                "created_at": {
++                    "type": "string"
++                },
++                "id": {
++                    "type": "string"
++                },
++                "metadata": {
++                    "type": "object"
++                },
++                "target_id": {
++                    "type": "string"
++                },
++                "target_type": {
++                    "type": "string"
++                }
++            }
++        },
+         "dto.ExchangeStatisticsResponse": {
+             "type": "object",
+             "properties": {
+@@ -3066,6 +3308,26 @@ const docTemplate = `{
+                 }
+             }
+         },
++        "dto.PageResponse": {
++            "type": "object",
++            "properties": {
++                "entries": {
++                    "type": "array",
++                    "items": {
++                        "$ref": "#/definitions/dto.EntryResponse"
++                    }
++                },
++                "limit": {
++                    "type": "integer"
++                },
++                "offset": {
++                    "type": "integer"
++                },
++                "total": {
++                    "type": "integer"
++                }
++            }
++        },
+         "dto.ParticipantItemResponse": {
+             "type": "object",
+             "properties": {
+@@ -3280,6 +3542,26 @@ const docTemplate = `{
+                 }
+             }
+         },
++        "dto.UserBlockResponse": {
++            "type": "object",
++            "properties": {
++                "blocked_at": {
++                    "type": "string"
++                },
++                "blocked_by": {
++                    "type": "string"
++                },
++                "id": {
++                    "type": "string"
++                },
++                "is_blocked": {
++                    "type": "boolean"
++                },
++                "nickname": {
++                    "type": "string"
++                }
++            }
++        },
+         "dto.UserResponse": {
+             "type": "object",
+             "properties": {
+@@ -3312,6 +3594,14 @@ const docTemplate = `{
+                 }
+             }
+         },
++        "github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse": {
++            "type": "object",
++            "properties": {
++                "error": {
++                    "type": "string"
++                }
++            }
++        },
+         "github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ErrorResponse": {
+             "type": "object",
+             "properties": {
+diff --git a/docs/swagger/swagger.json b/docs/swagger/swagger.json
+index dd815be..e3c8177 100644
+--- a/docs/swagger/swagger.json
++++ b/docs/swagger/swagger.json
+@@ -8,6 +8,89 @@
+     },
+     "basePath": "/",
+     "paths": {
++        "/admin/audit-log": {
++            "get": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Возвращает журнал действий с фильтрами по администратору, действию и диапазону дат RFC3339.",
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin-audit"
++                ],
++                "summary": "История действий администраторов",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID администратора",
++                        "name": "admin_id",
++                        "in": "query"
++                    },
++                    {
++                        "type": "string",
++                        "description": "Тип действия",
++                        "name": "action",
++                        "in": "query"
++                    },
++                    {
++                        "type": "string",
++                        "description": "Начало периода RFC3339",
++                        "name": "from",
++                        "in": "query"
++                    },
++                    {
++                        "type": "string",
++                        "description": "Конец периода RFC3339",
++                        "name": "to",
++                        "in": "query"
++                    },
++                    {
++                        "type": "integer",
++                        "default": 20,
++                        "description": "Размер страницы (1-100)",
++                        "name": "limit",
++                        "in": "query"
++                    },
++                    {
++                        "type": "integer",
++                        "default": 0,
++                        "description": "Смещение",
++                        "name": "offset",
++                        "in": "query"
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "OK",
++                        "schema": {
++                            "$ref": "#/definitions/dto.PageResponse"
++                        }
++                    },
++                    "400": {
++                        "description": "Bad Request",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse"
++                        }
++                    },
++                    "401": {
++                        "description": "Unauthorized",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse"
++                        }
++                    },
++                    "403": {
++                        "description": "Forbidden",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse"
++                        }
++                    }
++                }
++            }
++        },
+         "/admin/dashboard": {
+             "get": {
+                 "security": [
+@@ -880,6 +963,133 @@
+                 }
+             }
+         },
++        "/admin/users/{id}/block": {
++            "post": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Блокировка сразу запрещает новый вход и использование ранее выданного JWT. Личный список user_blocks не изменяется.",
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin-audit"
++                ],
++                "summary": "Глобально заблокировать пользователя",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID пользователя",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "OK",
++                        "schema": {
++                            "$ref": "#/definitions/dto.UserBlockResponse"
++                        }
++                    },
++                    "400": {
++                        "description": "Bad Request",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse"
++                        }
++                    },
++                    "401": {
++                        "description": "Unauthorized",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse"
++                        }
++                    },
++                    "403": {
++                        "description": "Forbidden",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse"
++                        }
++                    },
++                    "404": {
++                        "description": "Not Found",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse"
++                        }
++                    },
++                    "409": {
++                        "description": "Conflict",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse"
++                        }
++                    }
++                }
++            }
++        },
++        "/admin/users/{id}/unblock": {
++            "post": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin-audit"
++                ],
++                "summary": "Снять глобальную блокировку пользователя",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID пользователя",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "OK",
++                        "schema": {
++                            "$ref": "#/definitions/dto.UserBlockResponse"
++                        }
++                    },
++                    "400": {
++                        "description": "Bad Request",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse"
++                        }
++                    },
++                    "401": {
++                        "description": "Unauthorized",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse"
++                        }
++                    },
++                    "403": {
++                        "description": "Forbidden",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse"
++                        }
++                    },
++                    "404": {
++                        "description": "Not Found",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse"
++                        }
++                    },
++                    "409": {
++                        "description": "Conflict",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse"
++                        }
++                    }
++                }
++            }
++        },
+         "/admin/users/{user_id}/exchanges": {
+             "get": {
+                 "security": [
+@@ -1004,6 +1214,12 @@
+                             "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse"
+                         }
+                     },
++                    "403": {
++                        "description": "Аккаунт глобально заблокирован",
++                        "schema": {
++                            "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse"
++                        }
++                    },
+                     "500": {
+                         "description": "Внутренняя ошибка",
+                         "schema": {
+@@ -2867,6 +3083,32 @@
+                 }
+             }
+         },
++        "dto.EntryResponse": {
++            "type": "object",
++            "properties": {
++                "action": {
++                    "type": "string"
++                },
++                "admin_id": {
++                    "type": "string"
++                },
++                "created_at": {
++                    "type": "string"
++                },
++                "id": {
++                    "type": "string"
++                },
++                "metadata": {
++                    "type": "object"
++                },
++                "target_id": {
++                    "type": "string"
++                },
++                "target_type": {
++                    "type": "string"
++                }
++            }
++        },
+         "dto.ExchangeStatisticsResponse": {
+             "type": "object",
+             "properties": {
+@@ -3059,6 +3301,26 @@
+                 }
+             }
+         },
++        "dto.PageResponse": {
++            "type": "object",
++            "properties": {
++                "entries": {
++                    "type": "array",
++                    "items": {
++                        "$ref": "#/definitions/dto.EntryResponse"
++                    }
++                },
++                "limit": {
++                    "type": "integer"
++                },
++                "offset": {
++                    "type": "integer"
++                },
++                "total": {
++                    "type": "integer"
++                }
++            }
++        },
+         "dto.ParticipantItemResponse": {
+             "type": "object",
+             "properties": {
+@@ -3273,6 +3535,26 @@
+                 }
+             }
+         },
++        "dto.UserBlockResponse": {
++            "type": "object",
++            "properties": {
++                "blocked_at": {
++                    "type": "string"
++                },
++                "blocked_by": {
++                    "type": "string"
++                },
++                "id": {
++                    "type": "string"
++                },
++                "is_blocked": {
++                    "type": "boolean"
++                },
++                "nickname": {
++                    "type": "string"
++                }
++            }
++        },
+         "dto.UserResponse": {
+             "type": "object",
+             "properties": {
+@@ -3305,6 +3587,14 @@
+                 }
+             }
+         },
++        "github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse": {
++            "type": "object",
++            "properties": {
++                "error": {
++                    "type": "string"
++                }
++            }
++        },
+         "github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ErrorResponse": {
+             "type": "object",
+             "properties": {
+diff --git a/docs/swagger/swagger.yaml b/docs/swagger/swagger.yaml
+index adf27e4..806cb8c 100644
+--- a/docs/swagger/swagger.yaml
++++ b/docs/swagger/swagger.yaml
+@@ -202,6 +202,23 @@ definitions:
+       users_total:
+         type: integer
+     type: object
++  dto.EntryResponse:
++    properties:
++      action:
++        type: string
++      admin_id:
++        type: string
++      created_at:
++        type: string
++      id:
++        type: string
++      metadata:
++        type: object
++      target_id:
++        type: string
++      target_type:
++        type: string
++    type: object
+   dto.ExchangeStatisticsResponse:
+     properties:
+       cancelled:
+@@ -329,6 +346,19 @@ definitions:
+         - exchange_superseded
+         type: string
+     type: object
++  dto.PageResponse:
++    properties:
++      entries:
++        items:
++          $ref: '#/definitions/dto.EntryResponse'
++        type: array
++      limit:
++        type: integer
++      offset:
++        type: integer
++      total:
++        type: integer
++    type: object
+   dto.ParticipantItemResponse:
+     properties:
+       category:
+@@ -470,6 +500,19 @@ definitions:
+       photo_url:
+         type: string
+     type: object
++  dto.UserBlockResponse:
++    properties:
++      blocked_at:
++        type: string
++      blocked_by:
++        type: string
++      id:
++        type: string
++      is_blocked:
++        type: boolean
++      nickname:
++        type: string
++    type: object
+   dto.UserResponse:
+     properties:
+       created_at:
+@@ -491,6 +534,11 @@ definitions:
+       updated_at:
+         type: string
+     type: object
++  github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse:
++    properties:
++      error:
++        type: string
++    type: object
+   github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ErrorResponse:
+     properties:
+       error:
+@@ -590,6 +638,61 @@ info:
+   title: Цепочка обмена — API
+   version: 0.1.0
+ paths:
++  /admin/audit-log:
++    get:
++      description: Возвращает журнал действий с фильтрами по администратору, действию
++        и диапазону дат RFC3339.
++      parameters:
++      - description: UUID администратора
++        in: query
++        name: admin_id
++        type: string
++      - description: Тип действия
++        in: query
++        name: action
++        type: string
++      - description: Начало периода RFC3339
++        in: query
++        name: from
++        type: string
++      - description: Конец периода RFC3339
++        in: query
++        name: to
++        type: string
++      - default: 20
++        description: Размер страницы (1-100)
++        in: query
++        name: limit
++        type: integer
++      - default: 0
++        description: Смещение
++        in: query
++        name: offset
++        type: integer
++      produces:
++      - application/json
++      responses:
++        "200":
++          description: OK
++          schema:
++            $ref: '#/definitions/dto.PageResponse'
++        "400":
++          description: Bad Request
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse'
++        "401":
++          description: Unauthorized
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse'
++        "403":
++          description: Forbidden
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse'
++      security:
++      - CookieAuth: []
++      summary: История действий администраторов
++      tags:
++      - admin-audit
+   /admin/dashboard:
+     get:
+       description: Возвращает количество пользователей, ПВЗ, объявлений и обменов
+@@ -1169,6 +1272,88 @@ paths:
+       summary: Подтвердить жалобу
+       tags:
+       - admin-reports
++  /admin/users/{id}/block:
++    post:
++      description: Блокировка сразу запрещает новый вход и использование ранее выданного
++        JWT. Личный список user_blocks не изменяется.
++      parameters:
++      - description: UUID пользователя
++        in: path
++        name: id
++        required: true
++        type: string
++      produces:
++      - application/json
++      responses:
++        "200":
++          description: OK
++          schema:
++            $ref: '#/definitions/dto.UserBlockResponse'
++        "400":
++          description: Bad Request
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse'
++        "401":
++          description: Unauthorized
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse'
++        "403":
++          description: Forbidden
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse'
++        "404":
++          description: Not Found
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse'
++        "409":
++          description: Conflict
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse'
++      security:
++      - CookieAuth: []
++      summary: Глобально заблокировать пользователя
++      tags:
++      - admin-audit
++  /admin/users/{id}/unblock:
++    post:
++      parameters:
++      - description: UUID пользователя
++        in: path
++        name: id
++        required: true
++        type: string
++      produces:
++      - application/json
++      responses:
++        "200":
++          description: OK
++          schema:
++            $ref: '#/definitions/dto.UserBlockResponse'
++        "400":
++          description: Bad Request
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse'
++        "401":
++          description: Unauthorized
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse'
++        "403":
++          description: Forbidden
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse'
++        "404":
++          description: Not Found
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse'
++        "409":
++          description: Conflict
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminaudit_dto.ErrorResponse'
++      security:
++      - CookieAuth: []
++      summary: Снять глобальную блокировку пользователя
++      tags:
++      - admin-audit
+   /admin/users/{user_id}/exchanges:
+     get:
+       description: Доступно только администратору. Возвращает proposed и confirmed
+@@ -1253,6 +1438,10 @@ paths:
+           description: Неверный nickname или пароль
+           schema:
+             $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse'
++        "403":
++          description: Аккаунт глобально заблокирован
++          schema:
++            $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse'
+         "500":
+           description: Внутренняя ошибка
+           schema:
+diff --git a/internal/adminaudit/dto/dto.go b/internal/adminaudit/dto/dto.go
+new file mode 100644
+index 0000000..e4d7cec
+--- /dev/null
++++ b/internal/adminaudit/dto/dto.go
+@@ -0,0 +1,61 @@
++package dto
++
++import (
++	"encoding/json"
++	"time"
++
++	adminauditmodel "github.com/sweetlife999/chain-of-trades-avito/internal/adminaudit/model"
++)
++
++type UserBlockResponse struct {
++	ID        string     `json:"id"`
++	Nickname  string     `json:"nickname"`
++	IsBlocked bool       `json:"is_blocked"`
++	BlockedAt *time.Time `json:"blocked_at"`
++	BlockedBy *string    `json:"blocked_by"`
++}
++
++type EntryResponse struct {
++	ID         string          `json:"id"`
++	AdminID    string          `json:"admin_id"`
++	Action     string          `json:"action"`
++	TargetType string          `json:"target_type"`
++	TargetID   string          `json:"target_id"`
++	Metadata   json.RawMessage `json:"metadata" swaggertype:"object"`
++	CreatedAt  time.Time       `json:"created_at"`
++}
++
++type PageResponse struct {
++	Entries []EntryResponse `json:"entries"`
++	Limit   int32           `json:"limit"`
++	Offset  int32           `json:"offset"`
++	Total   int64           `json:"total"`
++}
++
++type ErrorResponse struct {
++	Error string `json:"error"`
++}
++
++func UserBlockFromModel(state adminauditmodel.UserBlockState) UserBlockResponse {
++	var blockedBy *string
++	if state.BlockedBy != nil {
++		value := state.BlockedBy.String()
++		blockedBy = &value
++	}
++	return UserBlockResponse{
++		ID: state.ID.String(), Nickname: state.Nickname, IsBlocked: state.IsBlocked,
++		BlockedAt: state.BlockedAt, BlockedBy: blockedBy,
++	}
++}
++
++func PageFromModel(page adminauditmodel.Page) PageResponse {
++	entries := make([]EntryResponse, len(page.Entries))
++	for index, entry := range page.Entries {
++		entries[index] = EntryResponse{
++			ID: entry.ID.String(), AdminID: entry.AdminID.String(), Action: entry.Action,
++			TargetType: entry.TargetType, TargetID: entry.TargetID.String(),
++			Metadata: entry.Metadata, CreatedAt: entry.CreatedAt,
++		}
++	}
++	return PageResponse{Entries: entries, Limit: page.Limit, Offset: page.Offset, Total: page.Total}
++}
+diff --git a/internal/adminaudit/handler/handler.go b/internal/adminaudit/handler/handler.go
+new file mode 100644
+index 0000000..122db02
+--- /dev/null
++++ b/internal/adminaudit/handler/handler.go
+@@ -0,0 +1,191 @@
++package handler
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"log"
++	"net/http"
++	"strconv"
++	"time"
++
++	"github.com/go-chi/chi/v5"
++	"github.com/google/uuid"
++
++	adminauditdto "github.com/sweetlife999/chain-of-trades-avito/internal/adminaudit/dto"
++	adminauditmodel "github.com/sweetlife999/chain-of-trades-avito/internal/adminaudit/model"
++	adminauditservice "github.com/sweetlife999/chain-of-trades-avito/internal/adminaudit/service"
++	authcontext "github.com/sweetlife999/chain-of-trades-avito/internal/auth/authcontext"
++)
++
++type Service interface {
++	BlockUser(context.Context, uuid.UUID, uuid.UUID) (adminauditmodel.UserBlockState, error)
++	UnblockUser(context.Context, uuid.UUID, uuid.UUID) (adminauditmodel.UserBlockState, error)
++	List(context.Context, adminauditmodel.Filter) (adminauditmodel.Page, error)
++}
++
++type Handler struct{ service Service }
++
++func New(service Service) *Handler { return &Handler{service: service} }
++
++func (h *Handler) RegisterRoutes(router chi.Router) {
++	router.Post("/users/{id}/block", h.blockUser)
++	router.Post("/users/{id}/unblock", h.unblockUser)
++	router.Get("/audit-log", h.list)
++}
++
++// @Summary     Глобально заблокировать пользователя
++// @Description Блокировка сразу запрещает новый вход и использование ранее выданного JWT. Личный список user_blocks не изменяется.
++// @Tags        admin-audit
++// @Produce     json
++// @Param       id path string true "UUID пользователя"
++// @Success     200 {object} adminauditdto.UserBlockResponse
++// @Failure     400 {object} adminauditdto.ErrorResponse
++// @Failure     401 {object} adminauditdto.ErrorResponse
++// @Failure     403 {object} adminauditdto.ErrorResponse
++// @Failure     404 {object} adminauditdto.ErrorResponse
++// @Failure     409 {object} adminauditdto.ErrorResponse
++// @Security    CookieAuth
++// @Router      /admin/users/{id}/block [post]
++func (h *Handler) blockUser(w http.ResponseWriter, r *http.Request) {
++	h.changeUserBlock(w, r, h.service.BlockUser)
++}
++
++// @Summary     Снять глобальную блокировку пользователя
++// @Tags        admin-audit
++// @Produce     json
++// @Param       id path string true "UUID пользователя"
++// @Success     200 {object} adminauditdto.UserBlockResponse
++// @Failure     400 {object} adminauditdto.ErrorResponse
++// @Failure     401 {object} adminauditdto.ErrorResponse
++// @Failure     403 {object} adminauditdto.ErrorResponse
++// @Failure     404 {object} adminauditdto.ErrorResponse
++// @Failure     409 {object} adminauditdto.ErrorResponse
++// @Security    CookieAuth
++// @Router      /admin/users/{id}/unblock [post]
++func (h *Handler) unblockUser(w http.ResponseWriter, r *http.Request) {
++	h.changeUserBlock(w, r, h.service.UnblockUser)
++}
++
++func (h *Handler) changeUserBlock(w http.ResponseWriter, r *http.Request, change func(context.Context, uuid.UUID, uuid.UUID) (adminauditmodel.UserBlockState, error)) {
++	userID, err := uuid.Parse(chi.URLParam(r, "id"))
++	if err != nil {
++		writeError(w, http.StatusBadRequest, "invalid user id")
++		return
++	}
++	adminID, ok := authcontext.UserID(r.Context())
++	if !ok {
++		writeError(w, http.StatusUnauthorized, "unauthorized")
++		return
++	}
++	state, err := change(r.Context(), adminID, userID)
++	if err != nil {
++		handleServiceError(w, err)
++		return
++	}
++	writeJSON(w, http.StatusOK, adminauditdto.UserBlockFromModel(state))
++}
++
++// @Summary     История действий администраторов
++// @Description Возвращает журнал действий с фильтрами по администратору, действию и диапазону дат RFC3339.
++// @Tags        admin-audit
++// @Produce     json
++// @Param       admin_id query string false "UUID администратора"
++// @Param       action query string false "Тип действия"
++// @Param       from query string false "Начало периода RFC3339"
++// @Param       to query string false "Конец периода RFC3339"
++// @Param       limit query int false "Размер страницы (1-100)" default(20)
++// @Param       offset query int false "Смещение" default(0)
++// @Success     200 {object} adminauditdto.PageResponse
++// @Failure     400 {object} adminauditdto.ErrorResponse
++// @Failure     401 {object} adminauditdto.ErrorResponse
++// @Failure     403 {object} adminauditdto.ErrorResponse
++// @Security    CookieAuth
++// @Router      /admin/audit-log [get]
++func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
++	filter, err := filterFromRequest(r)
++	if err != nil {
++		writeError(w, http.StatusBadRequest, err.Error())
++		return
++	}
++	page, err := h.service.List(r.Context(), filter)
++	if err != nil {
++		handleServiceError(w, err)
++		return
++	}
++	writeJSON(w, http.StatusOK, adminauditdto.PageFromModel(page))
++}
++
++func filterFromRequest(r *http.Request) (adminauditmodel.Filter, error) {
++	query := r.URL.Query()
++	filter := adminauditmodel.Filter{Action: query.Get("action")}
++	if value := query.Get("admin_id"); value != "" {
++		id, err := uuid.Parse(value)
++		if err != nil {
++			return filter, errors.New("invalid admin_id")
++		}
++		filter.AdminID = &id
++	}
++	var err error
++	filter.From, err = optionalRFC3339(query.Get("from"))
++	if err != nil {
++		return filter, errors.New("invalid from")
++	}
++	filter.To, err = optionalRFC3339(query.Get("to"))
++	if err != nil {
++		return filter, errors.New("invalid to")
++	}
++	filter.Limit, err = int32Query(query.Get("limit"), adminauditservice.DefaultLimit)
++	if err != nil {
++		return filter, errors.New("invalid limit")
++	}
++	filter.Offset, err = int32Query(query.Get("offset"), 0)
++	if err != nil {
++		return filter, errors.New("invalid offset")
++	}
++	return filter, nil
++}
++
++func optionalRFC3339(value string) (*time.Time, error) {
++	if value == "" {
++		return nil, nil
++	}
++	parsed, err := time.Parse(time.RFC3339, value)
++	if err != nil {
++		return nil, err
++	}
++	return &parsed, nil
++}
++
++func int32Query(value string, fallback int32) (int32, error) {
++	if value == "" {
++		return fallback, nil
++	}
++	parsed, err := strconv.ParseInt(value, 10, 32)
++	return int32(parsed), err
++}
++
++func handleServiceError(w http.ResponseWriter, err error) {
++	switch {
++	case errors.Is(err, adminauditservice.ErrValidation):
++		writeError(w, http.StatusBadRequest, err.Error())
++	case errors.Is(err, adminauditservice.ErrNotFound):
++		writeError(w, http.StatusNotFound, "user not found")
++	case errors.Is(err, adminauditservice.ErrConflict):
++		writeError(w, http.StatusConflict, "user block state is unchanged")
++	default:
++		log.Printf("admin audit handler: %v", err)
++		writeError(w, http.StatusInternalServerError, "internal server error")
++	}
++}
++
++func writeError(w http.ResponseWriter, status int, message string) {
++	writeJSON(w, status, adminauditdto.ErrorResponse{Error: message})
++}
++func writeJSON(w http.ResponseWriter, status int, value any) {
++	w.Header().Set("Content-Type", "application/json")
++	w.WriteHeader(status)
++	if err := json.NewEncoder(w).Encode(value); err != nil {
++		log.Printf("encode admin audit response: %v", err)
++	}
++}
+diff --git a/internal/adminaudit/handler/handler_test.go b/internal/adminaudit/handler/handler_test.go
+new file mode 100644
+index 0000000..3d2d3f8
+--- /dev/null
++++ b/internal/adminaudit/handler/handler_test.go
+@@ -0,0 +1,81 @@
++package handler
++
++import (
++	"context"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	"github.com/go-chi/chi/v5"
++	"github.com/google/uuid"
++
++	adminauditmodel "github.com/sweetlife999/chain-of-trades-avito/internal/adminaudit/model"
++	authcontext "github.com/sweetlife999/chain-of-trades-avito/internal/auth/authcontext"
++)
++
++type fakeService struct {
++	state   adminauditmodel.UserBlockState
++	page    adminauditmodel.Page
++	err     error
++	adminID uuid.UUID
++	userID  uuid.UUID
++	filter  adminauditmodel.Filter
++}
++
++func (f *fakeService) BlockUser(_ context.Context, adminID, userID uuid.UUID) (adminauditmodel.UserBlockState, error) {
++	f.adminID, f.userID = adminID, userID
++	return f.state, f.err
++}
++func (f *fakeService) UnblockUser(_ context.Context, adminID, userID uuid.UUID) (adminauditmodel.UserBlockState, error) {
++	f.adminID, f.userID = adminID, userID
++	return f.state, f.err
++}
++func (f *fakeService) List(_ context.Context, filter adminauditmodel.Filter) (adminauditmodel.Page, error) {
++	f.filter = filter
++	return f.page, f.err
++}
++
++func TestBlockUserUsesAuthenticatedAdmin(t *testing.T) {
++	t.Parallel()
++	adminID, userID := uuid.New(), uuid.New()
++	service := &fakeService{state: adminauditmodel.UserBlockState{ID: userID, Nickname: "blocked", IsBlocked: true}}
++	router := chi.NewRouter()
++	New(service).RegisterRoutes(router)
++	request := httptest.NewRequest(http.MethodPost, "/users/"+userID.String()+"/block", nil)
++	request = request.WithContext(authcontext.WithUserID(request.Context(), adminID))
++	response := httptest.NewRecorder()
++	router.ServeHTTP(response, request)
++	if response.Code != http.StatusOK {
++		t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
++	}
++	if service.adminID != adminID || service.userID != userID {
++		t.Fatalf("ids = %s/%s", service.adminID, service.userID)
++	}
++}
++
++func TestBlockUserRequiresAuthentication(t *testing.T) {
++	t.Parallel()
++	router := chi.NewRouter()
++	New(&fakeService{}).RegisterRoutes(router)
++	response := httptest.NewRecorder()
++	router.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/users/"+uuid.NewString()+"/block", nil))
++	if response.Code != http.StatusUnauthorized {
++		t.Fatalf("status = %d", response.Code)
++	}
++}
++
++func TestListParsesFilters(t *testing.T) {
++	t.Parallel()
++	adminID := uuid.New()
++	service := &fakeService{page: adminauditmodel.Page{Entries: []adminauditmodel.Entry{}}}
++	router := chi.NewRouter()
++	New(service).RegisterRoutes(router)
++	response := httptest.NewRecorder()
++	router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/audit-log?admin_id="+adminID.String()+"&action=user_blocked&limit=10&offset=2", nil))
++	if response.Code != http.StatusOK {
++		t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
++	}
++	if service.filter.AdminID == nil || *service.filter.AdminID != adminID || service.filter.Action != "user_blocked" || service.filter.Limit != 10 || service.filter.Offset != 2 {
++		t.Fatalf("filter = %+v", service.filter)
++	}
++}
+diff --git a/internal/adminaudit/handler/integration_test.go b/internal/adminaudit/handler/integration_test.go
+new file mode 100644
+index 0000000..9c671e8
+--- /dev/null
++++ b/internal/adminaudit/handler/integration_test.go
+@@ -0,0 +1,80 @@
++//go:build integration
++
++package handler
++
++import (
++	"context"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"testing"
++
++	"github.com/go-chi/chi/v5"
++	"github.com/google/uuid"
++	"github.com/jackc/pgx/v5/pgxpool"
++
++	adminauditrepository "github.com/sweetlife999/chain-of-trades-avito/internal/adminaudit/repository"
++	adminauditservice "github.com/sweetlife999/chain-of-trades-avito/internal/adminaudit/service"
++	authcontext "github.com/sweetlife999/chain-of-trades-avito/internal/auth/authcontext"
++	db "github.com/sweetlife999/chain-of-trades-avito/internal/db"
++	userrepository "github.com/sweetlife999/chain-of-trades-avito/internal/user/repository"
++)
++
++func TestAdminUserBlockAuditIntegration(t *testing.T) {
++	databaseURL := os.Getenv("DATABASE_URL")
++	if databaseURL == "" {
++		t.Skip("DATABASE_URL is not set")
++	}
++
++	ctx := context.Background()
++	pool, err := pgxpool.New(ctx, databaseURL)
++	if err != nil {
++		t.Fatalf("open database: %v", err)
++	}
++	adminID, userID := uuid.New(), uuid.New()
++	t.Cleanup(func() {
++		cleanup := context.Background()
++		_, _ = pool.Exec(cleanup, "DELETE FROM admin_audit_log WHERE admin_id = $1", adminID)
++		_, _ = pool.Exec(cleanup, "DELETE FROM users WHERE id = ANY($1)", []uuid.UUID{adminID, userID})
++		pool.Close()
++	})
++	for id, nickname := range map[uuid.UUID]string{adminID: "audit-admin", userID: "audit-user"} {
++		if _, err := pool.Exec(ctx, "INSERT INTO users (id, nickname, password_hash, is_admin) VALUES ($1, $2, 'test', $3)", id, nickname+id.String()[:8], id == adminID); err != nil {
++			t.Fatalf("create user: %v", err)
++		}
++	}
++
++	queries := db.New(pool)
++	service := adminauditservice.New(adminauditrepository.New(queries))
++	router := chi.NewRouter()
++	New(service).RegisterRoutes(router)
++	request := func(path string) *httptest.ResponseRecorder {
++		r := httptest.NewRequest(http.MethodPost, path, nil)
++		r = r.WithContext(authcontext.WithUserID(r.Context(), adminID))
++		w := httptest.NewRecorder()
++		router.ServeHTTP(w, r)
++		return w
++	}
++
++	blocked := request("/users/" + userID.String() + "/block")
++	if blocked.Code != http.StatusOK {
++		t.Fatalf("block status = %d, body = %s", blocked.Code, blocked.Body.String())
++	}
++	allowed, err := userrepository.New(queries).CanAuthenticate(ctx, userID)
++	if err != nil || allowed {
++		t.Fatalf("CanAuthenticate() = %v, %v; want false", allowed, err)
++	}
++	var blockAudits int
++	if err := pool.QueryRow(ctx, "SELECT count(*) FROM admin_audit_log WHERE admin_id=$1 AND target_id=$2 AND action='user_blocked'", adminID, userID).Scan(&blockAudits); err != nil || blockAudits != 1 {
++		t.Fatalf("block audits = %d, %v", blockAudits, err)
++	}
++
++	unblocked := request("/users/" + userID.String() + "/unblock")
++	if unblocked.Code != http.StatusOK {
++		t.Fatalf("unblock status = %d, body = %s", unblocked.Code, unblocked.Body.String())
++	}
++	allowed, err = userrepository.New(queries).CanAuthenticate(ctx, userID)
++	if err != nil || !allowed {
++		t.Fatalf("CanAuthenticate() = %v, %v; want true", allowed, err)
++	}
++}
+diff --git a/internal/adminaudit/model/model.go b/internal/adminaudit/model/model.go
+new file mode 100644
+index 0000000..56c8cb7
+--- /dev/null
++++ b/internal/adminaudit/model/model.go
+@@ -0,0 +1,58 @@
++package model
++
++import (
++	"encoding/json"
++	"time"
++
++	"github.com/google/uuid"
++)
++
++const (
++	ActionReportAssigned       = "report_assigned"
++	ActionReportResolved       = "report_resolved"
++	ActionReportRejected       = "report_rejected"
++	ActionReportMessagesViewed = "report_messages_viewed"
++	ActionUserBlocked          = "user_blocked"
++	ActionUserUnblocked        = "user_unblocked"
++	ActionExchangeCancelled    = "exchange_cancelled"
++)
++
++var Actions = []string{
++	ActionReportAssigned, ActionReportResolved, ActionReportRejected,
++	ActionReportMessagesViewed, ActionUserBlocked, ActionUserUnblocked,
++	ActionExchangeCancelled,
++}
++
++type UserBlockState struct {
++	ID        uuid.UUID
++	Nickname  string
++	IsBlocked bool
++	BlockedAt *time.Time
++	BlockedBy *uuid.UUID
++}
++
++type Entry struct {
++	ID         uuid.UUID
++	AdminID    uuid.UUID
++	Action     string
++	TargetType string
++	TargetID   uuid.UUID
++	Metadata   json.RawMessage
++	CreatedAt  time.Time
++}
++
++type Filter struct {
++	AdminID *uuid.UUID
++	Action  string
++	From    *time.Time
++	To      *time.Time
++	Limit   int32
++	Offset  int32
++}
++
++type Page struct {
++	Entries []Entry
++	Limit   int32
++	Offset  int32
++	Total   int64
++}
+diff --git a/internal/adminaudit/repository/repository.go b/internal/adminaudit/repository/repository.go
+new file mode 100644
+index 0000000..f226aac
+--- /dev/null
++++ b/internal/adminaudit/repository/repository.go
+@@ -0,0 +1,116 @@
++package repository
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"time"
++
++	"github.com/google/uuid"
++	"github.com/jackc/pgx/v5"
++	"github.com/jackc/pgx/v5/pgtype"
++
++	adminauditmodel "github.com/sweetlife999/chain-of-trades-avito/internal/adminaudit/model"
++	db "github.com/sweetlife999/chain-of-trades-avito/internal/db"
++)
++
++var (
++	ErrNotFound = errors.New("user not found")
++	ErrConflict = errors.New("user block state is unchanged")
++)
++
++type Repository struct{ queries *db.Queries }
++
++func New(queries *db.Queries) *Repository { return &Repository{queries: queries} }
++
++func (r *Repository) BlockUser(ctx context.Context, adminID, userID uuid.UUID) (adminauditmodel.UserBlockState, error) {
++	row, err := r.queries.BlockUserForAdmin(ctx, db.BlockUserForAdminParams{AdminID: pgUUID(adminID), UserID: pgUUID(userID)})
++	if errors.Is(err, pgx.ErrNoRows) {
++		return adminauditmodel.UserBlockState{}, r.classifyUnchangedUser(ctx, userID)
++	}
++	if err != nil {
++		return adminauditmodel.UserBlockState{}, fmt.Errorf("block user for admin: %w", err)
++	}
++	return stateFromFields(row.ID, row.Nickname, row.IsBlocked, row.BlockedAt, row.BlockedBy), nil
++}
++
++func (r *Repository) UnblockUser(ctx context.Context, adminID, userID uuid.UUID) (adminauditmodel.UserBlockState, error) {
++	row, err := r.queries.UnblockUserForAdmin(ctx, db.UnblockUserForAdminParams{AdminID: pgUUID(adminID), UserID: pgUUID(userID)})
++	if errors.Is(err, pgx.ErrNoRows) {
++		return adminauditmodel.UserBlockState{}, r.classifyUnchangedUser(ctx, userID)
++	}
++	if err != nil {
++		return adminauditmodel.UserBlockState{}, fmt.Errorf("unblock user for admin: %w", err)
++	}
++	return stateFromFields(row.ID, row.Nickname, row.IsBlocked, row.BlockedAt, row.BlockedBy), nil
++}
++
++func (r *Repository) classifyUnchangedUser(ctx context.Context, userID uuid.UUID) error {
++	_, err := r.queries.GetUserByID(ctx, pgUUID(userID))
++	if errors.Is(err, pgx.ErrNoRows) {
++		return ErrNotFound
++	}
++	if err != nil {
++		return fmt.Errorf("classify unchanged user: %w", err)
++	}
++	return ErrConflict
++}
++
++func (r *Repository) List(ctx context.Context, filter adminauditmodel.Filter) ([]adminauditmodel.Entry, error) {
++	rows, err := r.queries.ListAdminAuditLog(ctx, db.ListAdminAuditLogParams{
++		AdminID: optionalUUID(filter.AdminID), Action: filter.Action,
++		DateFrom: optionalTime(filter.From), DateTo: optionalTime(filter.To),
++		PageLimit: filter.Limit, PageOffset: filter.Offset,
++	})
++	if err != nil {
++		return nil, fmt.Errorf("list admin audit log: %w", err)
++	}
++	entries := make([]adminauditmodel.Entry, len(rows))
++	for index, row := range rows {
++		entries[index] = adminauditmodel.Entry{
++			ID: uuid.UUID(row.ID.Bytes), AdminID: uuid.UUID(row.AdminID.Bytes),
++			Action: string(row.Action), TargetType: string(row.TargetType),
++			TargetID: uuid.UUID(row.TargetID.Bytes), Metadata: row.Metadata,
++			CreatedAt: row.CreatedAt.Time,
++		}
++	}
++	return entries, nil
++}
++
++func (r *Repository) Count(ctx context.Context, filter adminauditmodel.Filter) (int64, error) {
++	total, err := r.queries.CountAdminAuditLog(ctx, db.CountAdminAuditLogParams{
++		AdminID: optionalUUID(filter.AdminID), Action: filter.Action,
++		DateFrom: optionalTime(filter.From), DateTo: optionalTime(filter.To),
++	})
++	if err != nil {
++		return 0, fmt.Errorf("count admin audit log: %w", err)
++	}
++	return total, nil
++}
++
++func stateFromFields(id pgtype.UUID, nickname string, blocked bool, at pgtype.Timestamptz, by pgtype.UUID) adminauditmodel.UserBlockState {
++	state := adminauditmodel.UserBlockState{ID: uuid.UUID(id.Bytes), Nickname: nickname, IsBlocked: blocked}
++	if at.Valid {
++		value := at.Time
++		state.BlockedAt = &value
++	}
++	if by.Valid {
++		value := uuid.UUID(by.Bytes)
++		state.BlockedBy = &value
++	}
++	return state
++}
++
++func pgUUID(id uuid.UUID) pgtype.UUID { return pgtype.UUID{Bytes: [16]byte(id), Valid: true} }
++func optionalUUID(id *uuid.UUID) pgtype.UUID {
++	if id == nil {
++		return pgtype.UUID{}
++	}
++	return pgUUID(*id)
++}
++func optionalTime(value *time.Time) pgtype.Timestamptz {
++	if value == nil {
++		return pgtype.Timestamptz{}
++	}
++	return pgtype.Timestamptz{Time: *value, Valid: true}
++}
+diff --git a/internal/adminaudit/service/service.go b/internal/adminaudit/service/service.go
+new file mode 100644
+index 0000000..25c57fb
+--- /dev/null
++++ b/internal/adminaudit/service/service.go
+@@ -0,0 +1,97 @@
++package service
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"slices"
++	"strings"
++
++	"github.com/google/uuid"
++
++	adminauditmodel "github.com/sweetlife999/chain-of-trades-avito/internal/adminaudit/model"
++	adminauditrepository "github.com/sweetlife999/chain-of-trades-avito/internal/adminaudit/repository"
++)
++
++const (
++	DefaultLimit int32 = 20
++	MaxLimit     int32 = 100
++)
++
++var (
++	ErrValidation = errors.New("validation error")
++	ErrNotFound   = adminauditrepository.ErrNotFound
++	ErrConflict   = adminauditrepository.ErrConflict
++)
++
++type Repository interface {
++	BlockUser(context.Context, uuid.UUID, uuid.UUID) (adminauditmodel.UserBlockState, error)
++	UnblockUser(context.Context, uuid.UUID, uuid.UUID) (adminauditmodel.UserBlockState, error)
++	List(context.Context, adminauditmodel.Filter) ([]adminauditmodel.Entry, error)
++	Count(context.Context, adminauditmodel.Filter) (int64, error)
++}
++
++type Service struct{ repository Repository }
++type ValidationError struct{ message string }
++
++func (e *ValidationError) Error() string { return e.message }
++func (e *ValidationError) Unwrap() error { return ErrValidation }
++func New(repository Repository) *Service { return &Service{repository: repository} }
++
++func (s *Service) BlockUser(ctx context.Context, adminID, userID uuid.UUID) (adminauditmodel.UserBlockState, error) {
++	if adminID == uuid.Nil || userID == uuid.Nil {
++		return adminauditmodel.UserBlockState{}, validationError("admin and user ids are required")
++	}
++	if adminID == userID {
++		return adminauditmodel.UserBlockState{}, validationError("administrator cannot block themselves")
++	}
++	state, err := s.repository.BlockUser(ctx, adminID, userID)
++	if err != nil {
++		return adminauditmodel.UserBlockState{}, fmt.Errorf("block user: %w", err)
++	}
++	return state, nil
++}
++
++func (s *Service) UnblockUser(ctx context.Context, adminID, userID uuid.UUID) (adminauditmodel.UserBlockState, error) {
++	if adminID == uuid.Nil || userID == uuid.Nil {
++		return adminauditmodel.UserBlockState{}, validationError("admin and user ids are required")
++	}
++	state, err := s.repository.UnblockUser(ctx, adminID, userID)
++	if err != nil {
++		return adminauditmodel.UserBlockState{}, fmt.Errorf("unblock user: %w", err)
++	}
++	return state, nil
++}
++
++func (s *Service) List(ctx context.Context, filter adminauditmodel.Filter) (adminauditmodel.Page, error) {
++	filter.Action = strings.TrimSpace(filter.Action)
++	if filter.Limit == 0 {
++		filter.Limit = DefaultLimit
++	}
++	if filter.Limit < 1 || filter.Limit > MaxLimit {
++		return adminauditmodel.Page{}, validationError("limit must be between 1 and 100")
++	}
++	if filter.Offset < 0 {
++		return adminauditmodel.Page{}, validationError("offset must be non-negative")
++	}
++	if filter.Action != "" && !slices.Contains(adminauditmodel.Actions, filter.Action) {
++		return adminauditmodel.Page{}, validationError("unknown admin action")
++	}
++	if filter.From != nil && filter.To != nil && filter.From.After(*filter.To) {
++		return adminauditmodel.Page{}, validationError("from must be before or equal to to")
++	}
++	entries, err := s.repository.List(ctx, filter)
++	if err != nil {
++		return adminauditmodel.Page{}, fmt.Errorf("list audit entries: %w", err)
++	}
++	total, err := s.repository.Count(ctx, filter)
++	if err != nil {
++		return adminauditmodel.Page{}, fmt.Errorf("count audit entries: %w", err)
++	}
++	if entries == nil {
++		entries = []adminauditmodel.Entry{}
++	}
++	return adminauditmodel.Page{Entries: entries, Limit: filter.Limit, Offset: filter.Offset, Total: total}, nil
++}
++
++func validationError(message string) error { return &ValidationError{message: message} }
+diff --git a/internal/adminaudit/service/service_test.go b/internal/adminaudit/service/service_test.go
+new file mode 100644
+index 0000000..b5f0903
+--- /dev/null
++++ b/internal/adminaudit/service/service_test.go
+@@ -0,0 +1,90 @@
++package service
++
++import (
++	"context"
++	"errors"
++	"testing"
++	"time"
++
++	"github.com/google/uuid"
++
++	adminauditmodel "github.com/sweetlife999/chain-of-trades-avito/internal/adminaudit/model"
++)
++
++type fakeRepository struct {
++	state   adminauditmodel.UserBlockState
++	entries []adminauditmodel.Entry
++	total   int64
++	err     error
++	adminID uuid.UUID
++	userID  uuid.UUID
++	filter  adminauditmodel.Filter
++}
++
++func (f *fakeRepository) BlockUser(_ context.Context, adminID, userID uuid.UUID) (adminauditmodel.UserBlockState, error) {
++	f.adminID, f.userID = adminID, userID
++	return f.state, f.err
++}
++func (f *fakeRepository) UnblockUser(_ context.Context, adminID, userID uuid.UUID) (adminauditmodel.UserBlockState, error) {
++	f.adminID, f.userID = adminID, userID
++	return f.state, f.err
++}
++func (f *fakeRepository) List(_ context.Context, filter adminauditmodel.Filter) ([]adminauditmodel.Entry, error) {
++	f.filter = filter
++	return f.entries, f.err
++}
++func (f *fakeRepository) Count(_ context.Context, filter adminauditmodel.Filter) (int64, error) {
++	f.filter = filter
++	return f.total, f.err
++}
++
++func TestBlockUserRejectsSelf(t *testing.T) {
++	t.Parallel()
++	id := uuid.New()
++	_, err := New(&fakeRepository{}).BlockUser(context.Background(), id, id)
++	if !errors.Is(err, ErrValidation) {
++		t.Fatalf("BlockUser() error = %v", err)
++	}
++}
++
++func TestBlockUserDelegates(t *testing.T) {
++	t.Parallel()
++	adminID, userID := uuid.New(), uuid.New()
++	repository := &fakeRepository{state: adminauditmodel.UserBlockState{ID: userID, IsBlocked: true}}
++	state, err := New(repository).BlockUser(context.Background(), adminID, userID)
++	if err != nil {
++		t.Fatalf("BlockUser() error = %v", err)
++	}
++	if repository.adminID != adminID || repository.userID != userID || !state.IsBlocked {
++		t.Fatalf("state/repository = %+v/%+v", state, repository)
++	}
++}
++
++func TestListValidatesAndReturnsPage(t *testing.T) {
++	t.Parallel()
++	from, to := time.Now(), time.Now().Add(time.Hour)
++	repository := &fakeRepository{entries: []adminauditmodel.Entry{{ID: uuid.New()}}, total: 1}
++	page, err := New(repository).List(context.Background(), adminauditmodel.Filter{
++		Action: " user_blocked ", From: &from, To: &to,
++	})
++	if err != nil {
++		t.Fatalf("List() error = %v", err)
++	}
++	if page.Limit != DefaultLimit || page.Total != 1 || repository.filter.Action != "user_blocked" {
++		t.Fatalf("page/filter = %+v/%+v", page, repository.filter)
++	}
++}
++
++func TestListRejectsInvalidFilters(t *testing.T) {
++	t.Parallel()
++	from, to := time.Now(), time.Now().Add(-time.Hour)
++	tests := []adminauditmodel.Filter{
++		{Action: "unknown"}, {Limit: MaxLimit + 1}, {Limit: 1, Offset: -1}, {From: &from, To: &to},
++	}
++	for _, filter := range tests {
++		_, err := New(&fakeRepository{}).List(context.Background(), filter)
++		if !errors.Is(err, ErrValidation) {
++			t.Fatalf("List(%+v) error = %v", filter, err)
++		}
++	}
++}
+diff --git a/internal/admindashboard/handler/handler_test.go b/internal/admindashboard/handler/handler_test.go
+index 67e8964..d5f1190 100644
+--- a/internal/admindashboard/handler/handler_test.go
++++ b/internal/admindashboard/handler/handler_test.go
+@@ -85,6 +85,10 @@ func (f fakeAdminChecker) IsAdmin(context.Context, uuid.UUID) (bool, error) {
+ 	return f.admin, nil
+ }
+ 
++func (f fakeAdminChecker) CanAuthenticate(context.Context, uuid.UUID) (bool, error) {
++	return true, nil
++}
++
+ func TestDashboardRouteRequiresAdministrator(t *testing.T) {
+ 	t.Parallel()
+ 
+@@ -106,8 +110,9 @@ func TestDashboardRouteRequiresAdministrator(t *testing.T) {
+ 
+ 			service := &fakeService{}
+ 			userID := uuid.New()
+-			authenticator := authmiddleware.New(fakeTokenParser{userID: userID})
+-			authorizer := authmiddleware.NewAdminAuthorizer(fakeAdminChecker{admin: test.admin})
++			checker := fakeAdminChecker{admin: test.admin}
++			authenticator := authmiddleware.New(fakeTokenParser{userID: userID}, checker)
++			authorizer := authmiddleware.NewAdminAuthorizer(checker)
+ 			router := chi.NewRouter()
+ 			router.Route("/admin", func(admin chi.Router) {
+ 				admin.Use(authenticator.RequireAuthentication)
+diff --git a/internal/adminexchange/handler/handler_test.go b/internal/adminexchange/handler/handler_test.go
+index 860a1a3..e39cf46 100644
+--- a/internal/adminexchange/handler/handler_test.go
++++ b/internal/adminexchange/handler/handler_test.go
+@@ -141,6 +141,10 @@ type fakeAdminChecker struct{ admin bool }
+ 
+ func (f fakeAdminChecker) IsAdmin(context.Context, uuid.UUID) (bool, error) { return f.admin, nil }
+ 
++func (f fakeAdminChecker) CanAuthenticate(context.Context, uuid.UUID) (bool, error) {
++	return true, nil
++}
++
+ func TestAdminExchangeRouteRequiresAdministrator(t *testing.T) {
+ 	t.Parallel()
+ 
+@@ -160,8 +164,9 @@ func TestAdminExchangeRouteRequiresAdministrator(t *testing.T) {
+ 		t.Run(test.name, func(t *testing.T) {
+ 			t.Parallel()
+ 			service := &fakeService{page: adminexchangemodel.Page{Exchanges: []exchangemodel.Details{}}}
+-			authenticator := authmiddleware.New(fakeTokenParser{userID: uuid.New()})
+-			authorizer := authmiddleware.NewAdminAuthorizer(fakeAdminChecker{admin: test.admin})
++			checker := fakeAdminChecker{admin: test.admin}
++			authenticator := authmiddleware.New(fakeTokenParser{userID: uuid.New()}, checker)
++			authorizer := authmiddleware.NewAdminAuthorizer(checker)
+ 			router := chi.NewRouter()
+ 			router.Route("/admin", func(admin chi.Router) {
+ 				admin.Use(authenticator.RequireAuthentication)
+diff --git a/internal/auth/handler/handler.go b/internal/auth/handler/handler.go
+index 04018ba..6cab17e 100644
+--- a/internal/auth/handler/handler.go
++++ b/internal/auth/handler/handler.go
+@@ -58,6 +58,7 @@ func (h *Handler) RegisterRoutes(router chi.Router, requireAuth func(http.Handle
+ // @Success     200     {object} authdto.AuthenticatedUserResponse "Вошедший пользователь и его роль, cookie в заголовке Set-Cookie"
+ // @Failure     400     {object} userdto.ErrorResponse "Некорректное тело запроса"
+ // @Failure     401     {object} userdto.ErrorResponse "Неверный nickname или пароль"
++// @Failure     403     {object} userdto.ErrorResponse "Аккаунт глобально заблокирован"
+ // @Failure     500     {object} userdto.ErrorResponse "Внутренняя ошибка"
+ // @Router      /auth/login [post]
+ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
+@@ -165,6 +166,8 @@ func handleServiceError(w http.ResponseWriter, err error) {
+ 		writeError(w, http.StatusUnauthorized, "invalid nickname or password")
+ 	case errors.Is(err, authservice.ErrUnauthorized):
+ 		writeError(w, http.StatusUnauthorized, "unauthorized")
++	case errors.Is(err, authservice.ErrAccountBlocked):
++		writeError(w, http.StatusForbidden, "account is blocked")
+ 	default:
+ 		log.Printf("auth handler: %v", err)
+ 		writeError(w, http.StatusInternalServerError, "internal server error")
+diff --git a/internal/auth/middleware/middleware.go b/internal/auth/middleware/middleware.go
+index b514010..e239ff8 100644
+--- a/internal/auth/middleware/middleware.go
++++ b/internal/auth/middleware/middleware.go
+@@ -22,12 +22,17 @@ type AdminChecker interface {
+ 	IsAdmin(context.Context, uuid.UUID) (bool, error)
+ }
+ 
++type AccountChecker interface {
++	CanAuthenticate(context.Context, uuid.UUID) (bool, error)
++}
++
+ type Authenticator struct {
+-	tokens TokenParser
++	tokens   TokenParser
++	accounts AccountChecker
+ }
+ 
+-func New(tokens TokenParser) *Authenticator {
+-	return &Authenticator{tokens: tokens}
++func New(tokens TokenParser, accounts AccountChecker) *Authenticator {
++	return &Authenticator{tokens: tokens, accounts: accounts}
+ }
+ 
+ type AdminAuthorizer struct {
+@@ -52,6 +57,17 @@ func (a *Authenticator) RequireAuthentication(next http.Handler) http.Handler {
+ 			return
+ 		}
+ 
++		allowed, err := a.accounts.CanAuthenticate(r.Context(), userID)
++		if err != nil {
++			log.Printf("authentication account check: %v", err)
++			writeError(w, http.StatusInternalServerError, "internal server error")
++			return
++		}
++		if !allowed {
++			writeUnauthorized(w)
++			return
++		}
++
+ 		ctx := authcontext.WithUserID(r.Context(), userID)
+ 		next.ServeHTTP(w, r.WithContext(ctx))
+ 	})
+diff --git a/internal/auth/middleware/middleware_test.go b/internal/auth/middleware/middleware_test.go
+index bba8ede..563099c 100644
+--- a/internal/auth/middleware/middleware_test.go
++++ b/internal/auth/middleware/middleware_test.go
+@@ -21,6 +21,14 @@ type fakeAdminChecker struct {
+ 	check func(context.Context, uuid.UUID) (bool, error)
+ }
+ 
++type fakeAccountChecker struct {
++	check func(context.Context, uuid.UUID) (bool, error)
++}
++
++func (f *fakeAccountChecker) CanAuthenticate(ctx context.Context, userID uuid.UUID) (bool, error) {
++	return f.check(ctx, userID)
++}
++
+ func (f *fakeAdminChecker) IsAdmin(ctx context.Context, userID uuid.UUID) (bool, error) {
+ 	return f.check(ctx, userID)
+ }
+@@ -33,7 +41,9 @@ func TestRequireAuthenticationAddsUserIDToContext(t *testing.T) {
+ 	t.Parallel()
+ 
+ 	wantID := uuid.New()
+-	authenticator := New(&fakeTokenParser{userID: wantID})
++	authenticator := New(&fakeTokenParser{userID: wantID}, &fakeAccountChecker{
++		check: func(context.Context, uuid.UUID) (bool, error) { return true, nil },
++	})
+ 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 		actualID, ok := authcontext.UserID(r.Context())
+ 		if !ok || actualID != wantID {
+@@ -86,7 +96,9 @@ func TestRequireAuthenticationReturns401(t *testing.T) {
+ 				t.Fatal("protected handler must not be called")
+ 			})
+ 
+-			New(test.parser).RequireAuthentication(next).ServeHTTP(response, request)
++			New(test.parser, &fakeAccountChecker{
++				check: func(context.Context, uuid.UUID) (bool, error) { return true, nil },
++			}).RequireAuthentication(next).ServeHTTP(response, request)
+ 			if response.Code != http.StatusUnauthorized {
+ 				t.Fatalf("status = %d, want %d; body = %s", response.Code, http.StatusUnauthorized, response.Body.String())
+ 			}
+@@ -94,6 +106,33 @@ func TestRequireAuthenticationReturns401(t *testing.T) {
+ 	}
+ }
+ 
++func TestRequireAuthenticationRejectsBlockedAccountAndOldToken(t *testing.T) {
++	t.Parallel()
++
++	userID := uuid.New()
++	authenticator := New(
++		&fakeTokenParser{userID: userID},
++		&fakeAccountChecker{check: func(_ context.Context, actualID uuid.UUID) (bool, error) {
++			if actualID != userID {
++				t.Fatalf("account check id = %v, want %v", actualID, userID)
++			}
++			return false, nil
++		}},
++	)
++	request := httptest.NewRequest(http.MethodGet, "/protected", nil)
++	request.AddCookie(&http.Cookie{Name: CookieName, Value: "previously-issued-token"})
++	response := httptest.NewRecorder()
++	next := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
++		t.Fatal("protected handler must not be called")
++	})
++
++	authenticator.RequireAuthentication(next).ServeHTTP(response, request)
++
++	if response.Code != http.StatusUnauthorized {
++		t.Fatalf("status = %d, want %d", response.Code, http.StatusUnauthorized)
++	}
++}
++
+ func TestRequireAdminAllowsAdministrator(t *testing.T) {
+ 	t.Parallel()
+ 
+diff --git a/internal/auth/service/service.go b/internal/auth/service/service.go
+index 984d623..d10c875 100644
+--- a/internal/auth/service/service.go
++++ b/internal/auth/service/service.go
+@@ -17,6 +17,7 @@ import (
+ var (
+ 	ErrInvalidCredentials = errors.New("invalid nickname or password")
+ 	ErrUnauthorized       = errors.New("unauthorized")
++	ErrAccountBlocked     = errors.New("account is blocked")
+ )
+ 
+ type Repository interface {
+@@ -63,6 +64,9 @@ func (s *Service) Login(ctx context.Context, input LoginInput) (LoginResult, err
+ 	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(input.Password)); err != nil {
+ 		return LoginResult{}, ErrInvalidCredentials
+ 	}
++	if user.IsBlocked {
++		return LoginResult{}, ErrAccountBlocked
++	}
+ 
+ 	signedToken, expiresAt, err := s.tokens.Generate(user.ID)
+ 	if err != nil {
+diff --git a/internal/auth/service/service_test.go b/internal/auth/service/service_test.go
+index 9c58220..0f1eba2 100644
+--- a/internal/auth/service/service_test.go
++++ b/internal/auth/service/service_test.go
+@@ -123,6 +123,26 @@ func TestLoginRejectsInvalidCredentials(t *testing.T) {
+ 	}
+ }
+ 
++func TestLoginRejectsBlockedAccount(t *testing.T) {
++	t.Parallel()
++
++	passwordHash, err := bcrypt.GenerateFromPassword([]byte("password123"), bcrypt.MinCost)
++	if err != nil {
++		t.Fatalf("GenerateFromPassword() error = %v", err)
++	}
++	repository := &fakeRepository{getByNickname: func(context.Context, string) (usermodel.User, error) {
++		return usermodel.User{PasswordHash: string(passwordHash), IsBlocked: true}, nil
++	}}
++
++	_, err = New(repository, &fakeTokenIssuer{}).Login(context.Background(), LoginInput{
++		Nickname: "Samir",
++		Password: "password123",
++	})
++	if !errors.Is(err, ErrAccountBlocked) {
++		t.Fatalf("Login() error = %v, want ErrAccountBlocked", err)
++	}
++}
++
+ func TestCurrentUserReturnsUnauthorizedWhenUserIsMissing(t *testing.T) {
+ 	t.Parallel()
+ 
+diff --git a/internal/db/admin_audit.sql.go b/internal/db/admin_audit.sql.go
+new file mode 100644
+index 0000000..c55bd82
+--- /dev/null
++++ b/internal/db/admin_audit.sql.go
+@@ -0,0 +1,252 @@
++// Code generated by sqlc. DO NOT EDIT.
++// versions:
++//   sqlc v1.31.1
++// source: admin_audit.sql
++
++package db
++
++import (
++	"context"
++
++	"github.com/jackc/pgx/v5/pgtype"
++)
++
++const blockUserForAdmin = `-- name: BlockUserForAdmin :one
++WITH changed AS (
++    UPDATE users AS account
++    SET
++        is_blocked = true,
++        blocked_at = now(),
++        blocked_by = $1
++    WHERE account.id = $2
++      AND account.id <> $1
++      AND NOT account.is_blocked
++    RETURNING account.id, account.nickname, account.is_blocked, account.blocked_at, account.blocked_by
++), logged AS (
++    INSERT INTO admin_audit_log (admin_id, action, target_type, target_id)
++    SELECT $1, 'user_blocked', 'user', changed.id
++    FROM changed
++    RETURNING target_id
++)
++SELECT changed.id, changed.nickname, changed.is_blocked, changed.blocked_at, changed.blocked_by
++FROM changed
++JOIN logged ON logged.target_id = changed.id
++`
++
++type BlockUserForAdminParams struct {
++	AdminID pgtype.UUID
++	UserID  pgtype.UUID
++}
++
++type BlockUserForAdminRow struct {
++	ID        pgtype.UUID
++	Nickname  string
++	IsBlocked bool
++	BlockedAt pgtype.Timestamptz
++	BlockedBy pgtype.UUID
++}
++
++// Блокировка и запись аудита выполняются одним SQL statement: либо сохранятся обе,
++// либо не сохранится ничего. Самого себя администратор заблокировать не может.
++func (q *Queries) BlockUserForAdmin(ctx context.Context, arg BlockUserForAdminParams) (BlockUserForAdminRow, error) {
++	row := q.db.QueryRow(ctx, blockUserForAdmin, arg.AdminID, arg.UserID)
++	var i BlockUserForAdminRow
++	err := row.Scan(
++		&i.ID,
++		&i.Nickname,
++		&i.IsBlocked,
++		&i.BlockedAt,
++		&i.BlockedBy,
++	)
++	return i, err
++}
++
++const canUserAuthenticate = `-- name: CanUserAuthenticate :one
++SELECT EXISTS (
++    SELECT 1
++    FROM users AS account
++    WHERE account.id = $1
++      AND NOT account.is_blocked
++)
++`
++
++// Используется middleware на каждом защищённом запросе. Поэтому глобальная
++// блокировка немедленно отзывает и уже выданный JWT.
++func (q *Queries) CanUserAuthenticate(ctx context.Context, userID pgtype.UUID) (bool, error) {
++	row := q.db.QueryRow(ctx, canUserAuthenticate, userID)
++	var exists bool
++	err := row.Scan(&exists)
++	return exists, err
++}
++
++const countAdminAuditLog = `-- name: CountAdminAuditLog :one
++SELECT count(*)
++FROM admin_audit_log AS log
++WHERE ($1::uuid IS NULL OR log.admin_id = $1::uuid)
++  AND ($2::text = '' OR log.action::text = $2::text)
++  AND ($3::timestamptz IS NULL OR log.created_at >= $3::timestamptz)
++  AND ($4::timestamptz IS NULL OR log.created_at <= $4::timestamptz)
++`
++
++type CountAdminAuditLogParams struct {
++	AdminID  pgtype.UUID
++	Action   string
++	DateFrom pgtype.Timestamptz
++	DateTo   pgtype.Timestamptz
++}
++
++func (q *Queries) CountAdminAuditLog(ctx context.Context, arg CountAdminAuditLogParams) (int64, error) {
++	row := q.db.QueryRow(ctx, countAdminAuditLog,
++		arg.AdminID,
++		arg.Action,
++		arg.DateFrom,
++		arg.DateTo,
++	)
++	var count int64
++	err := row.Scan(&count)
++	return count, err
++}
++
++const createAdminAuditLog = `-- name: CreateAdminAuditLog :one
++INSERT INTO admin_audit_log (admin_id, action, target_type, target_id, metadata)
++VALUES (
++    $1,
++    $2,
++    $3,
++    $4,
++    $5
++)
++RETURNING id, admin_id, action, target_type, target_id, metadata, created_at
++`
++
++type CreateAdminAuditLogParams struct {
++	AdminID    pgtype.UUID
++	Action     AdminAuditAction
++	TargetType AdminAuditTarget
++	TargetID   pgtype.UUID
++	Metadata   []byte
++}
++
++func (q *Queries) CreateAdminAuditLog(ctx context.Context, arg CreateAdminAuditLogParams) (AdminAuditLog, error) {
++	row := q.db.QueryRow(ctx, createAdminAuditLog,
++		arg.AdminID,
++		arg.Action,
++		arg.TargetType,
++		arg.TargetID,
++		arg.Metadata,
++	)
++	var i AdminAuditLog
++	err := row.Scan(
++		&i.ID,
++		&i.AdminID,
++		&i.Action,
++		&i.TargetType,
++		&i.TargetID,
++		&i.Metadata,
++		&i.CreatedAt,
++	)
++	return i, err
++}
++
++const listAdminAuditLog = `-- name: ListAdminAuditLog :many
++SELECT log.id, log.admin_id, log.action, log.target_type, log.target_id, log.metadata, log.created_at
++FROM admin_audit_log AS log
++WHERE ($1::uuid IS NULL OR log.admin_id = $1::uuid)
++  AND ($2::text = '' OR log.action::text = $2::text)
++  AND ($3::timestamptz IS NULL OR log.created_at >= $3::timestamptz)
++  AND ($4::timestamptz IS NULL OR log.created_at <= $4::timestamptz)
++ORDER BY log.created_at DESC, log.id DESC
++LIMIT $6
++OFFSET $5
++`
++
++type ListAdminAuditLogParams struct {
++	AdminID    pgtype.UUID
++	Action     string
++	DateFrom   pgtype.Timestamptz
++	DateTo     pgtype.Timestamptz
++	PageOffset int32
++	PageLimit  int32
++}
++
++func (q *Queries) ListAdminAuditLog(ctx context.Context, arg ListAdminAuditLogParams) ([]AdminAuditLog, error) {
++	rows, err := q.db.Query(ctx, listAdminAuditLog,
++		arg.AdminID,
++		arg.Action,
++		arg.DateFrom,
++		arg.DateTo,
++		arg.PageOffset,
++		arg.PageLimit,
++	)
++	if err != nil {
++		return nil, err
++	}
++	defer rows.Close()
++	var items []AdminAuditLog
++	for rows.Next() {
++		var i AdminAuditLog
++		if err := rows.Scan(
++			&i.ID,
++			&i.AdminID,
++			&i.Action,
++			&i.TargetType,
++			&i.TargetID,
++			&i.Metadata,
++			&i.CreatedAt,
++		); err != nil {
++			return nil, err
++		}
++		items = append(items, i)
++	}
++	if err := rows.Err(); err != nil {
++		return nil, err
++	}
++	return items, nil
++}
++
++const unblockUserForAdmin = `-- name: UnblockUserForAdmin :one
++WITH changed AS (
++    UPDATE users AS account
++    SET
++        is_blocked = false,
++        blocked_at = NULL,
++        blocked_by = NULL
++    WHERE account.id = $1
++      AND account.is_blocked
++    RETURNING account.id, account.nickname, account.is_blocked, account.blocked_at, account.blocked_by
++), logged AS (
++    INSERT INTO admin_audit_log (admin_id, action, target_type, target_id)
++    SELECT $2, 'user_unblocked', 'user', changed.id
++    FROM changed
++    RETURNING target_id
++)
++SELECT changed.id, changed.nickname, changed.is_blocked, changed.blocked_at, changed.blocked_by
++FROM changed
++JOIN logged ON logged.target_id = changed.id
++`
++
++type UnblockUserForAdminParams struct {
++	UserID  pgtype.UUID
++	AdminID pgtype.UUID
++}
++
++type UnblockUserForAdminRow struct {
++	ID        pgtype.UUID
++	Nickname  string
++	IsBlocked bool
++	BlockedAt pgtype.Timestamptz
++	BlockedBy pgtype.UUID
++}
++
++func (q *Queries) UnblockUserForAdmin(ctx context.Context, arg UnblockUserForAdminParams) (UnblockUserForAdminRow, error) {
++	row := q.db.QueryRow(ctx, unblockUserForAdmin, arg.UserID, arg.AdminID)
++	var i UnblockUserForAdminRow
++	err := row.Scan(
++		&i.ID,
++		&i.Nickname,
++		&i.IsBlocked,
++		&i.BlockedAt,
++		&i.BlockedBy,
++	)
++	return i, err
++}
+diff --git a/internal/db/models.go b/internal/db/models.go
+index fbb906a..e3a9afe 100644
+--- a/internal/db/models.go
++++ b/internal/db/models.go
+@@ -11,6 +11,96 @@ import (
+ 	"github.com/jackc/pgx/v5/pgtype"
+ )
+ 
++type AdminAuditAction string
++
++const (
++	AdminAuditActionReportAssigned       AdminAuditAction = "report_assigned"
++	AdminAuditActionReportResolved       AdminAuditAction = "report_resolved"
++	AdminAuditActionReportRejected       AdminAuditAction = "report_rejected"
++	AdminAuditActionReportMessagesViewed AdminAuditAction = "report_messages_viewed"
++	AdminAuditActionUserBlocked          AdminAuditAction = "user_blocked"
++	AdminAuditActionUserUnblocked        AdminAuditAction = "user_unblocked"
++	AdminAuditActionExchangeCancelled    AdminAuditAction = "exchange_cancelled"
++)
++
++func (e *AdminAuditAction) Scan(src interface{}) error {
++	switch s := src.(type) {
++	case []byte:
++		*e = AdminAuditAction(s)
++	case string:
++		*e = AdminAuditAction(s)
++	default:
++		return fmt.Errorf("unsupported scan type for AdminAuditAction: %T", src)
++	}
++	return nil
++}
++
++type NullAdminAuditAction struct {
++	AdminAuditAction AdminAuditAction
++	Valid            bool // Valid is true if AdminAuditAction is not NULL
++}
++
++// Scan implements the Scanner interface.
++func (ns *NullAdminAuditAction) Scan(value interface{}) error {
++	if value == nil {
++		ns.AdminAuditAction, ns.Valid = "", false
++		return nil
++	}
++	ns.Valid = true
++	return ns.AdminAuditAction.Scan(value)
++}
++
++// Value implements the driver Valuer interface.
++func (ns NullAdminAuditAction) Value() (driver.Value, error) {
++	if !ns.Valid {
++		return nil, nil
++	}
++	return string(ns.AdminAuditAction), nil
++}
++
++type AdminAuditTarget string
++
++const (
++	AdminAuditTargetReport   AdminAuditTarget = "report"
++	AdminAuditTargetUser     AdminAuditTarget = "user"
++	AdminAuditTargetExchange AdminAuditTarget = "exchange"
++)
++
++func (e *AdminAuditTarget) Scan(src interface{}) error {
++	switch s := src.(type) {
++	case []byte:
++		*e = AdminAuditTarget(s)
++	case string:
++		*e = AdminAuditTarget(s)
++	default:
++		return fmt.Errorf("unsupported scan type for AdminAuditTarget: %T", src)
++	}
++	return nil
++}
++
++type NullAdminAuditTarget struct {
++	AdminAuditTarget AdminAuditTarget
++	Valid            bool // Valid is true if AdminAuditTarget is not NULL
++}
++
++// Scan implements the Scanner interface.
++func (ns *NullAdminAuditTarget) Scan(value interface{}) error {
++	if value == nil {
++		ns.AdminAuditTarget, ns.Valid = "", false
++		return nil
++	}
++	ns.Valid = true
++	return ns.AdminAuditTarget.Scan(value)
++}
++
++// Value implements the driver Valuer interface.
++func (ns NullAdminAuditTarget) Value() (driver.Value, error) {
++	if !ns.Valid {
++		return nil, nil
++	}
++	return string(ns.AdminAuditTarget), nil
++}
++
+ type ChainMessageKind string
+ 
+ const (
+@@ -280,6 +370,16 @@ func (ns NullReportStatus) Value() (driver.Value, error) {
+ 	return string(ns.ReportStatus), nil
+ }
+ 
++type AdminAuditLog struct {
++	ID         pgtype.UUID
++	AdminID    pgtype.UUID
++	Action     AdminAuditAction
++	TargetType AdminAuditTarget
++	TargetID   pgtype.UUID
++	Metadata   []byte
++	CreatedAt  pgtype.Timestamptz
++}
++
+ type Category struct {
+ 	ID   int16
+ 	Slug string
+@@ -376,6 +476,9 @@ type User struct {
+ 	CreatedAt      pgtype.Timestamptz
+ 	UpdatedAt      pgtype.Timestamptz
+ 	IsAdmin        bool
++	IsBlocked      bool
++	BlockedAt      pgtype.Timestamptz
++	BlockedBy      pgtype.UUID
+ }
+ 
+ type UserBlock struct {
+diff --git a/internal/db/reports.sql.go b/internal/db/reports.sql.go
+index 45e48d4..fd7eb96 100644
+--- a/internal/db/reports.sql.go
++++ b/internal/db/reports.sql.go
+@@ -12,13 +12,19 @@ import (
+ )
+ 
+ const assignReportForAdmin = `-- name: AssignReportForAdmin :execrows
+-UPDATE reports
+-SET
+-    assignee_id = $1,
+-    assigned_at = now()
+-WHERE id = $2
+-  AND status = 'open'
+-  AND assignee_id IS NULL
++WITH changed AS (
++    UPDATE reports AS report
++    SET
++        assignee_id = $1,
++        assigned_at = now()
++    WHERE report.id = $2
++      AND report.status = 'open'
++      AND report.assignee_id IS NULL
++    RETURNING report.id
++)
++INSERT INTO admin_audit_log (admin_id, action, target_type, target_id)
++SELECT $1, 'report_assigned', 'report', changed.id
++FROM changed
+ `
+ 
+ type AssignReportForAdminParams struct {
+@@ -102,31 +108,45 @@ func (q *Queries) CreateReport(ctx context.Context, arg CreateReportParams) (Rep
+ }
+ 
+ const decideReportForAdmin = `-- name: DecideReportForAdmin :execrows
+-UPDATE reports
+-SET
+-    status = $1,
+-    closed_at = now(),
+-    resolution_comment = $2
+-WHERE id = $3
+-  AND status = 'open'
+-  AND assignee_id = $4
++WITH changed AS (
++    UPDATE reports AS report
++    SET
++        status = $2,
++        closed_at = now(),
++        resolution_comment = $3
++    WHERE report.id = $4
++      AND report.status = 'open'
++      AND report.assignee_id = $1
++    RETURNING report.id
++)
++INSERT INTO admin_audit_log (admin_id, action, target_type, target_id, metadata)
++SELECT
++    $1,
++    CASE
++        WHEN $2::text = 'resolved' THEN 'report_resolved'::admin_audit_action
++        ELSE 'report_rejected'::admin_audit_action
++    END,
++    'report',
++    changed.id,
++    jsonb_build_object('resolution_comment', $3::text)
++FROM changed
+ `
+ 
+ type DecideReportForAdminParams struct {
+-	Decision          ReportStatus
++	AdminID           pgtype.UUID
++	Decision          string
+ 	ResolutionComment string
+ 	ReportID          pgtype.UUID
+-	AdminID           pgtype.UUID
+ }
+ 
+ // Решение может принять только текущий исполнитель и только пока жалоба open.
+ // status и время закрытия меняются одним атомарным запросом.
+ func (q *Queries) DecideReportForAdmin(ctx context.Context, arg DecideReportForAdminParams) (int64, error) {
+ 	result, err := q.db.Exec(ctx, decideReportForAdmin,
++		arg.AdminID,
+ 		arg.Decision,
+ 		arg.ResolutionComment,
+ 		arg.ReportID,
+-		arg.AdminID,
+ 	)
+ 	if err != nil {
+ 		return 0, err
+@@ -231,8 +251,8 @@ func (q *Queries) GetReportForAdmin(ctx context.Context, reportID pgtype.UUID) (
+ 
+ const getReportProcessingState = `-- name: GetReportProcessingState :one
+ SELECT status, assignee_id
+-FROM reports
+-WHERE id = $1
++FROM reports AS report
++WHERE report.id = $1
+ `
+ 
+ type GetReportProcessingStateRow struct {
+diff --git a/internal/db/users.sql.go b/internal/db/users.sql.go
+index 980b4bd..cb23ba2 100644
+--- a/internal/db/users.sql.go
++++ b/internal/db/users.sql.go
+@@ -14,7 +14,7 @@ import (
+ const createUser = `-- name: CreateUser :one
+ INSERT INTO users (nickname, password_hash, photo_url, description)
+ VALUES ($1, $2, $3, $4)
+-RETURNING id, nickname, password_hash, photo_url, description, deals_completed, deals_broken, rating, created_at, updated_at, is_admin
++RETURNING id, nickname, password_hash, photo_url, description, deals_completed, deals_broken, rating, created_at, updated_at, is_admin, is_blocked, blocked_at, blocked_by
+ `
+ 
+ type CreateUserParams struct {
+@@ -44,12 +44,15 @@ func (q *Queries) CreateUser(ctx context.Context, arg CreateUserParams) (User, e
+ 		&i.CreatedAt,
+ 		&i.UpdatedAt,
+ 		&i.IsAdmin,
++		&i.IsBlocked,
++		&i.BlockedAt,
++		&i.BlockedBy,
+ 	)
+ 	return i, err
+ }
+ 
+ const getUserByID = `-- name: GetUserByID :one
+-SELECT id, nickname, password_hash, photo_url, description, deals_completed, deals_broken, rating, created_at, updated_at, is_admin FROM users WHERE id = $1
++SELECT id, nickname, password_hash, photo_url, description, deals_completed, deals_broken, rating, created_at, updated_at, is_admin, is_blocked, blocked_at, blocked_by FROM users WHERE id = $1
+ `
+ 
+ func (q *Queries) GetUserByID(ctx context.Context, id pgtype.UUID) (User, error) {
+@@ -67,12 +70,15 @@ func (q *Queries) GetUserByID(ctx context.Context, id pgtype.UUID) (User, error)
+ 		&i.CreatedAt,
+ 		&i.UpdatedAt,
+ 		&i.IsAdmin,
++		&i.IsBlocked,
++		&i.BlockedAt,
++		&i.BlockedBy,
+ 	)
+ 	return i, err
+ }
+ 
+ const getUserByNickname = `-- name: GetUserByNickname :one
+-SELECT id, nickname, password_hash, photo_url, description, deals_completed, deals_broken, rating, created_at, updated_at, is_admin FROM users WHERE lower(nickname) = lower($1)
++SELECT id, nickname, password_hash, photo_url, description, deals_completed, deals_broken, rating, created_at, updated_at, is_admin, is_blocked, blocked_at, blocked_by FROM users WHERE lower(nickname) = lower($1)
+ `
+ 
+ // Логин: nickname уникален регистронезависимо, запрос обязан идти через lower(),
+@@ -92,6 +98,9 @@ func (q *Queries) GetUserByNickname(ctx context.Context, nickname string) (User,
+ 		&i.CreatedAt,
+ 		&i.UpdatedAt,
+ 		&i.IsAdmin,
++		&i.IsBlocked,
++		&i.BlockedAt,
++		&i.BlockedBy,
+ 	)
+ 	return i, err
+ }
+@@ -121,7 +130,7 @@ UPDATE users SET
+     photo_url   = COALESCE($2, photo_url),
+     description = COALESCE($3, description)
+ WHERE id = $4
+-RETURNING id, nickname, password_hash, photo_url, description, deals_completed, deals_broken, rating, created_at, updated_at, is_admin
++RETURNING id, nickname, password_hash, photo_url, description, deals_completed, deals_broken, rating, created_at, updated_at, is_admin, is_blocked, blocked_at, blocked_by
+ `
+ 
+ type UpdateUserProfileParams struct {
+@@ -153,6 +162,9 @@ func (q *Queries) UpdateUserProfile(ctx context.Context, arg UpdateUserProfilePa
+ 		&i.CreatedAt,
+ 		&i.UpdatedAt,
+ 		&i.IsAdmin,
++		&i.IsBlocked,
++		&i.BlockedAt,
++		&i.BlockedBy,
+ 	)
+ 	return i, err
+ }
+diff --git a/internal/exchange/handler/admin_test.go b/internal/exchange/handler/admin_test.go
+index e5252ca..540f44f 100644
+--- a/internal/exchange/handler/admin_test.go
++++ b/internal/exchange/handler/admin_test.go
+@@ -10,6 +10,7 @@ import (
+ 	"github.com/go-chi/chi/v5"
+ 	"github.com/google/uuid"
+ 
++	authcontext "github.com/sweetlife999/chain-of-trades-avito/internal/auth/authcontext"
+ 	exchangeservice "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/service"
+ )
+ 
+@@ -17,10 +18,13 @@ func TestAdminCancelExchange(t *testing.T) {
+ 	t.Parallel()
+ 
+ 	exchangeID := uuid.New()
+-	service := &fakeService{adminCancel: func(_ context.Context, actualID uuid.UUID) error {
++	service := &fakeService{adminCancel: func(_ context.Context, actualID, adminID uuid.UUID) error {
+ 		if actualID != exchangeID {
+ 			t.Fatalf("CancelByAdmin() exchange ID = %s, want %s", actualID, exchangeID)
+ 		}
++		if adminID == uuid.Nil {
++			t.Fatal("CancelByAdmin() admin ID is empty")
++		}
+ 		return nil
+ 	}}
+ 
+@@ -50,7 +54,7 @@ func TestAdminCancelExchangeErrorStatuses(t *testing.T) {
+ 		t.Run(test.name, func(t *testing.T) {
+ 			t.Parallel()
+ 
+-			service := &fakeService{adminCancel: func(context.Context, uuid.UUID) error {
++			service := &fakeService{adminCancel: func(context.Context, uuid.UUID, uuid.UUID) error {
+ 				return test.serviceErr
+ 			}}
+ 			response := performAdminRequest(service, "/exchanges/"+test.pathID+"/cancel")
+@@ -66,6 +70,7 @@ func performAdminRequest(service Service, path string) *httptest.ResponseRecorde
+ 	New(service).RegisterAdminRoutes(router)
+ 
+ 	request := httptest.NewRequest(http.MethodPost, path, nil)
++	request = request.WithContext(authcontext.WithUserID(request.Context(), uuid.New()))
+ 	response := httptest.NewRecorder()
+ 	router.ServeHTTP(response, request)
+ 	return response
+diff --git a/internal/exchange/handler/handler.go b/internal/exchange/handler/handler.go
+index d7d52b5..6b7fb16 100644
+--- a/internal/exchange/handler/handler.go
++++ b/internal/exchange/handler/handler.go
+@@ -23,7 +23,7 @@ type Service interface {
+ 	GetForUser(context.Context, uuid.UUID, uuid.UUID) (exchangemodel.Details, error)
+ 	ConfirmParticipation(context.Context, uuid.UUID, uuid.UUID) error
+ 	DeclineParticipation(context.Context, uuid.UUID, uuid.UUID) error
+-	CancelByAdmin(context.Context, uuid.UUID) error
++	CancelByAdmin(context.Context, uuid.UUID, uuid.UUID) error
+ 	CompleteParticipation(context.Context, uuid.UUID, uuid.UUID) error
+ 	PostMessage(context.Context, uuid.UUID, uuid.UUID, string) (exchangemodel.Message, error)
+ 	ListMessages(context.Context, uuid.UUID, uuid.UUID) ([]exchangemodel.Message, error)
+@@ -74,8 +74,12 @@ func (h *Handler) cancelByAdmin(w http.ResponseWriter, r *http.Request) {
+ 		writeError(w, http.StatusBadRequest, "invalid exchange id")
+ 		return
+ 	}
++	adminID, ok := currentUserID(w, r)
++	if !ok {
++		return
++	}
+ 
+-	if err := h.service.CancelByAdmin(r.Context(), exchangeID); err != nil {
++	if err := h.service.CancelByAdmin(r.Context(), exchangeID, adminID); err != nil {
+ 		handleServiceError(w, err)
+ 		return
+ 	}
+diff --git a/internal/exchange/handler/handler_test.go b/internal/exchange/handler/handler_test.go
+index 5e75534..a861622 100644
+--- a/internal/exchange/handler/handler_test.go
++++ b/internal/exchange/handler/handler_test.go
+@@ -559,7 +559,7 @@ type fakeService struct {
+ 	postMessage  func(context.Context, uuid.UUID, uuid.UUID, string) (exchangemodel.Message, error)
+ 	listMessages func(context.Context, uuid.UUID, uuid.UUID) ([]exchangemodel.Message, error)
+ 	markRead     func(context.Context, uuid.UUID, uuid.UUID, uuid.UUID) error
+-	adminCancel  func(context.Context, uuid.UUID) error
++	adminCancel  func(context.Context, uuid.UUID, uuid.UUID) error
+ }
+ 
+ func (f *fakeService) MarkThreadRead(
+@@ -634,11 +634,11 @@ func (f *fakeService) DeclineParticipation(
+ 	return f.decline(ctx, exchangeID, userID)
+ }
+ 
+-func (f *fakeService) CancelByAdmin(ctx context.Context, exchangeID uuid.UUID) error {
++func (f *fakeService) CancelByAdmin(ctx context.Context, exchangeID, adminID uuid.UUID) error {
+ 	if f.adminCancel == nil {
+ 		return nil
+ 	}
+-	return f.adminCancel(ctx, exchangeID)
++	return f.adminCancel(ctx, exchangeID, adminID)
+ }
+ 
+ func (f *fakeService) CompleteParticipation(
+diff --git a/internal/exchange/repository/admin.go b/internal/exchange/repository/admin.go
+index 5480a40..01eeb0d 100644
+--- a/internal/exchange/repository/admin.go
++++ b/internal/exchange/repository/admin.go
+@@ -2,6 +2,7 @@ package repository
+ 
+ import (
+ 	"context"
++	"encoding/json"
+ 	"errors"
+ 	"fmt"
+ 
+@@ -18,6 +19,7 @@ import (
+ func (r *Repository) CancelByAdmin(
+ 	ctx context.Context,
+ 	exchangeID uuid.UUID,
++	adminID uuid.UUID,
+ ) ([]exchangemodel.Node, string, error) {
+ 	var (
+ 		recoveryNodes []exchangemodel.Node
+@@ -87,6 +89,20 @@ func (r *Repository) CancelByAdmin(
+ 			return fmt.Errorf("cancel exchange by admin: %w", err)
+ 		}
+ 
++		metadata, err := json.Marshal(map[string]string{"previous_status": string(exchange.Status)})
++		if err != nil {
++			return fmt.Errorf("encode admin cancellation audit: %w", err)
++		}
++		if _, err := queries.CreateAdminAuditLog(ctx, db.CreateAdminAuditLogParams{
++			AdminID:    pgUUID(adminID),
++			Action:     db.AdminAuditActionExchangeCancelled,
++			TargetType: db.AdminAuditTargetExchange,
++			TargetID:   pgUUID(exchangeID),
++			Metadata:   metadata,
++		}); err != nil {
++			return fmt.Errorf("record admin cancellation audit: %w", err)
++		}
++
+ 		return nil
+ 	})
+ 	if err != nil {
+diff --git a/internal/exchange/repository/admin_test.go b/internal/exchange/repository/admin_test.go
+index a648ce8..f4971c8 100644
+--- a/internal/exchange/repository/admin_test.go
++++ b/internal/exchange/repository/admin_test.go
+@@ -25,7 +25,8 @@ func TestAdminCancelProposedExchange(t *testing.T) {
+ 	transactions := &fakeTransactionManager{queries: queries}
+ 	repository := newRepository(&fakeNeighborQueries{}, transactions)
+ 
+-	nodes, signature, err := repository.CancelByAdmin(context.Background(), uuid.New())
++	adminID := uuid.New()
++	nodes, signature, err := repository.CancelByAdmin(context.Background(), uuid.New(), adminID)
+ 	if err != nil {
+ 		t.Fatalf("CancelByAdmin() error = %v", err)
+ 	}
+@@ -49,6 +50,9 @@ func TestAdminCancelProposedExchange(t *testing.T) {
+ 	if !transactions.committed {
+ 		t.Fatal("admin cancellation transaction was not committed")
+ 	}
++	if len(queries.adminAudit) != 1 || uuid.UUID(queries.adminAudit[0].AdminID.Bytes) != adminID {
++		t.Fatalf("admin audit = %+v, want one entry by %s", queries.adminAudit, adminID)
++	}
+ }
+ 
+ func TestAdminCancelConfirmedExchangeReleasesItems(t *testing.T) {
+@@ -64,7 +68,7 @@ func TestAdminCancelConfirmedExchangeReleasesItems(t *testing.T) {
+ 	transactions := &fakeTransactionManager{queries: queries}
+ 	repository := newRepository(&fakeNeighborQueries{}, transactions)
+ 
+-	nodes, _, err := repository.CancelByAdmin(context.Background(), uuid.New())
++	nodes, _, err := repository.CancelByAdmin(context.Background(), uuid.New(), uuid.New())
+ 	if err != nil {
+ 		t.Fatalf("CancelByAdmin() error = %v", err)
+ 	}
+@@ -129,7 +133,7 @@ func TestAdminCancelExchangeErrors(t *testing.T) {
+ 			transactions := &fakeTransactionManager{queries: queries}
+ 			repository := newRepository(&fakeNeighborQueries{}, transactions)
+ 
+-			_, _, err := repository.CancelByAdmin(context.Background(), uuid.New())
++			_, _, err := repository.CancelByAdmin(context.Background(), uuid.New(), uuid.New())
+ 			if !errors.Is(err, test.want) {
+ 				t.Fatalf("CancelByAdmin() error = %v, want %v", err, test.want)
+ 			}
+diff --git a/internal/exchange/repository/repository_test.go b/internal/exchange/repository/repository_test.go
+index d048a46..e833374 100644
+--- a/internal/exchange/repository/repository_test.go
++++ b/internal/exchange/repository/repository_test.go
+@@ -341,6 +341,16 @@ type fakeExchangeWriteQueries struct {
+ 	promoteErr                   error
+ 	pickupCleared                bool
+ 	clearPickupErr               error
++	adminAudit                   []db.CreateAdminAuditLogParams
++	adminAuditErr                error
++}
++
++func (f *fakeExchangeWriteQueries) CreateAdminAuditLog(
++	_ context.Context,
++	params db.CreateAdminAuditLogParams,
++) (db.AdminAuditLog, error) {
++	f.adminAudit = append(f.adminAudit, params)
++	return db.AdminAuditLog{}, f.adminAuditErr
+ }
+ 
+ func (f *fakeExchangeWriteQueries) LockItemPickup(context.Context, pgtype.UUID) error {
+diff --git a/internal/exchange/repository/transaction.go b/internal/exchange/repository/transaction.go
+index f2ca590..4cbceff 100644
+--- a/internal/exchange/repository/transaction.go
++++ b/internal/exchange/repository/transaction.go
+@@ -48,6 +48,7 @@ type exchangeWriteQueries interface {
+ 	ClearExchangeItemsPickupPoint(context.Context, pgtype.UUID) error
+ 	CompleteExchange(context.Context, pgtype.UUID) error
+ 	IncrementExchangeParticipantsDealsCompleted(context.Context, pgtype.UUID) (int64, error)
++	CreateAdminAuditLog(context.Context, db.CreateAdminAuditLogParams) (db.AdminAuditLog, error)
+ }
+ 
+ type transactionManager interface {
+diff --git a/internal/exchange/service/admin_test.go b/internal/exchange/service/admin_test.go
+index 3ebcb0d..719995f 100644
+--- a/internal/exchange/service/admin_test.go
++++ b/internal/exchange/service/admin_test.go
+@@ -23,7 +23,7 @@ func TestCancelByAdminRecoversWithoutRecreatingCancelledCycle(t *testing.T) {
+ 	}
+ 	exchangeID := uuid.New()
+ 
+-	if err := New(repository).CancelByAdmin(context.Background(), exchangeID); err != nil {
++	if err := New(repository).CancelByAdmin(context.Background(), exchangeID, uuid.New()); err != nil {
+ 		t.Fatalf("CancelByAdmin() error = %v", err)
+ 	}
+ 	if repository.adminCancel.exchangeID != exchangeID {
+@@ -52,7 +52,7 @@ func TestCancelByAdminRecoversWithAlternativeCycle(t *testing.T) {
+ 		},
+ 	}
+ 
+-	if err := New(repository).CancelByAdmin(context.Background(), uuid.New()); err != nil {
++	if err := New(repository).CancelByAdmin(context.Background(), uuid.New(), uuid.New()); err != nil {
+ 		t.Fatalf("CancelByAdmin() error = %v", err)
+ 	}
+ 	if repository.saveCalls != 1 {
+@@ -66,7 +66,7 @@ func TestCancelByAdminWrapsRepositoryError(t *testing.T) {
+ 	databaseError := errors.New("database unavailable")
+ 	repository := &fakeRepository{adminCancel: fakeAdminCancellation{err: databaseError}}
+ 
+-	err := New(repository).CancelByAdmin(context.Background(), uuid.New())
++	err := New(repository).CancelByAdmin(context.Background(), uuid.New(), uuid.New())
+ 	if !errors.Is(err, databaseError) {
+ 		t.Fatalf("CancelByAdmin() error = %v, want wrapped %v", err, databaseError)
+ 	}
+diff --git a/internal/exchange/service/service.go b/internal/exchange/service/service.go
+index 4391cde..229783b 100644
+--- a/internal/exchange/service/service.go
++++ b/internal/exchange/service/service.go
+@@ -39,7 +39,7 @@ type Repository interface {
+ 	GetByID(context.Context, uuid.UUID, uuid.UUID) (exchangemodel.Details, error)
+ 	ConfirmParticipation(context.Context, uuid.UUID, uuid.UUID) error
+ 	DeclineParticipation(context.Context, uuid.UUID, uuid.UUID) ([]exchangemodel.Node, string, error)
+-	CancelByAdmin(context.Context, uuid.UUID) ([]exchangemodel.Node, string, error)
++	CancelByAdmin(context.Context, uuid.UUID, uuid.UUID) ([]exchangemodel.Node, string, error)
+ 	CompleteParticipation(context.Context, uuid.UUID, uuid.UUID) error
+ 	RecordItemPickup(context.Context, uuid.UUID, uuid.UUID, uuid.UUID) error
+ 	ExchangeAccess(context.Context, uuid.UUID, uuid.UUID) (string, bool, error)
+@@ -293,8 +293,8 @@ func (s *Service) DeclineParticipation(
+ // CancelByAdmin принудительно закрывает активный обмен. В отличие от отказа
+ // участника, административная отмена не помечает никого виновным и не меняет
+ // пользовательскую статистику. Освободившиеся объявления сразу возвращаются в поиск.
+-func (s *Service) CancelByAdmin(ctx context.Context, exchangeID uuid.UUID) error {
+-	recoveryNodes, cancelledSignature, err := s.repository.CancelByAdmin(ctx, exchangeID)
++func (s *Service) CancelByAdmin(ctx context.Context, exchangeID, adminID uuid.UUID) error {
++	recoveryNodes, cancelledSignature, err := s.repository.CancelByAdmin(ctx, exchangeID, adminID)
+ 	if err != nil {
+ 		return fmt.Errorf("cancel exchange by admin: %w", err)
+ 	}
+diff --git a/internal/exchange/service/service_test.go b/internal/exchange/service/service_test.go
+index b244443..54f5cbe 100644
+--- a/internal/exchange/service/service_test.go
++++ b/internal/exchange/service/service_test.go
+@@ -1190,8 +1190,10 @@ func (f *fakeRepository) DeclineParticipation(
+ func (f *fakeRepository) CancelByAdmin(
+ 	_ context.Context,
+ 	exchangeID uuid.UUID,
++	adminID uuid.UUID,
+ ) ([]exchangemodel.Node, string, error) {
+ 	f.adminCancel.exchangeID = exchangeID
++	f.adminCancel.adminID = adminID
+ 	return append([]exchangemodel.Node(nil), f.adminCancel.recovery...),
+ 		f.adminCancel.signature,
+ 		f.adminCancel.err
+@@ -1199,6 +1201,7 @@ func (f *fakeRepository) CancelByAdmin(
+ 
+ type fakeAdminCancellation struct {
+ 	exchangeID uuid.UUID
++	adminID    uuid.UUID
+ 	recovery   []exchangemodel.Node
+ 	signature  string
+ 	err        error
+diff --git a/internal/pickuppoint/handler/handler_test.go b/internal/pickuppoint/handler/handler_test.go
+index 1a6cf8d..eb995ca 100644
+--- a/internal/pickuppoint/handler/handler_test.go
++++ b/internal/pickuppoint/handler/handler_test.go
+@@ -205,6 +205,10 @@ type fakeAdminChecker struct{ admin bool }
+ 
+ func (f fakeAdminChecker) IsAdmin(context.Context, uuid.UUID) (bool, error) { return f.admin, nil }
+ 
++func (f fakeAdminChecker) CanAuthenticate(context.Context, uuid.UUID) (bool, error) {
++	return true, nil
++}
++
+ func TestPickupPointRoutesRequireAdmin(t *testing.T) {
+ 	t.Parallel()
+ 
+@@ -231,8 +235,9 @@ func TestPickupPointRoutesRequireAdmin(t *testing.T) {
+ 		t.Run(test.name, func(t *testing.T) {
+ 			serviceCalled = false
+ 			router := chi.NewRouter()
+-			authenticator := authmiddleware.New(fakeTokenParser{userID: userID})
+-			authorizer := authmiddleware.NewAdminAuthorizer(fakeAdminChecker{admin: test.admin})
++			checker := fakeAdminChecker{admin: test.admin}
++			authenticator := authmiddleware.New(fakeTokenParser{userID: userID}, checker)
++			authorizer := authmiddleware.NewAdminAuthorizer(checker)
+ 			router.Route("/admin", func(admin chi.Router) {
+ 				admin.Use(authenticator.RequireAuthentication)
+ 				admin.Use(authorizer.RequireAdmin)
+diff --git a/internal/report/handler/admin.go b/internal/report/handler/admin.go
+index 7b7dadf..3ed80ca 100644
+--- a/internal/report/handler/admin.go
++++ b/internal/report/handler/admin.go
+@@ -25,6 +25,7 @@ type AdminService interface {
+ 	ListMessages(
+ 		context.Context,
+ 		uuid.UUID,
++		uuid.UUID,
+ 	) (reportmodel.AdminReport, []exchangemodel.Message, error)
+ }
+ 
+@@ -124,8 +125,12 @@ func (h *AdminHandler) listMessages(w http.ResponseWriter, r *http.Request) {
+ 	if !ok {
+ 		return
+ 	}
++	adminID, ok := adminIDFromRequest(w, r)
++	if !ok {
++		return
++	}
+ 
+-	report, messages, err := h.service.ListMessages(r.Context(), reportID)
++	report, messages, err := h.service.ListMessages(r.Context(), reportID, adminID)
+ 	if err != nil {
+ 		handleAdminServiceError(w, err)
+ 		return
+diff --git a/internal/report/handler/admin_test.go b/internal/report/handler/admin_test.go
+index a2097c8..cfe4c78 100644
+--- a/internal/report/handler/admin_test.go
++++ b/internal/report/handler/admin_test.go
+@@ -55,9 +55,11 @@ func (f *fakeAdminReadService) Get(
+ func (f *fakeAdminReadService) ListMessages(
+ 	_ context.Context,
+ 	reportID uuid.UUID,
++	adminID uuid.UUID,
+ ) (reportmodel.AdminReport, []exchangemodel.Message, error) {
+ 	f.called = true
+ 	f.gotReportID = reportID
++	f.gotAdminID = adminID
+ 	return f.report, f.messages, f.err
+ }
+ 
+@@ -171,7 +173,7 @@ func TestAdminReportDetailAndMessages(t *testing.T) {
+ 	thread := httptest.NewRecorder()
+ 	adminReportRouter(service).ServeHTTP(
+ 		thread,
+-		httptest.NewRequest(http.MethodGet, "/reports/"+reportID.String()+"/messages", nil),
++		adminRequest(http.MethodGet, "/reports/"+reportID.String()+"/messages", "", uuid.New()),
+ 	)
+ 	if thread.Code != http.StatusOK {
+ 		t.Fatalf("messages status = %d; body = %s", thread.Code, thread.Body.String())
+@@ -309,6 +311,10 @@ func (f reportTokenParser) Parse(string) (uuid.UUID, error) { return f.userID, n
+ 
+ type reportAdminChecker struct{ admin bool }
+ 
++func (f reportAdminChecker) CanAuthenticate(context.Context, uuid.UUID) (bool, error) {
++	return true, nil
++}
++
+ func (f reportAdminChecker) IsAdmin(context.Context, uuid.UUID) (bool, error) { return f.admin, nil }
+ 
+ func TestAdminReportRoutesRequireAdministrator(t *testing.T) {
+@@ -330,8 +336,9 @@ func TestAdminReportRoutesRequireAdministrator(t *testing.T) {
+ 		t.Run(test.name, func(t *testing.T) {
+ 			t.Parallel()
+ 			service := &fakeAdminReadService{page: reportmodel.AdminPage{Reports: []reportmodel.AdminReport{}}}
+-			authenticator := authmiddleware.New(reportTokenParser{userID: uuid.New()})
+-			authorizer := authmiddleware.NewAdminAuthorizer(reportAdminChecker{admin: test.admin})
++			checker := reportAdminChecker{admin: test.admin}
++			authenticator := authmiddleware.New(reportTokenParser{userID: uuid.New()}, checker)
++			authorizer := authmiddleware.NewAdminAuthorizer(checker)
+ 			router := chi.NewRouter()
+ 			router.Route("/admin", func(admin chi.Router) {
+ 				admin.Use(authenticator.RequireAuthentication)
+diff --git a/internal/report/handler/integration_test.go b/internal/report/handler/integration_test.go
+index bc5d4b3..30ea8e9 100644
+--- a/internal/report/handler/integration_test.go
++++ b/internal/report/handler/integration_test.go
+@@ -45,6 +45,9 @@ func TestReportsIntegration(t *testing.T) {
+ 
+ 	t.Cleanup(func() {
+ 		cleanup := context.Background()
++		if _, err := pool.Exec(cleanup, "DELETE FROM admin_audit_log WHERE admin_id = ANY($1)", users); err != nil {
++			t.Errorf("cleanup admin audit: %v", err)
++		}
+ 		if _, err := pool.Exec(cleanup, "DELETE FROM chains WHERE id = $1", chainID); err != nil {
+ 			t.Errorf("cleanup chains: %v", err)
+ 		}
+@@ -247,9 +250,11 @@ func TestReportsIntegration(t *testing.T) {
+ 	}
+ 
+ 	thread := httptest.NewRecorder()
++	threadRequest := httptest.NewRequest(http.MethodGet, "/reports/"+created.ID+"/messages", nil)
++	threadRequest = threadRequest.WithContext(authcontext.WithUserID(threadRequest.Context(), users[0]))
+ 	adminRouter.ServeHTTP(
+ 		thread,
+-		httptest.NewRequest(http.MethodGet, "/reports/"+created.ID+"/messages", nil),
++		threadRequest,
+ 	)
+ 	if thread.Code != http.StatusOK {
+ 		t.Fatalf("admin thread: status = %d, want 200 (body %s)", thread.Code, thread.Body.String())
+@@ -286,8 +291,8 @@ func TestReportsIntegration(t *testing.T) {
+ 	}
+ 	close(start)
+ 	firstCode, secondCode := <-result, <-result
+-	if !((firstCode == http.StatusOK && secondCode == http.StatusConflict) ||
+-		(firstCode == http.StatusConflict && secondCode == http.StatusOK)) {
++	if (firstCode != http.StatusOK || secondCode != http.StatusConflict) &&
++		(firstCode != http.StatusConflict || secondCode != http.StatusOK) {
+ 		t.Fatalf("concurrent assignments = %d/%d, want 200/409", firstCode, secondCode)
+ 	}
+ 
+diff --git a/internal/report/repository/repository.go b/internal/report/repository/repository.go
+index fa514ce..930e01d 100644
+--- a/internal/report/repository/repository.go
++++ b/internal/report/repository/repository.go
+@@ -171,7 +171,7 @@ func (r *Repository) DecideForAdmin(
+ 	comment string,
+ ) error {
+ 	affected, err := r.queries.DecideReportForAdmin(ctx, db.DecideReportForAdminParams{
+-		Decision:          db.ReportStatus(decision),
++		Decision:          decision,
+ 		ResolutionComment: comment,
+ 		ReportID:          pgUUID(reportID),
+ 		AdminID:           pgUUID(adminID),
+@@ -200,6 +200,24 @@ func (r *Repository) DecideForAdmin(
+ 	return errors.New("report decision was not changed")
+ }
+ 
++func (r *Repository) RecordMessagesViewed(
++	ctx context.Context,
++	reportID uuid.UUID,
++	adminID uuid.UUID,
++) error {
++	_, err := r.queries.CreateAdminAuditLog(ctx, db.CreateAdminAuditLogParams{
++		AdminID:    pgUUID(adminID),
++		Action:     db.AdminAuditActionReportMessagesViewed,
++		TargetType: db.AdminAuditTargetReport,
++		TargetID:   pgUUID(reportID),
++		Metadata:   []byte(`{}`),
++	})
++	if err != nil {
++		return fmt.Errorf("record report messages view: %w", err)
++	}
++	return nil
++}
++
+ type reportProcessingState struct {
+ 	status     string
+ 	assigneeID *uuid.UUID
+diff --git a/internal/report/service/admin.go b/internal/report/service/admin.go
+index b31d7bd..a958b73 100644
+--- a/internal/report/service/admin.go
++++ b/internal/report/service/admin.go
+@@ -26,6 +26,7 @@ type AdminRepository interface {
+ 	GetForAdmin(context.Context, uuid.UUID) (reportmodel.AdminReport, error)
+ 	AssignForAdmin(context.Context, uuid.UUID, uuid.UUID) error
+ 	DecideForAdmin(context.Context, uuid.UUID, uuid.UUID, string, string) error
++	RecordMessagesViewed(context.Context, uuid.UUID, uuid.UUID) error
+ }
+ 
+ // MessageRepository нужен только для чтения треда. AdminService намеренно не получает
+@@ -174,6 +175,7 @@ func (s *AdminService) Decide(
+ func (s *AdminService) ListMessages(
+ 	ctx context.Context,
+ 	reportID uuid.UUID,
++	adminID uuid.UUID,
+ ) (reportmodel.AdminReport, []exchangemodel.Message, error) {
+ 	report, err := s.Get(ctx, reportID)
+ 	if err != nil {
+@@ -187,6 +189,9 @@ func (s *AdminService) ListMessages(
+ 	if messages == nil {
+ 		messages = []exchangemodel.Message{}
+ 	}
++	if err := s.reports.RecordMessagesViewed(ctx, reportID, adminID); err != nil {
++		return reportmodel.AdminReport{}, nil, fmt.Errorf("record report messages view: %w", err)
++	}
+ 
+ 	return report, messages, nil
+ }
+diff --git a/internal/report/service/admin_test.go b/internal/report/service/admin_test.go
+index 49029c1..1a5d05b 100644
+--- a/internal/report/service/admin_test.go
++++ b/internal/report/service/admin_test.go
+@@ -25,6 +25,18 @@ type fakeAdminRepository struct {
+ 	gotAdminID  uuid.UUID
+ 	gotDecision string
+ 	gotComment  string
++	auditErr    error
++	auditedID   uuid.UUID
++}
++
++func (f *fakeAdminRepository) RecordMessagesViewed(
++	_ context.Context,
++	reportID uuid.UUID,
++	adminID uuid.UUID,
++) error {
++	f.auditedID = reportID
++	f.gotAdminID = adminID
++	return f.auditErr
+ }
+ 
+ func (f *fakeAdminRepository) ListForAdmin(
+@@ -173,6 +185,7 @@ func TestAdminListMessagesUsesExchangeFromReport(t *testing.T) {
+ 
+ 	reportID := uuid.New()
+ 	exchangeID := uuid.New()
++	adminID := uuid.New()
+ 	repository := &fakeAdminRepository{report: reportmodel.AdminReport{
+ 		ID:       reportID,
+ 		Exchange: reportmodel.ReportExchange{ID: exchangeID},
+@@ -184,6 +197,7 @@ func TestAdminListMessagesUsesExchangeFromReport(t *testing.T) {
+ 	report, messages, err := NewAdmin(repository, messagesRepository).ListMessages(
+ 		context.Background(),
+ 		reportID,
++		adminID,
+ 	)
+ 	if err != nil {
+ 		t.Fatalf("ListMessages() = %v, want no error", err)
+@@ -194,6 +208,9 @@ func TestAdminListMessagesUsesExchangeFromReport(t *testing.T) {
+ 	if messagesRepository.gotExchangeID != exchangeID || len(messages) != 1 {
+ 		t.Fatalf("exchange id = %s, messages = %d", messagesRepository.gotExchangeID, len(messages))
+ 	}
++	if repository.auditedID != reportID || repository.gotAdminID != adminID {
++		t.Fatalf("audit report/admin = %s/%s", repository.auditedID, repository.gotAdminID)
++	}
+ }
+ 
+ func TestAdminGetRejectsEmptyID(t *testing.T) {
+diff --git a/internal/user/model/user.go b/internal/user/model/user.go
+index e49a695..3a68f99 100644
+--- a/internal/user/model/user.go
++++ b/internal/user/model/user.go
+@@ -16,6 +16,9 @@ type User struct {
+ 	DealsBroken    int32
+ 	Rating         *float64
+ 	IsAdmin        bool
++	IsBlocked      bool
++	BlockedAt      *time.Time
++	BlockedBy      *uuid.UUID
+ 	CreatedAt      time.Time
+ 	UpdatedAt      time.Time
+ }
+diff --git a/internal/user/repository/repository.go b/internal/user/repository/repository.go
+index 041cd9a..e76e7b5 100644
+--- a/internal/user/repository/repository.go
++++ b/internal/user/repository/repository.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"errors"
+ 	"fmt"
++	"time"
+ 
+ 	"github.com/google/uuid"
+ 	"github.com/jackc/pgx/v5"
+@@ -68,6 +69,15 @@ func (r *Repository) IsAdmin(ctx context.Context, id uuid.UUID) (bool, error) {
+ 	return isAdmin, nil
+ }
+ 
++func (r *Repository) CanAuthenticate(ctx context.Context, id uuid.UUID) (bool, error) {
++	allowed, err := r.queries.CanUserAuthenticate(ctx, pgUUID(id))
++	if err != nil {
++		return false, fmt.Errorf("check user authentication access: %w", err)
++	}
++
++	return allowed, nil
++}
++
+ func (r *Repository) Update(ctx context.Context, id uuid.UUID, changes usermodel.Changes) (usermodel.User, error) {
+ 	updated, err := r.queries.UpdateUserProfile(ctx, db.UpdateUserProfileParams{
+ 		Nickname:    optionalText(changes.Nickname),
+@@ -162,6 +172,18 @@ func toModel(user db.User) (usermodel.User, error) {
+ 		}
+ 	}
+ 
++	var blockedAt *time.Time
++	if user.BlockedAt.Valid {
++		value := user.BlockedAt.Time
++		blockedAt = &value
++	}
++
++	var blockedBy *uuid.UUID
++	if user.BlockedBy.Valid {
++		value := uuid.UUID(user.BlockedBy.Bytes)
++		blockedBy = &value
++	}
++
+ 	return usermodel.User{
+ 		ID:             uuid.UUID(user.ID.Bytes),
+ 		Nickname:       user.Nickname,
+@@ -172,6 +194,9 @@ func toModel(user db.User) (usermodel.User, error) {
+ 		DealsBroken:    user.DealsBroken,
+ 		Rating:         rating,
+ 		IsAdmin:        user.IsAdmin,
++		IsBlocked:      user.IsBlocked,
++		BlockedAt:      blockedAt,
++		BlockedBy:      blockedBy,
+ 		CreatedAt:      user.CreatedAt.Time,
+ 		UpdatedAt:      user.UpdatedAt.Time,
+ 	}, nil
+diff --git a/internal/user/service/service.go b/internal/user/service/service.go
+index 62f0346..684986f 100644
+--- a/internal/user/service/service.go
++++ b/internal/user/service/service.go
+@@ -31,6 +31,7 @@ type Repository interface {
+ 	Create(context.Context, usermodel.NewUser) (usermodel.User, error)
+ 	GetByID(context.Context, uuid.UUID) (usermodel.User, error)
+ 	IsAdmin(context.Context, uuid.UUID) (bool, error)
++	CanAuthenticate(context.Context, uuid.UUID) (bool, error)
+ 	Update(context.Context, uuid.UUID, usermodel.Changes) (usermodel.User, error)
+ 	Block(context.Context, uuid.UUID, uuid.UUID) error
+ 	ListBlocked(context.Context, uuid.UUID) ([]usermodel.BlockedUser, error)
+@@ -111,6 +112,15 @@ func (s *Service) IsAdmin(ctx context.Context, id uuid.UUID) (bool, error) {
+ 	return isAdmin, nil
+ }
+ 
++func (s *Service) CanAuthenticate(ctx context.Context, id uuid.UUID) (bool, error) {
++	allowed, err := s.repository.CanAuthenticate(ctx, id)
++	if err != nil {
++		return false, fmt.Errorf("check authentication access: %w", err)
++	}
++
++	return allowed, nil
++}
++
+ func (s *Service) Update(ctx context.Context, id uuid.UUID, input UpdateInput) (usermodel.User, error) {
+ 	if input.Nickname == nil && input.PhotoURL == nil && input.Description == nil {
+ 		return usermodel.User{}, validationError("at least one field must be provided")
+diff --git a/internal/user/service/service_test.go b/internal/user/service/service_test.go
+index 307a5e4..efc8bf6 100644
+--- a/internal/user/service/service_test.go
++++ b/internal/user/service/service_test.go
+@@ -15,6 +15,7 @@ type fakeRepository struct {
+ 	create      func(context.Context, usermodel.NewUser) (usermodel.User, error)
+ 	get         func(context.Context, uuid.UUID) (usermodel.User, error)
+ 	isAdmin     func(context.Context, uuid.UUID) (bool, error)
++	canAuth     func(context.Context, uuid.UUID) (bool, error)
+ 	update      func(context.Context, uuid.UUID, usermodel.Changes) (usermodel.User, error)
+ 	block       func(context.Context, uuid.UUID, uuid.UUID) error
+ 	listBlocked func(context.Context, uuid.UUID) ([]usermodel.BlockedUser, error)
+@@ -36,6 +37,13 @@ func (f *fakeRepository) IsAdmin(ctx context.Context, id uuid.UUID) (bool, error
+ 	return f.isAdmin(ctx, id)
+ }
+ 
++func (f *fakeRepository) CanAuthenticate(ctx context.Context, id uuid.UUID) (bool, error) {
++	if f.canAuth == nil {
++		return true, nil
++	}
++	return f.canAuth(ctx, id)
++}
++
+ func (f *fakeRepository) Update(ctx context.Context, id uuid.UUID, changes usermodel.Changes) (usermodel.User, error) {
+ 	return f.update(ctx, id, changes)
+ }
+diff --git a/migrations/00016_admin_user_blocks_audit.sql b/migrations/00016_admin_user_blocks_audit.sql
+new file mode 100644
+index 0000000..33bcafb
+--- /dev/null
++++ b/migrations/00016_admin_user_blocks_audit.sql
+@@ -0,0 +1,55 @@
++-- +goose Up
++
++CREATE TYPE admin_audit_action AS ENUM (
++    'report_assigned',
++    'report_resolved',
++    'report_rejected',
++    'report_messages_viewed',
++    'user_blocked',
++    'user_unblocked',
++    'exchange_cancelled'
++);
++
++CREATE TYPE admin_audit_target AS ENUM ('report', 'user', 'exchange');
++
++ALTER TABLE users
++    ADD COLUMN is_blocked boolean NOT NULL DEFAULT false,
++    ADD COLUMN blocked_at timestamptz,
++    ADD COLUMN blocked_by uuid REFERENCES users(id) ON DELETE SET NULL,
++    ADD CONSTRAINT users_global_block_state_check CHECK (
++        (is_blocked AND blocked_at IS NOT NULL)
++        OR
++        (NOT is_blocked AND blocked_at IS NULL AND blocked_by IS NULL)
++    );
++
++-- target_id полиморфный: в зависимости от target_type это reports, users или chains.
++-- Поэтому внешний ключ на него намеренно не ставится.
++CREATE TABLE admin_audit_log (
++    id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
++    admin_id    uuid NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
++    action      admin_audit_action NOT NULL,
++    target_type admin_audit_target NOT NULL,
++    target_id   uuid NOT NULL,
++    metadata    jsonb NOT NULL DEFAULT '{}'::jsonb,
++    created_at  timestamptz NOT NULL DEFAULT now()
++);
++
++CREATE INDEX admin_audit_log_created_at_idx
++    ON admin_audit_log (created_at DESC, id DESC);
++CREATE INDEX admin_audit_log_admin_id_idx
++    ON admin_audit_log (admin_id, created_at DESC, id DESC);
++CREATE INDEX admin_audit_log_action_idx
++    ON admin_audit_log (action, created_at DESC, id DESC);
++
++-- +goose Down
++
++DROP TABLE admin_audit_log;
++
++ALTER TABLE users
++    DROP CONSTRAINT users_global_block_state_check,
++    DROP COLUMN blocked_by,
++    DROP COLUMN blocked_at,
++    DROP COLUMN is_blocked;
++
++DROP TYPE admin_audit_target;
++DROP TYPE admin_audit_action;
+diff --git a/queries/admin_audit.sql b/queries/admin_audit.sql
+new file mode 100644
+index 0000000..82ceb23
+--- /dev/null
++++ b/queries/admin_audit.sql
+@@ -0,0 +1,82 @@
++-- Блокировка и запись аудита выполняются одним SQL statement: либо сохранятся обе,
++-- либо не сохранится ничего. Самого себя администратор заблокировать не может.
++-- name: BlockUserForAdmin :one
++WITH changed AS (
++    UPDATE users AS account
++    SET
++        is_blocked = true,
++        blocked_at = now(),
++        blocked_by = sqlc.arg(admin_id)
++    WHERE account.id = sqlc.arg(user_id)
++      AND account.id <> sqlc.arg(admin_id)
++      AND NOT account.is_blocked
++    RETURNING account.id, account.nickname, account.is_blocked, account.blocked_at, account.blocked_by
++), logged AS (
++    INSERT INTO admin_audit_log (admin_id, action, target_type, target_id)
++    SELECT sqlc.arg(admin_id), 'user_blocked', 'user', changed.id
++    FROM changed
++    RETURNING target_id
++)
++SELECT changed.id, changed.nickname, changed.is_blocked, changed.blocked_at, changed.blocked_by
++FROM changed
++JOIN logged ON logged.target_id = changed.id;
++
++-- name: UnblockUserForAdmin :one
++WITH changed AS (
++    UPDATE users AS account
++    SET
++        is_blocked = false,
++        blocked_at = NULL,
++        blocked_by = NULL
++    WHERE account.id = sqlc.arg(user_id)
++      AND account.is_blocked
++    RETURNING account.id, account.nickname, account.is_blocked, account.blocked_at, account.blocked_by
++), logged AS (
++    INSERT INTO admin_audit_log (admin_id, action, target_type, target_id)
++    SELECT sqlc.arg(admin_id), 'user_unblocked', 'user', changed.id
++    FROM changed
++    RETURNING target_id
++)
++SELECT changed.id, changed.nickname, changed.is_blocked, changed.blocked_at, changed.blocked_by
++FROM changed
++JOIN logged ON logged.target_id = changed.id;
++
++-- Используется middleware на каждом защищённом запросе. Поэтому глобальная
++-- блокировка немедленно отзывает и уже выданный JWT.
++-- name: CanUserAuthenticate :one
++SELECT EXISTS (
++    SELECT 1
++    FROM users AS account
++    WHERE account.id = sqlc.arg(user_id)
++      AND NOT account.is_blocked
++);
++
++-- name: CreateAdminAuditLog :one
++INSERT INTO admin_audit_log (admin_id, action, target_type, target_id, metadata)
++VALUES (
++    sqlc.arg(admin_id),
++    sqlc.arg(action),
++    sqlc.arg(target_type),
++    sqlc.arg(target_id),
++    sqlc.arg(metadata)
++)
++RETURNING *;
++
++-- name: ListAdminAuditLog :many
++SELECT log.*
++FROM admin_audit_log AS log
++WHERE (sqlc.narg(admin_id)::uuid IS NULL OR log.admin_id = sqlc.narg(admin_id)::uuid)
++  AND (sqlc.arg(action)::text = '' OR log.action::text = sqlc.arg(action)::text)
++  AND (sqlc.narg(date_from)::timestamptz IS NULL OR log.created_at >= sqlc.narg(date_from)::timestamptz)
++  AND (sqlc.narg(date_to)::timestamptz IS NULL OR log.created_at <= sqlc.narg(date_to)::timestamptz)
++ORDER BY log.created_at DESC, log.id DESC
++LIMIT sqlc.arg(page_limit)
++OFFSET sqlc.arg(page_offset);
++
++-- name: CountAdminAuditLog :one
++SELECT count(*)
++FROM admin_audit_log AS log
++WHERE (sqlc.narg(admin_id)::uuid IS NULL OR log.admin_id = sqlc.narg(admin_id)::uuid)
++  AND (sqlc.arg(action)::text = '' OR log.action::text = sqlc.arg(action)::text)
++  AND (sqlc.narg(date_from)::timestamptz IS NULL OR log.created_at >= sqlc.narg(date_from)::timestamptz)
++  AND (sqlc.narg(date_to)::timestamptz IS NULL OR log.created_at <= sqlc.narg(date_to)::timestamptz);
+diff --git a/queries/reports.sql b/queries/reports.sql
+index e049ac8..c988179 100644
+--- a/queries/reports.sql
++++ b/queries/reports.sql
+@@ -120,29 +120,49 @@ WHERE report.id = sqlc.arg(report_id);
+ -- Назначение — один условный UPDATE. Два администратора могут нажать кнопку одновременно,
+ -- но строку изменит только один: после его UPDATE assignee_id уже не NULL.
+ -- name: AssignReportForAdmin :execrows
+-UPDATE reports
+-SET
+-    assignee_id = sqlc.arg(admin_id),
+-    assigned_at = now()
+-WHERE id = sqlc.arg(report_id)
+-  AND status = 'open'
+-  AND assignee_id IS NULL;
++WITH changed AS (
++    UPDATE reports AS report
++    SET
++        assignee_id = sqlc.arg(admin_id),
++        assigned_at = now()
++    WHERE report.id = sqlc.arg(report_id)
++      AND report.status = 'open'
++      AND report.assignee_id IS NULL
++    RETURNING report.id
++)
++INSERT INTO admin_audit_log (admin_id, action, target_type, target_id)
++SELECT sqlc.arg(admin_id), 'report_assigned', 'report', changed.id
++FROM changed;
+ 
+ -- Решение может принять только текущий исполнитель и только пока жалоба open.
+ -- status и время закрытия меняются одним атомарным запросом.
+ -- name: DecideReportForAdmin :execrows
+-UPDATE reports
+-SET
+-    status = sqlc.arg(decision),
+-    closed_at = now(),
+-    resolution_comment = sqlc.arg(resolution_comment)
+-WHERE id = sqlc.arg(report_id)
+-  AND status = 'open'
+-  AND assignee_id = sqlc.arg(admin_id);
++WITH changed AS (
++    UPDATE reports AS report
++    SET
++        status = sqlc.arg(decision),
++        closed_at = now(),
++        resolution_comment = sqlc.arg(resolution_comment)
++    WHERE report.id = sqlc.arg(report_id)
++      AND report.status = 'open'
++      AND report.assignee_id = sqlc.arg(admin_id)
++    RETURNING report.id
++)
++INSERT INTO admin_audit_log (admin_id, action, target_type, target_id, metadata)
++SELECT
++    sqlc.arg(admin_id),
++    CASE
++        WHEN sqlc.arg(decision)::text = 'resolved' THEN 'report_resolved'::admin_audit_action
++        ELSE 'report_rejected'::admin_audit_action
++    END,
++    'report',
++    changed.id,
++    jsonb_build_object('resolution_comment', sqlc.arg(resolution_comment)::text)
++FROM changed;
+ 
+ -- Вызывается только если условный UPDATE не изменил строку. Нужен, чтобы отличить 404
+ -- от конфликтов «уже назначена», «не назначена» и «уже закрыта».
+ -- name: GetReportProcessingState :one
+ SELECT status, assignee_id
+-FROM reports
+-WHERE id = sqlc.arg(report_id);
++FROM reports AS report
++WHERE report.id = sqlc.arg(report_id);

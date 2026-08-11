@@ -1,0 +1,151 @@
+From 657010ab9d6c030857a8d2ca2f0548d507e7d70a Mon Sep 17 00:00:00 2001
+From: Samir Shaidullin <srshaydullin@edu.hse.ru>
+Date: Wed, 5 Aug 2026 15:07:22 +0300
+Subject: [PATCH] feat(exchange): orchestrate search and persistence
+
+
+diff --git a/internal/exchange/service/service.go b/internal/exchange/service/service.go
+index 417e520..e937cb0 100644
+--- a/internal/exchange/service/service.go
++++ b/internal/exchange/service/service.go
+@@ -23,6 +23,11 @@ type Service struct {
+ 	repository Repository
+ }
+ 
++type SearchResult struct {
++	ExchangeID uuid.UUID
++	Found      bool
++}
++
+ func New(repository Repository) *Service {
+ 	return &Service{repository: repository}
+ }
+@@ -129,6 +134,32 @@ func (s *Service) SaveCycle(ctx context.Context, cycle []exchangemodel.Node) (uu
+ 	return id, nil
+ }
+ 
++// FindAndSave запускает полный сценарий: ищет обмен от нового объявления и,
++// если находит, сохраняет его. Отсутствие обмена не считается ошибкой.
++func (s *Service) FindAndSave(
++	ctx context.Context,
++	start exchangemodel.Node,
++) (SearchResult, error) {
++	cycle, err := s.FindCycle(ctx, start)
++	if err != nil {
++		return SearchResult{}, fmt.Errorf("search exchange: %w", err)
++	}
++
++	if cycle == nil {
++		return SearchResult{}, nil
++	}
++
++	exchangeID, err := s.SaveCycle(ctx, cycle)
++	if err != nil {
++		return SearchResult{}, fmt.Errorf("persist found exchange: %w", err)
++	}
++
++	return SearchResult{
++		ExchangeID: exchangeID,
++		Found:      true,
++	}, nil
++}
++
+ func validateCycle(cycle []exchangemodel.Node) error {
+ 	if len(cycle) < 2 || len(cycle) > maxParticipants {
+ 		return fmt.Errorf("%w: participant count must be between 2 and %d", ErrInvalidCycle, maxParticipants)
+diff --git a/internal/exchange/service/service_test.go b/internal/exchange/service/service_test.go
+index 80a2345..232fb31 100644
+--- a/internal/exchange/service/service_test.go
++++ b/internal/exchange/service/service_test.go
+@@ -291,6 +291,91 @@ func TestSaveCycleRepositoryError(t *testing.T) {
+ 	}
+ }
+ 
++func TestFindAndSave(t *testing.T) {
++	t.Parallel()
++
++	nodes := makeNodes(3)
++	exchangeID := uuid.MustParse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
++	repository := &fakeRepository{
++		neighbors:       cycleGraph(nodes),
++		savedExchangeID: exchangeID,
++	}
++
++	result, err := New(repository).FindAndSave(context.Background(), nodes[0])
++	if err != nil {
++		t.Fatalf("FindAndSave() error = %v", err)
++	}
++
++	if !result.Found {
++		t.Fatal("FindAndSave() Found = false, want true")
++	}
++
++	if result.ExchangeID != exchangeID {
++		t.Fatalf("FindAndSave() ID = %s, want %s", result.ExchangeID, exchangeID)
++	}
++
++	if repository.saveCalls != 1 {
++		t.Fatalf("SaveExchange() calls = %d, want 1", repository.saveCalls)
++	}
++}
++
++func TestFindAndSaveWithoutCycle(t *testing.T) {
++	t.Parallel()
++
++	start := testNode(1)
++	repository := &fakeRepository{neighbors: map[uuid.UUID][]exchangemodel.Node{
++		start.ItemID: {},
++	}}
++
++	result, err := New(repository).FindAndSave(context.Background(), start)
++	if err != nil {
++		t.Fatalf("FindAndSave() error = %v", err)
++	}
++
++	if result.Found || result.ExchangeID != uuid.Nil {
++		t.Fatalf("FindAndSave() = %+v, want empty result", result)
++	}
++
++	if repository.saveCalls != 0 {
++		t.Fatalf("SaveExchange() calls = %d, want 0", repository.saveCalls)
++	}
++}
++
++func TestFindAndSaveSearchError(t *testing.T) {
++	t.Parallel()
++
++	databaseError := errors.New("search failed")
++	start := testNode(1)
++	repository := &fakeRepository{errors: map[uuid.UUID]error{
++		start.ItemID: databaseError,
++	}}
++
++	_, err := New(repository).FindAndSave(context.Background(), start)
++	if !errors.Is(err, databaseError) {
++		t.Fatalf("FindAndSave() error = %v, want wrapped %v", err, databaseError)
++	}
++
++	if repository.saveCalls != 0 {
++		t.Fatalf("SaveExchange() calls = %d, want 0", repository.saveCalls)
++	}
++}
++
++func TestFindAndSaveSaveError(t *testing.T) {
++	t.Parallel()
++
++	databaseError := errors.New("save failed")
++	nodes := makeNodes(2)
++	repository := &fakeRepository{
++		neighbors: cycleGraph(nodes),
++		saveErr:   databaseError,
++	}
++
++	_, err := New(repository).FindAndSave(context.Background(), nodes[0])
++	if !errors.Is(err, databaseError) {
++		t.Fatalf("FindAndSave() error = %v, want wrapped %v", err, databaseError)
++	}
++}
++
+ type fakeRepository struct {
+ 	neighbors       map[uuid.UUID][]exchangemodel.Node
+ 	errors          map[uuid.UUID]error

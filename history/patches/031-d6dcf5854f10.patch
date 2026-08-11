@@ -1,0 +1,1236 @@
+From d6dcf5854f10ab6dc67b264b98af432794bd55db Mon Sep 17 00:00:00 2001
+From: tresfour707 <businessqq34@outlook.com>
+Date: Sun, 9 Aug 2026 16:52:07 +0300
+Subject: [PATCH] docs(admin): document report review API
+
+
+diff --git a/docs/reports.md b/docs/reports.md
+index 7e8c3fb..b9d34df 100644
+--- a/docs/reports.md
++++ b/docs/reports.md
+@@ -10,11 +10,15 @@
+ 
+ ## API
+ 
+-Маршрут требует авторизацию через cookie `access_token`.
++Пользовательский маршрут требует авторизацию через cookie `access_token`. Маршруты
++`/admin/reports` дополнительно требуют `users.is_admin = true`.
+ 
+ | Метод и путь | Что делает | Успешный ответ |
+ |---|---|---|
+ | `POST /reports` | Принимает жалобу на сообщение | `201 Created` и жалоба |
++| `GET /admin/reports` | Очередь жалоб с фильтрами и пагинацией | `200 OK`, жалобы и `pagination` |
++| `GET /admin/reports/{id}` | Карточка одной жалобы | `200 OK` и детали жалобы |
++| `GET /admin/reports/{id}/messages` | Полный тред обмена по жалобе | `200 OK` и сообщения |
+ 
+ Запрос:
+ 
+@@ -95,15 +99,38 @@ ENUM — отдельная миграция, и она стоит того ро
+ своего обмена, собеседников выбирает алгоритм, а на каждое сообщение приходится не больше
+ одной жалобы от человека.
+ 
+-## Модерация
++## Очередь модерации
+ 
+-В этой итерации её нет. Колонки под неё в таблице уже стоят:
++Администратор получает жалобы от старых к новым через:
++
++```text
++GET /admin/reports?status=open&reason=abuse&assignee_id=<uuid>&limit=20&offset=0
++```
++
++Все параметры необязательны:
++
++- `status` — `open`, `resolved` или `rejected`;
++- `reason` — `spam`, `abuse` или `other`;
++- `assignee_id` — UUID назначенного администратора;
++- `limit` — от 1 до 100, по умолчанию 20;
++- `offset` — неотрицательное смещение, по умолчанию 0.
++
++Строка очереди и карточка содержат жалобщика, нарушителя (автора сообщения), конкретное
++сообщение, комментарий, причину, обмен, статус жалобы и назначенного администратора.
++`assignee` равен `null`, если жалобу ещё никто не взял.
++
++Карточка открывается по `GET /admin/reports/{id}`. Переписка читается только через
++`GET /admin/reports/{id}/messages`: service сначала находит жалобу, берёт связанный с ней
++`exchange_id` и затем возвращает весь тред. Передать произвольный id обмена в этот маршрут
++нельзя. Доступ read-only — отправлять сообщения от имени администратора эти ручки не умеют.
++
++Колонки жизненного цикла в таблице:
+ 
+ - `status` — `open`, `resolved` или `rejected`. Новая жалоба всегда `open`;
+ - `assignee_id` — кто разбирает, `NULL` пока никто не взял.
+ 
+-Ни одного эндпоинта, который их пишет, пока не существует, поэтому все жалобы лежат в
+-`open` без разбирающего. Разделение `resolved` и `rejected` заведено сразу: булев флаг
++Эндпоинта, который их пишет, пока не существует, поэтому все новые жалобы лежат в `open`
++без разбирающего. Разделение `resolved` и `rejected` заведено сразу: булев флаг
+ «закрыта» не отличил бы подтверждённое нарушение от необоснованной жалобы, а именно это
+ различие и составляет статистику. Частичный индекс `reports_open_idx` уже готов отдавать
+ очередь открытых жалоб от старых к новым.
+@@ -113,22 +140,22 @@ ENUM — отдельная миграция, и она стоит того ро
+ 
+ ## Границы MVP
+ 
+-Не реализованы: чтение и модерация жалоб, жалобы на объявления и на пользователей целиком,
+-уведомление о результате разбора, автоматические последствия (блокировка, скрытие
+-сообщения, пометка цепочки спорной). Жалоба на статус обмена не смотрит — пожаловаться
+-можно и в закрытом треде, потому что разбираться в сорванной сделке нужно чаще, чем в живой.
+-
+-Кнопки «Пожаловаться» во frontend пока нет: без чтения жалоб модератору всё равно нечего
+-открыть.
++Не реализованы: назначение жалобы администратору, принятие решения по жалобе, жалобы на
++объявления и пользователей целиком, уведомление о результате разбора, автоматические
++последствия (блокировка, скрытие сообщения, пометка цепочки спорной). Жалоба на статус
++обмена не смотрит — пожаловаться можно и в закрытом треде, потому что разбираться в
++сорванной сделке нужно чаще, чем в живой.
+ 
+ ## Основные файлы
+ 
+ | Файл | Назначение |
+ |---|---|
+ | `migrations/00012_reports.sql` | таблица, причины, статусы и индексы |
+-| `queries/reports.sql` | цель жалобы с проверкой участия и вставка |
++| `queries/reports.sql` | создание жалобы, очередь, фильтры и карточка |
+ | `internal/report/service/service.go` | причины, комментарий и четыре запрета |
+-| `internal/report/handler/handler.go` | маршрут и коды ответа |
++| `internal/report/service/admin.go` | админская очередь, карточка и безопасное чтение треда |
++| `internal/report/handler/handler.go` | пользовательский маршрут и коды ответа |
++| `internal/report/handler/admin.go` | read-only маршруты администратора |
+ 
+ ## Проверка
+ 
+diff --git a/docs/swagger/docs.go b/docs/swagger/docs.go
+index 84c5370..cb75f0b 100644
+--- a/docs/swagger/docs.go
++++ b/docs/swagger/docs.go
+@@ -432,6 +432,227 @@ const docTemplate = `{
+                 }
+             }
+         },
++        "/admin/reports": {
++            "get": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Возвращает жалобы для модерации вместе с жалобщиком, нарушителем, сообщением и обменом.\nПоддерживает пагинацию и фильтры по статусу, причине и назначенному администратору.",
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin-reports"
++                ],
++                "summary": "Очередь жалоб",
++                "parameters": [
++                    {
++                        "enum": [
++                            "open",
++                            "resolved",
++                            "rejected"
++                        ],
++                        "type": "string",
++                        "description": "Статус жалобы",
++                        "name": "status",
++                        "in": "query"
++                    },
++                    {
++                        "enum": [
++                            "spam",
++                            "abuse",
++                            "other"
++                        ],
++                        "type": "string",
++                        "description": "Причина жалобы",
++                        "name": "reason",
++                        "in": "query"
++                    },
++                    {
++                        "type": "string",
++                        "description": "UUID назначенного администратора",
++                        "name": "assignee_id",
++                        "in": "query"
++                    },
++                    {
++                        "type": "integer",
++                        "default": 20,
++                        "description": "Размер страницы (1-100)",
++                        "name": "limit",
++                        "in": "query"
++                    },
++                    {
++                        "type": "integer",
++                        "default": 0,
++                        "description": "Смещение",
++                        "name": "offset",
++                        "in": "query"
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "OK",
++                        "schema": {
++                            "$ref": "#/definitions/dto.AdminReportListResponse"
++                        }
++                    },
++                    "400": {
++                        "description": "Некорректный фильтр или пагинация",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "401": {
++                        "description": "Пользователь не авторизован",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "403": {
++                        "description": "Пользователь не администратор",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    }
++                }
++            }
++        },
++        "/admin/reports/{id}": {
++            "get": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Возвращает жалобу, автора жалобы, автора сообщения, само сообщение и обмен.",
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin-reports"
++                ],
++                "summary": "Карточка жалобы",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID жалобы",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "OK",
++                        "schema": {
++                            "$ref": "#/definitions/dto.AdminReportResponse"
++                        }
++                    },
++                    "400": {
++                        "description": "Некорректный UUID",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "401": {
++                        "description": "Пользователь не авторизован",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "403": {
++                        "description": "Пользователь не администратор",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "404": {
++                        "description": "Жалоба не найдена",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    }
++                }
++            }
++        },
++        "/admin/reports/{id}/messages": {
++            "get": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Возвращает полный тред обмена, к которому относится жалоба. Доступ только на чтение.",
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin-reports"
++                ],
++                "summary": "Переписка по жалобе",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID жалобы",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "OK",
++                        "schema": {
++                            "$ref": "#/definitions/dto.AdminReportMessagesResponse"
++                        }
++                    },
++                    "400": {
++                        "description": "Некорректный UUID",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "401": {
++                        "description": "Пользователь не авторизован",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "403": {
++                        "description": "Пользователь не администратор",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "404": {
++                        "description": "Жалоба не найдена",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    }
++                }
++            }
++        },
+         "/admin/users/{user_id}/exchanges": {
+             "get": {
+                 "security": [
+@@ -1866,6 +2087,116 @@ const docTemplate = `{
+         }
+     },
+     "definitions": {
++        "dto.AdminExchangeResponse": {
++            "type": "object",
++            "properties": {
++                "id": {
++                    "type": "string"
++                },
++                "status": {
++                    "type": "string"
++                }
++            }
++        },
++        "dto.AdminMessageResponse": {
++            "type": "object",
++            "properties": {
++                "body": {
++                    "type": "string"
++                },
++                "created_at": {
++                    "type": "string"
++                },
++                "id": {
++                    "type": "string"
++                }
++            }
++        },
++        "dto.AdminReportListResponse": {
++            "type": "object",
++            "properties": {
++                "pagination": {
++                    "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_report_dto.PaginationResponse"
++                },
++                "reports": {
++                    "type": "array",
++                    "items": {
++                        "$ref": "#/definitions/dto.AdminReportResponse"
++                    }
++                }
++            }
++        },
++        "dto.AdminReportMessagesResponse": {
++            "type": "object",
++            "properties": {
++                "exchange_id": {
++                    "type": "string"
++                },
++                "messages": {
++                    "type": "array",
++                    "items": {
++                        "$ref": "#/definitions/dto.MessageResponse"
++                    }
++                },
++                "report_id": {
++                    "type": "string"
++                }
++            }
++        },
++        "dto.AdminReportResponse": {
++            "type": "object",
++            "properties": {
++                "assignee": {
++                    "allOf": [
++                        {
++                            "$ref": "#/definitions/dto.AdminUserResponse"
++                        }
++                    ],
++                    "x-nullable": true
++                },
++                "comment": {
++                    "type": "string"
++                },
++                "created_at": {
++                    "type": "string"
++                },
++                "exchange": {
++                    "$ref": "#/definitions/dto.AdminExchangeResponse"
++                },
++                "id": {
++                    "type": "string"
++                },
++                "message": {
++                    "$ref": "#/definitions/dto.AdminMessageResponse"
++                },
++                "offender": {
++                    "$ref": "#/definitions/dto.AdminUserResponse"
++                },
++                "reason": {
++                    "type": "string"
++                },
++                "reporter": {
++                    "$ref": "#/definitions/dto.AdminUserResponse"
++                },
++                "status": {
++                    "type": "string"
++                }
++            }
++        },
++        "dto.AdminUserResponse": {
++            "type": "object",
++            "properties": {
++                "id": {
++                    "type": "string"
++                },
++                "nickname": {
++                    "type": "string"
++                },
++                "photo_url": {
++                    "type": "string"
++                }
++            }
++        },
+         "dto.AuthenticatedUserResponse": {
+             "type": "object",
+             "properties": {
+@@ -2140,7 +2471,7 @@ const docTemplate = `{
+                     }
+                 },
+                 "pagination": {
+-                    "$ref": "#/definitions/dto.PaginationResponse"
++                    "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.PaginationResponse"
+                 }
+             }
+         },
+@@ -2201,20 +2532,6 @@ const docTemplate = `{
+                 }
+             }
+         },
+-        "dto.PaginationResponse": {
+-            "type": "object",
+-            "properties": {
+-                "limit": {
+-                    "type": "integer"
+-                },
+-                "offset": {
+-                    "type": "integer"
+-                },
+-                "total": {
+-                    "type": "integer"
+-                }
+-            }
+-        },
+         "dto.ParticipantItemResponse": {
+             "type": "object",
+             "properties": {
+@@ -2464,6 +2781,20 @@ const docTemplate = `{
+                 }
+             }
+         },
++        "github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.PaginationResponse": {
++            "type": "object",
++            "properties": {
++                "limit": {
++                    "type": "integer"
++                },
++                "offset": {
++                    "type": "integer"
++                },
++                "total": {
++                    "type": "integer"
++                }
++            }
++        },
+         "github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.CategoryResponse": {
+             "type": "object",
+             "properties": {
+@@ -2525,6 +2856,20 @@ const docTemplate = `{
+                 }
+             }
+         },
++        "github_com_sweetlife999_chain-of-trades-avito_internal_report_dto.PaginationResponse": {
++            "type": "object",
++            "properties": {
++                "limit": {
++                    "type": "integer"
++                },
++                "offset": {
++                    "type": "integer"
++                },
++                "total": {
++                    "type": "integer"
++                }
++            }
++        },
+         "github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse": {
+             "type": "object",
+             "properties": {
+diff --git a/docs/swagger/swagger.json b/docs/swagger/swagger.json
+index 83324fe..c36aa09 100644
+--- a/docs/swagger/swagger.json
++++ b/docs/swagger/swagger.json
+@@ -425,6 +425,227 @@
+                 }
+             }
+         },
++        "/admin/reports": {
++            "get": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Возвращает жалобы для модерации вместе с жалобщиком, нарушителем, сообщением и обменом.\nПоддерживает пагинацию и фильтры по статусу, причине и назначенному администратору.",
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin-reports"
++                ],
++                "summary": "Очередь жалоб",
++                "parameters": [
++                    {
++                        "enum": [
++                            "open",
++                            "resolved",
++                            "rejected"
++                        ],
++                        "type": "string",
++                        "description": "Статус жалобы",
++                        "name": "status",
++                        "in": "query"
++                    },
++                    {
++                        "enum": [
++                            "spam",
++                            "abuse",
++                            "other"
++                        ],
++                        "type": "string",
++                        "description": "Причина жалобы",
++                        "name": "reason",
++                        "in": "query"
++                    },
++                    {
++                        "type": "string",
++                        "description": "UUID назначенного администратора",
++                        "name": "assignee_id",
++                        "in": "query"
++                    },
++                    {
++                        "type": "integer",
++                        "default": 20,
++                        "description": "Размер страницы (1-100)",
++                        "name": "limit",
++                        "in": "query"
++                    },
++                    {
++                        "type": "integer",
++                        "default": 0,
++                        "description": "Смещение",
++                        "name": "offset",
++                        "in": "query"
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "OK",
++                        "schema": {
++                            "$ref": "#/definitions/dto.AdminReportListResponse"
++                        }
++                    },
++                    "400": {
++                        "description": "Некорректный фильтр или пагинация",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "401": {
++                        "description": "Пользователь не авторизован",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "403": {
++                        "description": "Пользователь не администратор",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    }
++                }
++            }
++        },
++        "/admin/reports/{id}": {
++            "get": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Возвращает жалобу, автора жалобы, автора сообщения, само сообщение и обмен.",
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin-reports"
++                ],
++                "summary": "Карточка жалобы",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID жалобы",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "OK",
++                        "schema": {
++                            "$ref": "#/definitions/dto.AdminReportResponse"
++                        }
++                    },
++                    "400": {
++                        "description": "Некорректный UUID",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "401": {
++                        "description": "Пользователь не авторизован",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "403": {
++                        "description": "Пользователь не администратор",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "404": {
++                        "description": "Жалоба не найдена",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    }
++                }
++            }
++        },
++        "/admin/reports/{id}/messages": {
++            "get": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Возвращает полный тред обмена, к которому относится жалоба. Доступ только на чтение.",
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin-reports"
++                ],
++                "summary": "Переписка по жалобе",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID жалобы",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "OK",
++                        "schema": {
++                            "$ref": "#/definitions/dto.AdminReportMessagesResponse"
++                        }
++                    },
++                    "400": {
++                        "description": "Некорректный UUID",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "401": {
++                        "description": "Пользователь не авторизован",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "403": {
++                        "description": "Пользователь не администратор",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "404": {
++                        "description": "Жалоба не найдена",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    }
++                }
++            }
++        },
+         "/admin/users/{user_id}/exchanges": {
+             "get": {
+                 "security": [
+@@ -1859,6 +2080,116 @@
+         }
+     },
+     "definitions": {
++        "dto.AdminExchangeResponse": {
++            "type": "object",
++            "properties": {
++                "id": {
++                    "type": "string"
++                },
++                "status": {
++                    "type": "string"
++                }
++            }
++        },
++        "dto.AdminMessageResponse": {
++            "type": "object",
++            "properties": {
++                "body": {
++                    "type": "string"
++                },
++                "created_at": {
++                    "type": "string"
++                },
++                "id": {
++                    "type": "string"
++                }
++            }
++        },
++        "dto.AdminReportListResponse": {
++            "type": "object",
++            "properties": {
++                "pagination": {
++                    "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_report_dto.PaginationResponse"
++                },
++                "reports": {
++                    "type": "array",
++                    "items": {
++                        "$ref": "#/definitions/dto.AdminReportResponse"
++                    }
++                }
++            }
++        },
++        "dto.AdminReportMessagesResponse": {
++            "type": "object",
++            "properties": {
++                "exchange_id": {
++                    "type": "string"
++                },
++                "messages": {
++                    "type": "array",
++                    "items": {
++                        "$ref": "#/definitions/dto.MessageResponse"
++                    }
++                },
++                "report_id": {
++                    "type": "string"
++                }
++            }
++        },
++        "dto.AdminReportResponse": {
++            "type": "object",
++            "properties": {
++                "assignee": {
++                    "allOf": [
++                        {
++                            "$ref": "#/definitions/dto.AdminUserResponse"
++                        }
++                    ],
++                    "x-nullable": true
++                },
++                "comment": {
++                    "type": "string"
++                },
++                "created_at": {
++                    "type": "string"
++                },
++                "exchange": {
++                    "$ref": "#/definitions/dto.AdminExchangeResponse"
++                },
++                "id": {
++                    "type": "string"
++                },
++                "message": {
++                    "$ref": "#/definitions/dto.AdminMessageResponse"
++                },
++                "offender": {
++                    "$ref": "#/definitions/dto.AdminUserResponse"
++                },
++                "reason": {
++                    "type": "string"
++                },
++                "reporter": {
++                    "$ref": "#/definitions/dto.AdminUserResponse"
++                },
++                "status": {
++                    "type": "string"
++                }
++            }
++        },
++        "dto.AdminUserResponse": {
++            "type": "object",
++            "properties": {
++                "id": {
++                    "type": "string"
++                },
++                "nickname": {
++                    "type": "string"
++                },
++                "photo_url": {
++                    "type": "string"
++                }
++            }
++        },
+         "dto.AuthenticatedUserResponse": {
+             "type": "object",
+             "properties": {
+@@ -2133,7 +2464,7 @@
+                     }
+                 },
+                 "pagination": {
+-                    "$ref": "#/definitions/dto.PaginationResponse"
++                    "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.PaginationResponse"
+                 }
+             }
+         },
+@@ -2194,20 +2525,6 @@
+                 }
+             }
+         },
+-        "dto.PaginationResponse": {
+-            "type": "object",
+-            "properties": {
+-                "limit": {
+-                    "type": "integer"
+-                },
+-                "offset": {
+-                    "type": "integer"
+-                },
+-                "total": {
+-                    "type": "integer"
+-                }
+-            }
+-        },
+         "dto.ParticipantItemResponse": {
+             "type": "object",
+             "properties": {
+@@ -2457,6 +2774,20 @@
+                 }
+             }
+         },
++        "github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.PaginationResponse": {
++            "type": "object",
++            "properties": {
++                "limit": {
++                    "type": "integer"
++                },
++                "offset": {
++                    "type": "integer"
++                },
++                "total": {
++                    "type": "integer"
++                }
++            }
++        },
+         "github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.CategoryResponse": {
+             "type": "object",
+             "properties": {
+@@ -2518,6 +2849,20 @@
+                 }
+             }
+         },
++        "github_com_sweetlife999_chain-of-trades-avito_internal_report_dto.PaginationResponse": {
++            "type": "object",
++            "properties": {
++                "limit": {
++                    "type": "integer"
++                },
++                "offset": {
++                    "type": "integer"
++                },
++                "total": {
++                    "type": "integer"
++                }
++            }
++        },
+         "github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse": {
+             "type": "object",
+             "properties": {
+diff --git a/docs/swagger/swagger.yaml b/docs/swagger/swagger.yaml
+index 7ec7e88..6df503a 100644
+--- a/docs/swagger/swagger.yaml
++++ b/docs/swagger/swagger.yaml
+@@ -1,5 +1,75 @@
+ basePath: /
+ definitions:
++  dto.AdminExchangeResponse:
++    properties:
++      id:
++        type: string
++      status:
++        type: string
++    type: object
++  dto.AdminMessageResponse:
++    properties:
++      body:
++        type: string
++      created_at:
++        type: string
++      id:
++        type: string
++    type: object
++  dto.AdminReportListResponse:
++    properties:
++      pagination:
++        $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_report_dto.PaginationResponse'
++      reports:
++        items:
++          $ref: '#/definitions/dto.AdminReportResponse'
++        type: array
++    type: object
++  dto.AdminReportMessagesResponse:
++    properties:
++      exchange_id:
++        type: string
++      messages:
++        items:
++          $ref: '#/definitions/dto.MessageResponse'
++        type: array
++      report_id:
++        type: string
++    type: object
++  dto.AdminReportResponse:
++    properties:
++      assignee:
++        allOf:
++        - $ref: '#/definitions/dto.AdminUserResponse'
++        x-nullable: true
++      comment:
++        type: string
++      created_at:
++        type: string
++      exchange:
++        $ref: '#/definitions/dto.AdminExchangeResponse'
++      id:
++        type: string
++      message:
++        $ref: '#/definitions/dto.AdminMessageResponse'
++      offender:
++        $ref: '#/definitions/dto.AdminUserResponse'
++      reason:
++        type: string
++      reporter:
++        $ref: '#/definitions/dto.AdminUserResponse'
++      status:
++        type: string
++    type: object
++  dto.AdminUserResponse:
++    properties:
++      id:
++        type: string
++      nickname:
++        type: string
++      photo_url:
++        type: string
++    type: object
+   dto.AuthenticatedUserResponse:
+     properties:
+       created_at:
+@@ -183,7 +253,7 @@ definitions:
+           $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.ExchangeResponse'
+         type: array
+       pagination:
+-        $ref: '#/definitions/dto.PaginationResponse'
++        $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.PaginationResponse'
+     type: object
+   dto.LoginRequest:
+     properties:
+@@ -224,15 +294,6 @@ definitions:
+         - exchange_superseded
+         type: string
+     type: object
+-  dto.PaginationResponse:
+-    properties:
+-      limit:
+-        type: integer
+-      offset:
+-        type: integer
+-      total:
+-        type: integer
+-    type: object
+   dto.ParticipantItemResponse:
+     properties:
+       category:
+@@ -397,6 +458,15 @@ definitions:
+       updated_at:
+         type: string
+     type: object
++  github_com_sweetlife999_chain-of-trades-avito_internal_adminexchange_dto.PaginationResponse:
++    properties:
++      limit:
++        type: integer
++      offset:
++        type: integer
++      total:
++        type: integer
++    type: object
+   github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.CategoryResponse:
+     properties:
+       name:
+@@ -437,6 +507,15 @@ definitions:
+         example: bikes
+         type: string
+     type: object
++  github_com_sweetlife999_chain-of-trades-avito_internal_report_dto.PaginationResponse:
++    properties:
++      limit:
++        type: integer
++      offset:
++        type: integer
++      total:
++        type: integer
++    type: object
+   github_com_sweetlife999_chain-of-trades-avito_internal_user_dto.ErrorResponse:
+     properties:
+       error:
+@@ -727,6 +806,154 @@ paths:
+       summary: Изменить ПВЗ
+       tags:
+       - admin pickup-points
++  /admin/reports:
++    get:
++      description: |-
++        Возвращает жалобы для модерации вместе с жалобщиком, нарушителем, сообщением и обменом.
++        Поддерживает пагинацию и фильтры по статусу, причине и назначенному администратору.
++      parameters:
++      - description: Статус жалобы
++        enum:
++        - open
++        - resolved
++        - rejected
++        in: query
++        name: status
++        type: string
++      - description: Причина жалобы
++        enum:
++        - spam
++        - abuse
++        - other
++        in: query
++        name: reason
++        type: string
++      - description: UUID назначенного администратора
++        in: query
++        name: assignee_id
++        type: string
++      - default: 20
++        description: Размер страницы (1-100)
++        in: query
++        name: limit
++        type: integer
++      - default: 0
++        description: Смещение
++        in: query
++        name: offset
++        type: integer
++      produces:
++      - application/json
++      responses:
++        "200":
++          description: OK
++          schema:
++            $ref: '#/definitions/dto.AdminReportListResponse'
++        "400":
++          description: Некорректный фильтр или пагинация
++          schema:
++            $ref: '#/definitions/dto.ReportError'
++        "401":
++          description: Пользователь не авторизован
++          schema:
++            $ref: '#/definitions/dto.ReportError'
++        "403":
++          description: Пользователь не администратор
++          schema:
++            $ref: '#/definitions/dto.ReportError'
++        "500":
++          description: Внутренняя ошибка
++          schema:
++            $ref: '#/definitions/dto.ReportError'
++      security:
++      - CookieAuth: []
++      summary: Очередь жалоб
++      tags:
++      - admin-reports
++  /admin/reports/{id}:
++    get:
++      description: Возвращает жалобу, автора жалобы, автора сообщения, само сообщение
++        и обмен.
++      parameters:
++      - description: UUID жалобы
++        in: path
++        name: id
++        required: true
++        type: string
++      produces:
++      - application/json
++      responses:
++        "200":
++          description: OK
++          schema:
++            $ref: '#/definitions/dto.AdminReportResponse'
++        "400":
++          description: Некорректный UUID
++          schema:
++            $ref: '#/definitions/dto.ReportError'
++        "401":
++          description: Пользователь не авторизован
++          schema:
++            $ref: '#/definitions/dto.ReportError'
++        "403":
++          description: Пользователь не администратор
++          schema:
++            $ref: '#/definitions/dto.ReportError'
++        "404":
++          description: Жалоба не найдена
++          schema:
++            $ref: '#/definitions/dto.ReportError'
++        "500":
++          description: Внутренняя ошибка
++          schema:
++            $ref: '#/definitions/dto.ReportError'
++      security:
++      - CookieAuth: []
++      summary: Карточка жалобы
++      tags:
++      - admin-reports
++  /admin/reports/{id}/messages:
++    get:
++      description: Возвращает полный тред обмена, к которому относится жалоба. Доступ
++        только на чтение.
++      parameters:
++      - description: UUID жалобы
++        in: path
++        name: id
++        required: true
++        type: string
++      produces:
++      - application/json
++      responses:
++        "200":
++          description: OK
++          schema:
++            $ref: '#/definitions/dto.AdminReportMessagesResponse'
++        "400":
++          description: Некорректный UUID
++          schema:
++            $ref: '#/definitions/dto.ReportError'
++        "401":
++          description: Пользователь не авторизован
++          schema:
++            $ref: '#/definitions/dto.ReportError'
++        "403":
++          description: Пользователь не администратор
++          schema:
++            $ref: '#/definitions/dto.ReportError'
++        "404":
++          description: Жалоба не найдена
++          schema:
++            $ref: '#/definitions/dto.ReportError'
++        "500":
++          description: Внутренняя ошибка
++          schema:
++            $ref: '#/definitions/dto.ReportError'
++      security:
++      - CookieAuth: []
++      summary: Переписка по жалобе
++      tags:
++      - admin-reports
+   /admin/users/{user_id}/exchanges:
+     get:
+       description: Доступно только администратору. Возвращает proposed и confirmed

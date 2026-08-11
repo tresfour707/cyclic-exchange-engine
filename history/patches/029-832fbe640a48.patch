@@ -1,0 +1,1087 @@
+From 832fbe640a488be31a798170271ad786ddfb8cd2 Mon Sep 17 00:00:00 2001
+From: tresfour707 <businessqq34@outlook.com>
+Date: Sun, 9 Aug 2026 16:51:37 +0300
+Subject: [PATCH] feat(admin): add report review API
+
+
+diff --git a/cmd/api/main.go b/cmd/api/main.go
+index 640e562..064e20e 100644
+--- a/cmd/api/main.go
++++ b/cmd/api/main.go
+@@ -86,7 +86,9 @@ func main() {
+ 	pickupPoints := pickuppointservice.New(pickuppointrepository.New(queries))
+ 	adminDashboard := admindashboardservice.New(admindashboardrepository.New(queries))
+ 	adminExchanges := adminexchangeservice.New(usersRepository, exchangesRepository)
+-	reports := reportservice.New(reportrepository.New(queries))
++	reportsRepository := reportrepository.New(queries)
++	reports := reportservice.New(reportsRepository)
++	adminReports := reportservice.NewAdmin(reportsRepository, exchangesRepository)
+ 
+ 	tokens := authtoken.NewManager(cfg.JWTSecret, authTokenTTL)
+ 	authenticator := authmiddleware.New(tokens)
+@@ -110,6 +112,7 @@ func main() {
+ 		adminexchangehandler.New(adminExchanges).RegisterRoutes(adminRouter)
+ 		pickuppointhandler.New(pickupPoints).RegisterRoutes(adminRouter)
+ 		exchangesHandler.RegisterAdminRoutes(adminRouter)
++		reporthandler.NewAdmin(adminReports).RegisterRoutes(adminRouter)
+ 	})
+ 
+ 	router.Get("/health", health)
+diff --git a/internal/db/reports.sql.go b/internal/db/reports.sql.go
+index 53cbbf0..7ea905c 100644
+--- a/internal/db/reports.sql.go
++++ b/internal/db/reports.sql.go
+@@ -11,6 +11,27 @@ import (
+ 	"github.com/jackc/pgx/v5/pgtype"
+ )
+ 
++const countReportsForAdmin = `-- name: CountReportsForAdmin :one
++SELECT count(*)
++FROM reports AS report
++WHERE ($1::text = '' OR report.status::text = $1::text)
++  AND ($2::text = '' OR report.reason::text = $2::text)
++  AND ($3::uuid IS NULL OR report.assignee_id = $3::uuid)
++`
++
++type CountReportsForAdminParams struct {
++	Status     string
++	Reason     string
++	AssigneeID pgtype.UUID
++}
++
++func (q *Queries) CountReportsForAdmin(ctx context.Context, arg CountReportsForAdminParams) (int64, error) {
++	row := q.db.QueryRow(ctx, countReportsForAdmin, arg.Status, arg.Reason, arg.AssigneeID)
++	var count int64
++	err := row.Scan(&count)
++	return count, err
++}
++
+ const createReport = `-- name: CreateReport :one
+ INSERT INTO reports (reporter_id, message_id, reason, comment)
+ VALUES (
+@@ -52,6 +73,92 @@ func (q *Queries) CreateReport(ctx context.Context, arg CreateReportParams) (Rep
+ 	return i, err
+ }
+ 
++const getReportForAdmin = `-- name: GetReportForAdmin :one
++SELECT
++    report.id         AS report_id,
++    report.reason     AS report_reason,
++    report.comment    AS report_comment,
++    report.status     AS report_status,
++    report.created_at AS report_created_at,
++    reporter.id        AS reporter_id,
++    reporter.nickname  AS reporter_nickname,
++    reporter.photo_url AS reporter_photo_url,
++    offender.id        AS offender_id,
++    offender.nickname  AS offender_nickname,
++    offender.photo_url AS offender_photo_url,
++    message.id         AS message_id,
++    message.body       AS message_body,
++    message.created_at AS message_created_at,
++    exchange.id        AS exchange_id,
++    exchange.status    AS exchange_status,
++    assignee.id        AS assignee_id,
++    assignee.nickname  AS assignee_nickname,
++    assignee.photo_url AS assignee_photo_url
++FROM reports AS report
++JOIN users AS reporter
++    ON reporter.id = report.reporter_id
++JOIN chain_messages AS message
++    ON message.id = report.message_id
++JOIN users AS offender
++    ON offender.id = message.author_id
++JOIN chains AS exchange
++    ON exchange.id = message.chain_id
++LEFT JOIN users AS assignee
++    ON assignee.id = report.assignee_id
++WHERE report.id = $1
++`
++
++type GetReportForAdminRow struct {
++	ReportID         pgtype.UUID
++	ReportReason     ReportReason
++	ReportComment    string
++	ReportStatus     ReportStatus
++	ReportCreatedAt  pgtype.Timestamptz
++	ReporterID       pgtype.UUID
++	ReporterNickname string
++	ReporterPhotoUrl pgtype.Text
++	OffenderID       pgtype.UUID
++	OffenderNickname string
++	OffenderPhotoUrl pgtype.Text
++	MessageID        pgtype.UUID
++	MessageBody      pgtype.Text
++	MessageCreatedAt pgtype.Timestamptz
++	ExchangeID       pgtype.UUID
++	ExchangeStatus   ChainStatus
++	AssigneeID       pgtype.UUID
++	AssigneeNickname pgtype.Text
++	AssigneePhotoUrl pgtype.Text
++}
++
++// Карточка использует ту же форму, что и строка очереди. Так frontend может перейти
++// от списка к деталям без второго набора несовместимых названий полей.
++func (q *Queries) GetReportForAdmin(ctx context.Context, reportID pgtype.UUID) (GetReportForAdminRow, error) {
++	row := q.db.QueryRow(ctx, getReportForAdmin, reportID)
++	var i GetReportForAdminRow
++	err := row.Scan(
++		&i.ReportID,
++		&i.ReportReason,
++		&i.ReportComment,
++		&i.ReportStatus,
++		&i.ReportCreatedAt,
++		&i.ReporterID,
++		&i.ReporterNickname,
++		&i.ReporterPhotoUrl,
++		&i.OffenderID,
++		&i.OffenderNickname,
++		&i.OffenderPhotoUrl,
++		&i.MessageID,
++		&i.MessageBody,
++		&i.MessageCreatedAt,
++		&i.ExchangeID,
++		&i.ExchangeStatus,
++		&i.AssigneeID,
++		&i.AssigneeNickname,
++		&i.AssigneePhotoUrl,
++	)
++	return i, err
++}
++
+ const getReportTarget = `-- name: GetReportTarget :one
+ SELECT
+     message.kind,
+@@ -86,3 +193,122 @@ func (q *Queries) GetReportTarget(ctx context.Context, arg GetReportTargetParams
+ 	err := row.Scan(&i.Kind, &i.AuthorID, &i.IsParticipant)
+ 	return i, err
+ }
++
++const listReportsForAdmin = `-- name: ListReportsForAdmin :many
++SELECT
++    report.id         AS report_id,
++    report.reason     AS report_reason,
++    report.comment    AS report_comment,
++    report.status     AS report_status,
++    report.created_at AS report_created_at,
++    reporter.id        AS reporter_id,
++    reporter.nickname  AS reporter_nickname,
++    reporter.photo_url AS reporter_photo_url,
++    offender.id        AS offender_id,
++    offender.nickname  AS offender_nickname,
++    offender.photo_url AS offender_photo_url,
++    message.id         AS message_id,
++    message.body       AS message_body,
++    message.created_at AS message_created_at,
++    exchange.id        AS exchange_id,
++    exchange.status    AS exchange_status,
++    assignee.id        AS assignee_id,
++    assignee.nickname  AS assignee_nickname,
++    assignee.photo_url AS assignee_photo_url
++FROM reports AS report
++JOIN users AS reporter
++    ON reporter.id = report.reporter_id
++JOIN chain_messages AS message
++    ON message.id = report.message_id
++JOIN users AS offender
++    ON offender.id = message.author_id
++JOIN chains AS exchange
++    ON exchange.id = message.chain_id
++LEFT JOIN users AS assignee
++    ON assignee.id = report.assignee_id
++WHERE ($1::text = '' OR report.status::text = $1::text)
++  AND ($2::text = '' OR report.reason::text = $2::text)
++  AND ($3::uuid IS NULL OR report.assignee_id = $3::uuid)
++ORDER BY report.created_at, report.id
++LIMIT $5
++OFFSET $4
++`
++
++type ListReportsForAdminParams struct {
++	Status     string
++	Reason     string
++	AssigneeID pgtype.UUID
++	PageOffset int32
++	PageLimit  int32
++}
++
++type ListReportsForAdminRow struct {
++	ReportID         pgtype.UUID
++	ReportReason     ReportReason
++	ReportComment    string
++	ReportStatus     ReportStatus
++	ReportCreatedAt  pgtype.Timestamptz
++	ReporterID       pgtype.UUID
++	ReporterNickname string
++	ReporterPhotoUrl pgtype.Text
++	OffenderID       pgtype.UUID
++	OffenderNickname string
++	OffenderPhotoUrl pgtype.Text
++	MessageID        pgtype.UUID
++	MessageBody      pgtype.Text
++	MessageCreatedAt pgtype.Timestamptz
++	ExchangeID       pgtype.UUID
++	ExchangeStatus   ChainStatus
++	AssigneeID       pgtype.UUID
++	AssigneeNickname pgtype.Text
++	AssigneePhotoUrl pgtype.Text
++}
++
++// Административная очередь. Пустая строка означает, что фильтр не задан; UUID
++// разбирается в handler и приходит сюда NULL, если фильтра по исполнителю нет.
++// Старые жалобы идут первыми: очередь модерации разбирается по порядку поступления.
++func (q *Queries) ListReportsForAdmin(ctx context.Context, arg ListReportsForAdminParams) ([]ListReportsForAdminRow, error) {
++	rows, err := q.db.Query(ctx, listReportsForAdmin,
++		arg.Status,
++		arg.Reason,
++		arg.AssigneeID,
++		arg.PageOffset,
++		arg.PageLimit,
++	)
++	if err != nil {
++		return nil, err
++	}
++	defer rows.Close()
++	var items []ListReportsForAdminRow
++	for rows.Next() {
++		var i ListReportsForAdminRow
++		if err := rows.Scan(
++			&i.ReportID,
++			&i.ReportReason,
++			&i.ReportComment,
++			&i.ReportStatus,
++			&i.ReportCreatedAt,
++			&i.ReporterID,
++			&i.ReporterNickname,
++			&i.ReporterPhotoUrl,
++			&i.OffenderID,
++			&i.OffenderNickname,
++			&i.OffenderPhotoUrl,
++			&i.MessageID,
++			&i.MessageBody,
++			&i.MessageCreatedAt,
++			&i.ExchangeID,
++			&i.ExchangeStatus,
++			&i.AssigneeID,
++			&i.AssigneeNickname,
++			&i.AssigneePhotoUrl,
++		); err != nil {
++			return nil, err
++		}
++		items = append(items, i)
++	}
++	if err := rows.Err(); err != nil {
++		return nil, err
++	}
++	return items, nil
++}
+diff --git a/internal/report/dto/admin.go b/internal/report/dto/admin.go
+new file mode 100644
+index 0000000..e31f705
+--- /dev/null
++++ b/internal/report/dto/admin.go
+@@ -0,0 +1,119 @@
++package dto
++
++import (
++	"time"
++
++	exchangedto "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/dto"
++	exchangemodel "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/model"
++	reportmodel "github.com/sweetlife999/chain-of-trades-avito/internal/report/model"
++)
++
++type AdminUserResponse struct {
++	ID       string  `json:"id"`
++	Nickname string  `json:"nickname"`
++	PhotoURL *string `json:"photo_url"`
++}
++
++type AdminMessageResponse struct {
++	ID        string    `json:"id"`
++	Body      string    `json:"body"`
++	CreatedAt time.Time `json:"created_at"`
++}
++
++type AdminExchangeResponse struct {
++	ID     string `json:"id"`
++	Status string `json:"status"`
++}
++
++type AdminReportResponse struct {
++	ID        string                `json:"id"`
++	Reason    string                `json:"reason"`
++	Comment   string                `json:"comment"`
++	Status    string                `json:"status"`
++	Reporter  AdminUserResponse     `json:"reporter"`
++	Offender  AdminUserResponse     `json:"offender"`
++	Message   AdminMessageResponse  `json:"message"`
++	Exchange  AdminExchangeResponse `json:"exchange"`
++	Assignee  *AdminUserResponse    `json:"assignee" extensions:"x-nullable"`
++	CreatedAt time.Time             `json:"created_at"`
++}
++
++type PaginationResponse struct {
++	Limit  int32 `json:"limit"`
++	Offset int32 `json:"offset"`
++	Total  int64 `json:"total"`
++}
++
++type AdminReportListResponse struct {
++	Reports    []AdminReportResponse `json:"reports"`
++	Pagination PaginationResponse    `json:"pagination"`
++}
++
++type AdminReportMessagesResponse struct {
++	ReportID   string                        `json:"report_id"`
++	ExchangeID string                        `json:"exchange_id"`
++	Messages   []exchangedto.MessageResponse `json:"messages"`
++}
++
++func AdminReportFromModel(report reportmodel.AdminReport) AdminReportResponse {
++	response := AdminReportResponse{
++		ID:       report.ID.String(),
++		Reason:   report.Reason,
++		Comment:  report.Comment,
++		Status:   report.Status,
++		Reporter: adminUserFromModel(report.Reporter),
++		Offender: adminUserFromModel(report.Offender),
++		Message: AdminMessageResponse{
++			ID:        report.Message.ID.String(),
++			Body:      report.Message.Body,
++			CreatedAt: report.Message.CreatedAt,
++		},
++		Exchange: AdminExchangeResponse{
++			ID:     report.Exchange.ID.String(),
++			Status: report.Exchange.Status,
++		},
++		CreatedAt: report.CreatedAt,
++	}
++
++	if report.Assignee != nil {
++		assignee := adminUserFromModel(*report.Assignee)
++		response.Assignee = &assignee
++	}
++
++	return response
++}
++
++func AdminPageFromModel(page reportmodel.AdminPage) AdminReportListResponse {
++	reports := make([]AdminReportResponse, len(page.Reports))
++	for index, report := range page.Reports {
++		reports[index] = AdminReportFromModel(report)
++	}
++
++	return AdminReportListResponse{
++		Reports: reports,
++		Pagination: PaginationResponse{
++			Limit:  page.Limit,
++			Offset: page.Offset,
++			Total:  page.Total,
++		},
++	}
++}
++
++func AdminMessagesFromModels(
++	report reportmodel.AdminReport,
++	messages []exchangemodel.Message,
++) AdminReportMessagesResponse {
++	return AdminReportMessagesResponse{
++		ReportID:   report.ID.String(),
++		ExchangeID: report.Exchange.ID.String(),
++		Messages:   exchangedto.MessagesFromModels(messages),
++	}
++}
++
++func adminUserFromModel(user reportmodel.AdminUser) AdminUserResponse {
++	return AdminUserResponse{
++		ID:       user.ID.String(),
++		Nickname: user.Nickname,
++		PhotoURL: user.PhotoURL,
++	}
++}
+diff --git a/internal/report/handler/admin.go b/internal/report/handler/admin.go
+new file mode 100644
+index 0000000..d0d38ee
+--- /dev/null
++++ b/internal/report/handler/admin.go
+@@ -0,0 +1,193 @@
++package handler
++
++import (
++	"context"
++	"errors"
++	"log"
++	"net/http"
++	"strconv"
++
++	"github.com/go-chi/chi/v5"
++	"github.com/google/uuid"
++
++	exchangemodel "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/model"
++	reportdto "github.com/sweetlife999/chain-of-trades-avito/internal/report/dto"
++	reportmodel "github.com/sweetlife999/chain-of-trades-avito/internal/report/model"
++	reportservice "github.com/sweetlife999/chain-of-trades-avito/internal/report/service"
++)
++
++type AdminReadService interface {
++	List(context.Context, reportmodel.AdminFilter) (reportmodel.AdminPage, error)
++	Get(context.Context, uuid.UUID) (reportmodel.AdminReport, error)
++	ListMessages(
++		context.Context,
++		uuid.UUID,
++	) (reportmodel.AdminReport, []exchangemodel.Message, error)
++}
++
++type AdminHandler struct {
++	service AdminReadService
++}
++
++func NewAdmin(service AdminReadService) *AdminHandler {
++	return &AdminHandler{service: service}
++}
++
++func (h *AdminHandler) RegisterRoutes(router chi.Router) {
++	router.Get("/reports", h.list)
++	router.Get("/reports/{id}", h.get)
++	router.Get("/reports/{id}/messages", h.listMessages)
++}
++
++// @Summary     Очередь жалоб
++// @Description Возвращает жалобы для модерации вместе с жалобщиком, нарушителем, сообщением и обменом.
++// @Description Поддерживает пагинацию и фильтры по статусу, причине и назначенному администратору.
++// @Tags        admin-reports
++// @Produce     json
++// @Param       status query string false "Статус жалобы" Enums(open,resolved,rejected)
++// @Param       reason query string false "Причина жалобы" Enums(spam,abuse,other)
++// @Param       assignee_id query string false "UUID назначенного администратора"
++// @Param       limit query int false "Размер страницы (1-100)" default(20)
++// @Param       offset query int false "Смещение" default(0)
++// @Success     200 {object} reportdto.AdminReportListResponse
++// @Failure     400 {object} reportdto.ReportError "Некорректный фильтр или пагинация"
++// @Failure     401 {object} reportdto.ReportError "Пользователь не авторизован"
++// @Failure     403 {object} reportdto.ReportError "Пользователь не администратор"
++// @Failure     500 {object} reportdto.ReportError "Внутренняя ошибка"
++// @Security    CookieAuth
++// @Router      /admin/reports [get]
++func (h *AdminHandler) list(w http.ResponseWriter, r *http.Request) {
++	filter, err := adminFilterFromRequest(r)
++	if err != nil {
++		writeError(w, http.StatusBadRequest, err.Error())
++		return
++	}
++
++	page, err := h.service.List(r.Context(), filter)
++	if err != nil {
++		handleAdminServiceError(w, err)
++		return
++	}
++
++	writeJSON(w, http.StatusOK, reportdto.AdminPageFromModel(page))
++}
++
++// @Summary     Карточка жалобы
++// @Description Возвращает жалобу, автора жалобы, автора сообщения, само сообщение и обмен.
++// @Tags        admin-reports
++// @Produce     json
++// @Param       id path string true "UUID жалобы"
++// @Success     200 {object} reportdto.AdminReportResponse
++// @Failure     400 {object} reportdto.ReportError "Некорректный UUID"
++// @Failure     401 {object} reportdto.ReportError "Пользователь не авторизован"
++// @Failure     403 {object} reportdto.ReportError "Пользователь не администратор"
++// @Failure     404 {object} reportdto.ReportError "Жалоба не найдена"
++// @Failure     500 {object} reportdto.ReportError "Внутренняя ошибка"
++// @Security    CookieAuth
++// @Router      /admin/reports/{id} [get]
++func (h *AdminHandler) get(w http.ResponseWriter, r *http.Request) {
++	reportID, ok := reportIDFromRequest(w, r)
++	if !ok {
++		return
++	}
++
++	report, err := h.service.Get(r.Context(), reportID)
++	if err != nil {
++		handleAdminServiceError(w, err)
++		return
++	}
++
++	writeJSON(w, http.StatusOK, reportdto.AdminReportFromModel(report))
++}
++
++// @Summary     Переписка по жалобе
++// @Description Возвращает полный тред обмена, к которому относится жалоба. Доступ только на чтение.
++// @Tags        admin-reports
++// @Produce     json
++// @Param       id path string true "UUID жалобы"
++// @Success     200 {object} reportdto.AdminReportMessagesResponse
++// @Failure     400 {object} reportdto.ReportError "Некорректный UUID"
++// @Failure     401 {object} reportdto.ReportError "Пользователь не авторизован"
++// @Failure     403 {object} reportdto.ReportError "Пользователь не администратор"
++// @Failure     404 {object} reportdto.ReportError "Жалоба не найдена"
++// @Failure     500 {object} reportdto.ReportError "Внутренняя ошибка"
++// @Security    CookieAuth
++// @Router      /admin/reports/{id}/messages [get]
++func (h *AdminHandler) listMessages(w http.ResponseWriter, r *http.Request) {
++	reportID, ok := reportIDFromRequest(w, r)
++	if !ok {
++		return
++	}
++
++	report, messages, err := h.service.ListMessages(r.Context(), reportID)
++	if err != nil {
++		handleAdminServiceError(w, err)
++		return
++	}
++
++	writeJSON(w, http.StatusOK, reportdto.AdminMessagesFromModels(report, messages))
++}
++
++func adminFilterFromRequest(r *http.Request) (reportmodel.AdminFilter, error) {
++	query := r.URL.Query()
++	filter := reportmodel.AdminFilter{
++		Status: query.Get("status"),
++		Reason: query.Get("reason"),
++	}
++
++	if value := query.Get("assignee_id"); value != "" {
++		assigneeID, err := uuid.Parse(value)
++		if err != nil {
++			return reportmodel.AdminFilter{}, errors.New("invalid assignee_id")
++		}
++		filter.AssigneeID = &assigneeID
++	}
++
++	limit, err := int32Query(query.Get("limit"), reportservice.DefaultAdminLimit)
++	if err != nil {
++		return reportmodel.AdminFilter{}, errors.New("invalid limit")
++	}
++	offset, err := int32Query(query.Get("offset"), 0)
++	if err != nil {
++		return reportmodel.AdminFilter{}, errors.New("invalid offset")
++	}
++	filter.Limit = limit
++	filter.Offset = offset
++
++	return filter, nil
++}
++
++func int32Query(value string, defaultValue int32) (int32, error) {
++	if value == "" {
++		return defaultValue, nil
++	}
++
++	parsed, err := strconv.ParseInt(value, 10, 32)
++	if err != nil {
++		return 0, err
++	}
++
++	return int32(parsed), nil
++}
++
++func reportIDFromRequest(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
++	reportID, err := uuid.Parse(chi.URLParam(r, "id"))
++	if err != nil {
++		writeError(w, http.StatusBadRequest, "invalid report id")
++		return uuid.Nil, false
++	}
++
++	return reportID, true
++}
++
++func handleAdminServiceError(w http.ResponseWriter, err error) {
++	switch {
++	case errors.Is(err, reportservice.ErrValidation):
++		writeError(w, http.StatusBadRequest, err.Error())
++	case errors.Is(err, reportservice.ErrNotFound):
++		writeError(w, http.StatusNotFound, "report not found")
++	default:
++		log.Printf("admin report handler: %v", err)
++		writeError(w, http.StatusInternalServerError, "internal server error")
++	}
++}
+diff --git a/internal/report/model/report.go b/internal/report/model/report.go
+index bb064a6..36d6aa3 100644
+--- a/internal/report/model/report.go
++++ b/internal/report/model/report.go
+@@ -32,3 +32,52 @@ type Target struct {
+ 	AuthorID      uuid.UUID
+ 	IsParticipant bool
+ }
++
++// AdminUser — минимальный профиль, который нужен модератору в карточке жалобы.
++// Пароль, описание и внутренняя статистика пользователя сюда намеренно не попадают.
++type AdminUser struct {
++	ID       uuid.UUID
++	Nickname string
++	PhotoURL *string
++}
++
++type ReportedMessage struct {
++	ID        uuid.UUID
++	Body      string
++	CreatedAt time.Time
++}
++
++type ReportExchange struct {
++	ID     uuid.UUID
++	Status string
++}
++
++// AdminReport объединяет саму жалобу с данными, которые выводятся через связи:
++// жалобщиком, автором сообщения, сообщением и обменом.
++type AdminReport struct {
++	ID        uuid.UUID
++	Reason    string
++	Comment   string
++	Status    string
++	Reporter  AdminUser
++	Offender  AdminUser
++	Message   ReportedMessage
++	Exchange  ReportExchange
++	Assignee  *AdminUser
++	CreatedAt time.Time
++}
++
++type AdminFilter struct {
++	Status     string
++	Reason     string
++	AssigneeID *uuid.UUID
++	Limit      int32
++	Offset     int32
++}
++
++type AdminPage struct {
++	Reports []AdminReport
++	Limit   int32
++	Offset  int32
++	Total   int64
++}
+diff --git a/internal/report/repository/repository.go b/internal/report/repository/repository.go
+index 0bb8cfb..1c973c3 100644
+--- a/internal/report/repository/repository.go
++++ b/internal/report/repository/repository.go
+@@ -64,10 +64,75 @@ func (r *Repository) Create(
+ 	return toModel(created), nil
+ }
+ 
++// ListForAdmin возвращает очередь жалоб вместе с данными, нужными модератору.
++// В repository остаётся только преобразование SQL-строк; правила фильтрации и
++// границы пагинации проверяет service.
++func (r *Repository) ListForAdmin(
++	ctx context.Context,
++	filter reportmodel.AdminFilter,
++) ([]reportmodel.AdminReport, error) {
++	rows, err := r.queries.ListReportsForAdmin(ctx, db.ListReportsForAdminParams{
++		Status:     filter.Status,
++		Reason:     filter.Reason,
++		AssigneeID: optionalUUID(filter.AssigneeID),
++		PageLimit:  filter.Limit,
++		PageOffset: filter.Offset,
++	})
++	if err != nil {
++		return nil, fmt.Errorf("list reports for admin: %w", err)
++	}
++
++	reports := make([]reportmodel.AdminReport, len(rows))
++	for index, row := range rows {
++		reports[index] = adminReportFromListRow(row)
++	}
++
++	return reports, nil
++}
++
++func (r *Repository) CountForAdmin(
++	ctx context.Context,
++	filter reportmodel.AdminFilter,
++) (int64, error) {
++	total, err := r.queries.CountReportsForAdmin(ctx, db.CountReportsForAdminParams{
++		Status:     filter.Status,
++		Reason:     filter.Reason,
++		AssigneeID: optionalUUID(filter.AssigneeID),
++	})
++	if err != nil {
++		return 0, fmt.Errorf("count reports for admin: %w", err)
++	}
++
++	return total, nil
++}
++
++func (r *Repository) GetForAdmin(
++	ctx context.Context,
++	reportID uuid.UUID,
++) (reportmodel.AdminReport, error) {
++	row, err := r.queries.GetReportForAdmin(ctx, pgUUID(reportID))
++	if err != nil {
++		return reportmodel.AdminReport{}, fmt.Errorf(
++			"get report for admin: %w",
++			translateError(err),
++		)
++	}
++
++	return adminReportFromGetRow(row), nil
++}
++
+ func pgUUID(id uuid.UUID) pgtype.UUID {
+ 	return pgtype.UUID{Bytes: [16]byte(id), Valid: true}
+ }
+ 
++func optionalUUID(id *uuid.UUID) pgtype.UUID {
++	if id == nil {
++		return pgtype.UUID{}
++	}
++
++	return pgUUID(*id)
++}
++
+ func toModel(report db.Report) reportmodel.Report {
+ 	return reportmodel.Report{
+ 		ID:        uuid.UUID(report.ID.Bytes),
+@@ -79,6 +144,121 @@ func toModel(report db.Report) reportmodel.Report {
+ 	}
+ }
+ 
++func adminReportFromListRow(row db.ListReportsForAdminRow) reportmodel.AdminReport {
++	return adminReportFromFields(
++		row.ReportID,
++		row.ReportReason,
++		row.ReportComment,
++		row.ReportStatus,
++		row.ReportCreatedAt,
++		row.ReporterID,
++		row.ReporterNickname,
++		row.ReporterPhotoUrl,
++		row.OffenderID,
++		row.OffenderNickname,
++		row.OffenderPhotoUrl,
++		row.MessageID,
++		row.MessageBody,
++		row.MessageCreatedAt,
++		row.ExchangeID,
++		row.ExchangeStatus,
++		row.AssigneeID,
++		row.AssigneeNickname,
++		row.AssigneePhotoUrl,
++	)
++}
++
++func adminReportFromGetRow(row db.GetReportForAdminRow) reportmodel.AdminReport {
++	return adminReportFromFields(
++		row.ReportID,
++		row.ReportReason,
++		row.ReportComment,
++		row.ReportStatus,
++		row.ReportCreatedAt,
++		row.ReporterID,
++		row.ReporterNickname,
++		row.ReporterPhotoUrl,
++		row.OffenderID,
++		row.OffenderNickname,
++		row.OffenderPhotoUrl,
++		row.MessageID,
++		row.MessageBody,
++		row.MessageCreatedAt,
++		row.ExchangeID,
++		row.ExchangeStatus,
++		row.AssigneeID,
++		row.AssigneeNickname,
++		row.AssigneePhotoUrl,
++	)
++}
++
++func adminReportFromFields(
++	reportID pgtype.UUID,
++	reason db.ReportReason,
++	comment string,
++	status db.ReportStatus,
++	createdAt pgtype.Timestamptz,
++	reporterID pgtype.UUID,
++	reporterNickname string,
++	reporterPhoto pgtype.Text,
++	offenderID pgtype.UUID,
++	offenderNickname string,
++	offenderPhoto pgtype.Text,
++	messageID pgtype.UUID,
++	messageBody pgtype.Text,
++	messageCreatedAt pgtype.Timestamptz,
++	exchangeID pgtype.UUID,
++	exchangeStatus db.ChainStatus,
++	assigneeID pgtype.UUID,
++	assigneeNickname pgtype.Text,
++	assigneePhoto pgtype.Text,
++) reportmodel.AdminReport {
++	report := reportmodel.AdminReport{
++		ID:      uuid.UUID(reportID.Bytes),
++		Reason:  string(reason),
++		Comment: comment,
++		Status:  string(status),
++		Reporter: reportmodel.AdminUser{
++			ID:       uuid.UUID(reporterID.Bytes),
++			Nickname: reporterNickname,
++			PhotoURL: textPointer(reporterPhoto),
++		},
++		Offender: reportmodel.AdminUser{
++			ID:       uuid.UUID(offenderID.Bytes),
++			Nickname: offenderNickname,
++			PhotoURL: textPointer(offenderPhoto),
++		},
++		Message: reportmodel.ReportedMessage{
++			ID:        uuid.UUID(messageID.Bytes),
++			Body:      messageBody.String,
++			CreatedAt: messageCreatedAt.Time,
++		},
++		Exchange: reportmodel.ReportExchange{
++			ID:     uuid.UUID(exchangeID.Bytes),
++			Status: string(exchangeStatus),
++		},
++		CreatedAt: createdAt.Time,
++	}
++
++	if assigneeID.Valid {
++		report.Assignee = &reportmodel.AdminUser{
++			ID:       uuid.UUID(assigneeID.Bytes),
++			Nickname: assigneeNickname.String,
++			PhotoURL: textPointer(assigneePhoto),
++		}
++	}
++
++	return report
++}
++
++func textPointer(value pgtype.Text) *string {
++	if !value.Valid {
++		return nil
++	}
++
++	return &value.String
++}
++
+ func translateError(err error) error {
+ 	if errors.Is(err, pgx.ErrNoRows) {
+ 		return ErrNotFound
+diff --git a/internal/report/service/admin.go b/internal/report/service/admin.go
+new file mode 100644
+index 0000000..0918316
+--- /dev/null
++++ b/internal/report/service/admin.go
+@@ -0,0 +1,128 @@
++package service
++
++import (
++	"context"
++	"fmt"
++	"slices"
++	"strings"
++
++	"github.com/google/uuid"
++
++	exchangemodel "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/model"
++	reportmodel "github.com/sweetlife999/chain-of-trades-avito/internal/report/model"
++)
++
++const (
++	DefaultAdminLimit int32 = 20
++	MaxAdminLimit     int32 = 100
++)
++
++var reportStatuses = []string{"open", "resolved", "rejected"}
++
++type AdminRepository interface {
++	ListForAdmin(context.Context, reportmodel.AdminFilter) ([]reportmodel.AdminReport, error)
++	CountForAdmin(context.Context, reportmodel.AdminFilter) (int64, error)
++	GetForAdmin(context.Context, uuid.UUID) (reportmodel.AdminReport, error)
++}
++
++// MessageRepository нужен только для чтения треда. AdminService намеренно не получает
++// методы создания сообщений или изменения обмена: просмотр жалобы остаётся read-only.
++type MessageRepository interface {
++	ListMessages(context.Context, uuid.UUID) ([]exchangemodel.Message, error)
++}
++
++type AdminService struct {
++	reports  AdminRepository
++	messages MessageRepository
++}
++
++func NewAdmin(reports AdminRepository, messages MessageRepository) *AdminService {
++	return &AdminService{reports: reports, messages: messages}
++}
++
++func (s *AdminService) List(
++	ctx context.Context,
++	filter reportmodel.AdminFilter,
++) (reportmodel.AdminPage, error) {
++	filter.Status = strings.TrimSpace(filter.Status)
++	filter.Reason = strings.TrimSpace(filter.Reason)
++
++	if filter.Limit == 0 {
++		filter.Limit = DefaultAdminLimit
++	}
++	if filter.Limit < 1 || filter.Limit > MaxAdminLimit {
++		return reportmodel.AdminPage{}, validationError(
++			fmt.Sprintf("limit must be between 1 and %d", MaxAdminLimit),
++		)
++	}
++	if filter.Offset < 0 {
++		return reportmodel.AdminPage{}, validationError("offset must be non-negative")
++	}
++	if filter.Status != "" && !slices.Contains(reportStatuses, filter.Status) {
++		return reportmodel.AdminPage{}, validationError(
++			"status must be one of: " + strings.Join(reportStatuses, ", "),
++		)
++	}
++	if filter.Reason != "" && !slices.Contains(reasons, filter.Reason) {
++		return reportmodel.AdminPage{}, validationError(
++			"reason must be one of: " + strings.Join(reasons, ", "),
++		)
++	}
++
++	reports, err := s.reports.ListForAdmin(ctx, filter)
++	if err != nil {
++		return reportmodel.AdminPage{}, fmt.Errorf("list reports: %w", err)
++	}
++	total, err := s.reports.CountForAdmin(ctx, filter)
++	if err != nil {
++		return reportmodel.AdminPage{}, fmt.Errorf("count reports: %w", err)
++	}
++	if reports == nil {
++		reports = []reportmodel.AdminReport{}
++	}
++
++	return reportmodel.AdminPage{
++		Reports: reports,
++		Limit:   filter.Limit,
++		Offset:  filter.Offset,
++		Total:   total,
++	}, nil
++}
++
++func (s *AdminService) Get(
++	ctx context.Context,
++	reportID uuid.UUID,
++) (reportmodel.AdminReport, error) {
++	if reportID == uuid.Nil {
++		return reportmodel.AdminReport{}, validationError("report id is required")
++	}
++
++	report, err := s.reports.GetForAdmin(ctx, reportID)
++	if err != nil {
++		return reportmodel.AdminReport{}, fmt.Errorf("get report: %w", err)
++	}
++
++	return report, nil
++}
++
++// ListMessages сначала получает жалобу, а уже из неё — exchange_id. Поэтому админ не
++// может передать произвольный exchange_id и читать любой чат через этот endpoint.
++func (s *AdminService) ListMessages(
++	ctx context.Context,
++	reportID uuid.UUID,
++) (reportmodel.AdminReport, []exchangemodel.Message, error) {
++	report, err := s.Get(ctx, reportID)
++	if err != nil {
++		return reportmodel.AdminReport{}, nil, err
++	}
++
++	messages, err := s.messages.ListMessages(ctx, report.Exchange.ID)
++	if err != nil {
++		return reportmodel.AdminReport{}, nil, fmt.Errorf("list report messages: %w", err)
++	}
++	if messages == nil {
++		messages = []exchangemodel.Message{}
++	}
++
++	return report, messages, nil
++}
+diff --git a/queries/reports.sql b/queries/reports.sql
+index 1058c7d..101921f 100644
+--- a/queries/reports.sql
++++ b/queries/reports.sql
+@@ -25,3 +25,88 @@ VALUES (
+     sqlc.arg(comment)
+ )
+ RETURNING *;
++
++-- Административная очередь. Пустая строка означает, что фильтр не задан; UUID
++-- разбирается в handler и приходит сюда NULL, если фильтра по исполнителю нет.
++-- Старые жалобы идут первыми: очередь модерации разбирается по порядку поступления.
++-- name: ListReportsForAdmin :many
++SELECT
++    report.id         AS report_id,
++    report.reason     AS report_reason,
++    report.comment    AS report_comment,
++    report.status     AS report_status,
++    report.created_at AS report_created_at,
++    reporter.id        AS reporter_id,
++    reporter.nickname  AS reporter_nickname,
++    reporter.photo_url AS reporter_photo_url,
++    offender.id        AS offender_id,
++    offender.nickname  AS offender_nickname,
++    offender.photo_url AS offender_photo_url,
++    message.id         AS message_id,
++    message.body       AS message_body,
++    message.created_at AS message_created_at,
++    exchange.id        AS exchange_id,
++    exchange.status    AS exchange_status,
++    assignee.id        AS assignee_id,
++    assignee.nickname  AS assignee_nickname,
++    assignee.photo_url AS assignee_photo_url
++FROM reports AS report
++JOIN users AS reporter
++    ON reporter.id = report.reporter_id
++JOIN chain_messages AS message
++    ON message.id = report.message_id
++JOIN users AS offender
++    ON offender.id = message.author_id
++JOIN chains AS exchange
++    ON exchange.id = message.chain_id
++LEFT JOIN users AS assignee
++    ON assignee.id = report.assignee_id
++WHERE (sqlc.arg(status)::text = '' OR report.status::text = sqlc.arg(status)::text)
++  AND (sqlc.arg(reason)::text = '' OR report.reason::text = sqlc.arg(reason)::text)
++  AND (sqlc.narg(assignee_id)::uuid IS NULL OR report.assignee_id = sqlc.narg(assignee_id)::uuid)
++ORDER BY report.created_at, report.id
++LIMIT sqlc.arg(page_limit)
++OFFSET sqlc.arg(page_offset);
++
++-- name: CountReportsForAdmin :one
++SELECT count(*)
++FROM reports AS report
++WHERE (sqlc.arg(status)::text = '' OR report.status::text = sqlc.arg(status)::text)
++  AND (sqlc.arg(reason)::text = '' OR report.reason::text = sqlc.arg(reason)::text)
++  AND (sqlc.narg(assignee_id)::uuid IS NULL OR report.assignee_id = sqlc.narg(assignee_id)::uuid);
++
++-- Карточка использует ту же форму, что и строка очереди. Так frontend может перейти
++-- от списка к деталям без второго набора несовместимых названий полей.
++-- name: GetReportForAdmin :one
++SELECT
++    report.id         AS report_id,
++    report.reason     AS report_reason,
++    report.comment    AS report_comment,
++    report.status     AS report_status,
++    report.created_at AS report_created_at,
++    reporter.id        AS reporter_id,
++    reporter.nickname  AS reporter_nickname,
++    reporter.photo_url AS reporter_photo_url,
++    offender.id        AS offender_id,
++    offender.nickname  AS offender_nickname,
++    offender.photo_url AS offender_photo_url,
++    message.id         AS message_id,
++    message.body       AS message_body,
++    message.created_at AS message_created_at,
++    exchange.id        AS exchange_id,
++    exchange.status    AS exchange_status,
++    assignee.id        AS assignee_id,
++    assignee.nickname  AS assignee_nickname,
++    assignee.photo_url AS assignee_photo_url
++FROM reports AS report
++JOIN users AS reporter
++    ON reporter.id = report.reporter_id
++JOIN chain_messages AS message
++    ON message.id = report.message_id
++JOIN users AS offender
++    ON offender.id = message.author_id
++JOIN chains AS exchange
++    ON exchange.id = message.chain_id
++LEFT JOIN users AS assignee
++    ON assignee.id = report.assignee_id
++WHERE report.id = sqlc.arg(report_id);

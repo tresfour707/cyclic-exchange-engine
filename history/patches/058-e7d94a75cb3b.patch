@@ -1,0 +1,442 @@
+From e7d94a75cb3b269ff5639e745a8ba77f80d17710 Mon Sep 17 00:00:00 2001
+From: tresfour707 <businessqq34@outlook.com>
+Date: Mon, 10 Aug 2026 09:29:04 +0300
+Subject: [PATCH] feat(frontend): connect notification bell
+
+
+diff --git a/frontend/src/Components/Widgets/Notifications/Notifications.tsx b/frontend/src/Components/Widgets/Notifications/Notifications.tsx
+index b06a711..e032ba0 100644
+--- a/frontend/src/Components/Widgets/Notifications/Notifications.tsx
++++ b/frontend/src/Components/Widgets/Notifications/Notifications.tsx
+@@ -1,81 +1,53 @@
+-import { memo, useEffect, useMemo, useRef, useState } from "react";
+-import { useQuery } from "@tanstack/react-query";
+-import { Bell } from "lucide-react";
++import { memo, useEffect, useRef, useState } from "react";
++import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
++import { Bell, CheckCheck } from "lucide-react";
+ import { Link } from "react-router-dom";
+ 
+ import styles from "./Styles.module.scss";
+-import { getExchanges } from "../../../Api/exchanges/exchanges";
+-import type { TExchange } from "../../../Api/exchanges/exchanges.types";
++import {
++  getNotifications,
++  markAllNotificationsRead,
++  markNotificationRead,
++} from "../../../Api/notifications/notifications";
+ import { useAuthSelector } from "../../../Hooks/useAuthDispatch";
++import {
++  formatNotificationTime,
++  getNotificationDescription,
++  getNotificationTitle,
++} from "./notificationPresentation";
+ 
+-const getExchangeTitle = (exchange: TExchange, userId: string) => {
+-  const participant =
+-    exchange.participants.find(({ user }) => user.id === userId) ??
+-    exchange.participants[0];
+-
+-  return participant
+-    ? `${participant.gives_item.title} → ${participant.receives_item.title}`
+-    : "Цепочка обмена";
+-};
+-
+-const getUnreadLabel = (count: number) => {
+-  const lastTwoDigits = count % 100;
+-  const lastDigit = count % 10;
+-
+-  if (lastTwoDigits >= 11 && lastTwoDigits <= 14) {
+-    return `${count} новых сообщений`;
+-  }
+-
+-  if (lastDigit === 1) {
+-    return `${count} новое сообщение`;
+-  }
+-
+-  if (lastDigit >= 2 && lastDigit <= 4) {
+-    return `${count} новых сообщения`;
+-  }
+-
+-  return `${count} новых сообщений`;
+-};
++const previewLimit = 6;
+ 
+ const NotificationsComponent = () => {
+-  const { isAuth, user } = useAuthSelector();
++  const { isAuth } = useAuthSelector();
++  const queryClient = useQueryClient();
+   const [isOpen, setIsOpen] = useState(false);
+   const rootRef = useRef<HTMLDivElement>(null);
+ 
+-  const exchangesQuery = useQuery({
+-    queryKey: ["exchanges"],
+-    queryFn: getExchanges,
+-    enabled: Boolean(isAuth && user),
++  const notificationsQuery = useQuery({
++    queryKey: ["notifications", "preview"],
++    queryFn: () =>
++      getNotifications({ unreadOnly: true, limit: previewLimit, offset: 0 }),
++    enabled: isAuth,
+     refetchInterval: 3000,
+     refetchIntervalInBackground: false,
+     refetchOnWindowFocus: true,
+     retry: false,
+   });
+ 
+-  const unreadExchanges = useMemo(() => {
+-    if (!user) {
+-      return [];
+-    }
++  const invalidateNotifications = () =>
++    queryClient.invalidateQueries({ queryKey: ["notifications"] });
++  const markReadMutation = useMutation({
++    mutationFn: markNotificationRead,
++    onSuccess: invalidateNotifications,
++  });
++  const markAllMutation = useMutation({
++    mutationFn: markAllNotificationsRead,
++    onSuccess: invalidateNotifications,
++  });
+ 
+-    return (exchangesQuery.data ?? [])
+-      .filter(
+-        (exchange) =>
+-          exchange.unread_count > 0 &&
+-          exchange.participants.some(
+-            (participant) => participant.user.id === user.id,
+-          ),
+-      )
+-      .sort(
+-        (first, second) =>
+-          new Date(second.updated_at).getTime() -
+-          new Date(first.updated_at).getTime(),
+-      );
+-  }, [exchangesQuery.data, user]);
+-
+-  const unreadCount = unreadExchanges.reduce(
+-    (total, exchange) => total + exchange.unread_count,
+-    0,
+-  );
++  const notifications = notificationsQuery.data?.notifications ?? [];
++  const unreadCount = notificationsQuery.data?.unread_count ?? 0;
+   const badge = unreadCount > 99 ? "99+" : String(unreadCount);
+ 
+   useEffect(() => {
+@@ -108,7 +80,7 @@ const NotificationsComponent = () => {
+     };
+   }, [isOpen]);
+ 
+-  if (!isAuth || !user) {
++  if (!isAuth) {
+     return null;
+   }
+ 
+@@ -116,6 +88,7 @@ const NotificationsComponent = () => {
+     <div className={styles.notifications} ref={rootRef}>
+       <button
+         aria-expanded={isOpen}
++        aria-haspopup="dialog"
+         aria-label={
+           unreadCount > 0
+             ? `Уведомления: ${unreadCount} непрочитанных`
+@@ -137,32 +110,52 @@ const NotificationsComponent = () => {
+       </button>
+ 
+       {isOpen && (
+-        <div className={styles.notifications__panel}>
++        <div
++          aria-label="Непрочитанные уведомления"
++          className={styles.notifications__panel}
++          role="dialog"
++        >
+           <div className={styles.notifications__header}>
+             <div className={styles.notifications__heading}>
+               <h2 className={styles.notifications__title}>Уведомления</h2>
+               <p className={styles.notifications__description}>
+-                Новые сообщения в ваших цепочках
++                Цепочки, сообщения и этапы обмена
+               </p>
+             </div>
+             {unreadCount > 0 && (
+-              <span className={styles.notifications__total}>{badge}</span>
++              <button
++                aria-label="Отметить все уведомления прочитанными"
++                className={styles.notifications__markAll}
++                disabled={markAllMutation.isPending}
++                title="Прочитать все"
++                type="button"
++                onClick={() => markAllMutation.mutate()}
++              >
++                <CheckCheck aria-hidden="true" size={18} />
++              </button>
+             )}
+           </div>
+ 
+-          {exchangesQuery.isPending && (
++          {notificationsQuery.isPending && (
+             <p className={styles.notifications__state}>Загрузка...</p>
+           )}
+ 
+-          {exchangesQuery.isError && (
+-            <p className={styles.notifications__state}>
+-              Не удалось загрузить уведомления.
+-            </p>
++          {notificationsQuery.isError && (
++            <div className={styles.notifications__state}>
++              <p>Не удалось загрузить уведомления.</p>
++              <button
++                className={styles.notifications__retry}
++                type="button"
++                onClick={() => notificationsQuery.refetch()}
++              >
++                Повторить
++              </button>
++            </div>
+           )}
+ 
+-          {!exchangesQuery.isPending &&
+-            !exchangesQuery.isError &&
+-            unreadExchanges.length === 0 && (
++          {!notificationsQuery.isPending &&
++            !notificationsQuery.isError &&
++            notifications.length === 0 && (
+               <div className={styles.notifications__empty}>
+                 <Bell
+                   aria-hidden="true"
+@@ -174,39 +167,55 @@ const NotificationsComponent = () => {
+                   Новых уведомлений нет
+                 </strong>
+                 <span className={styles.notifications__emptyDescription}>
+-                  Здесь появятся непрочитанные сообщения из цепочек.
++                  Здесь появятся новые цепочки, сообщения и этапы обмена.
+                 </span>
+               </div>
+             )}
+ 
+-          {!exchangesQuery.isPending &&
+-            !exchangesQuery.isError &&
+-            unreadExchanges.length > 0 && (
++          {!notificationsQuery.isPending &&
++            !notificationsQuery.isError &&
++            notifications.length > 0 && (
+               <div className={styles.notifications__list}>
+-                {unreadExchanges.map((exchange) => (
++                {notifications.map((notification) => (
+                   <Link
+                     className={styles.notifications__item}
+-                    key={exchange.id}
+-                    to={`/exchanges/${exchange.id}`}
+-                    onClick={() => setIsOpen(false)}
++                    key={notification.id}
++                    to={`/exchanges/${notification.exchange_id}`}
++                    onClick={() => {
++                      markReadMutation.mutate(notification.id);
++                      setIsOpen(false);
++                    }}
+                   >
++                    <span className={styles.notifications__unreadDot} />
+                     <span className={styles.notifications__itemContent}>
+                       <strong className={styles.notifications__itemTitle}>
+-                        {getExchangeTitle(exchange, user.id)}
++                        {getNotificationTitle(notification)}
+                       </strong>
+                       <span className={styles.notifications__itemMeta}>
+-                        {getUnreadLabel(exchange.unread_count)}
++                        {getNotificationDescription(notification)}
+                       </span>
+-                    </span>
+-                    <span className={styles.notifications__itemCount}>
+-                      {exchange.unread_count > 99
+-                        ? "99+"
+-                        : exchange.unread_count}
++                      <time
++                        className={styles.notifications__itemTime}
++                        dateTime={notification.created_at}
++                      >
++                        {formatNotificationTime(notification.created_at)}
++                      </time>
+                     </span>
+                   </Link>
+                 ))}
+               </div>
+             )}
++
++          <Link
++            className={styles.notifications__footer}
++            to="/notifications"
++            onClick={() => setIsOpen(false)}
++          >
++            Все уведомления
++            {unreadCount > 0 && (
++              <span className={styles.notifications__footerCount}>{badge}</span>
++            )}
++          </Link>
+         </div>
+       )}
+     </div>
+diff --git a/frontend/src/Components/Widgets/Notifications/Styles.module.scss b/frontend/src/Components/Widgets/Notifications/Styles.module.scss
+index c17eca7..981a561 100644
+--- a/frontend/src/Components/Widgets/Notifications/Styles.module.scss
++++ b/frontend/src/Components/Widgets/Notifications/Styles.module.scss
+@@ -80,9 +80,10 @@
+ 
+     padding: 18px 20px;
+     border-bottom: 1px solid #f0f1f3;
+-
+   }
+ 
++  &__heading { min-width: 0; }
++
+   &__title {
+     margin: 0;
+     color: #111827;
+@@ -97,20 +98,22 @@
+     line-height: 1.35;
+   }
+ 
+-  &__total {
+-    min-width: 28px;
+-    height: 28px;
+-    display: flex;
++  &__markAll {
++    width: 34px;
++    height: 34px;
++    display: inline-flex;
+     align-items: center;
+     justify-content: center;
++    flex: 0 0 auto;
++    padding: 0;
++    color: $green-button;
++    background: rgba($green-button, .09);
++    border: 0;
++    border-radius: 10px;
+ 
+-    padding: 0 8px;
+-    color: #fff;
+-    border-radius: 999px;
+-    background: $green-button;
+-
+-    font-size: 12px;
+-    font-weight: 700;
++    &:hover { background: rgba($green-button, .16); }
++    &:focus-visible { outline: 2px solid rgba($green-button, .35); }
++    &:disabled { cursor: wait; opacity: .55; }
+   }
+ 
+   &__list {
+@@ -119,10 +122,10 @@
+   }
+ 
+   &__item {
+-    display: flex;
+-    align-items: center;
+-    justify-content: space-between;
+-    gap: 16px;
++    display: grid;
++    grid-template-columns: auto minmax(0, 1fr);
++    align-items: start;
++    gap: 10px;
+ 
+     padding: 15px 20px;
+     color: inherit;
+@@ -143,8 +146,7 @@
+   &__itemContent {
+     min-width: 0;
+     display: grid;
+-    gap: 5px;
+-
++    gap: 4px;
+   }
+ 
+   &__itemTitle {
+@@ -158,25 +160,25 @@
+   }
+ 
+   &__itemMeta {
++    overflow: hidden;
+     color: #6b7280;
+     font-size: 12px;
++    line-height: 1.4;
++    text-overflow: ellipsis;
++    white-space: nowrap;
+   }
+ 
+-  &__itemCount {
+-    min-width: 28px;
+-    height: 28px;
+-    display: flex;
+-    align-items: center;
+-    justify-content: center;
+-    flex-shrink: 0;
+-
+-    padding: 0 8px;
+-    color: $green-button;
+-    border-radius: 999px;
+-    background: rgba($green-button, 0.1);
++  &__itemTime {
++    color: #90969c;
++    font-size: 11px;
++  }
+ 
+-    font-size: 12px;
+-    font-weight: 700;
++  &__unreadDot {
++    width: 8px;
++    height: 8px;
++    margin-top: 5px;
++    background: $green-button;
++    border-radius: 50%;
+   }
+ 
+   &__state {
+@@ -185,6 +187,16 @@
+     color: #6b7280;
+     font-size: 14px;
+     text-align: center;
++
++    p { margin: 0 0 10px; }
++  }
++
++  &__retry {
++    padding: 6px 12px;
++    color: $green-button;
++    background: rgba($green-button, .08);
++    border: 0;
++    border-radius: 8px;
+   }
+ 
+   &__empty {
+@@ -209,6 +221,32 @@
+     font-size: 12px;
+     line-height: 1.45;
+   }
++
++  &__footer {
++    display: flex;
++    align-items: center;
++    justify-content: center;
++    gap: 8px;
++    padding: 13px 20px;
++    color: $green-button;
++    font-size: 13px;
++    font-weight: 600;
++    background: #fafcfb;
++    border-top: 1px solid #edf0ee;
++
++    &:hover { background: #f2f8f4; }
++    &:focus-visible { outline: 2px solid rgba($green-button, .35); outline-offset: -2px; }
++  }
++
++  &__footerCount {
++    min-width: 22px;
++    padding: 2px 6px;
++    color: #fff;
++    font-size: 10px;
++    text-align: center;
++    background: $green-button;
++    border-radius: 999px;
++  }
+ }
+ 
+ @media (max-width: 600px) {

@@ -1,0 +1,875 @@
+From e09bd99a41470c265868ee2fb8c03ca56b5c7cd3 Mon Sep 17 00:00:00 2001
+From: tresfour707 <businessqq34@outlook.com>
+Date: Thu, 6 Aug 2026 22:14:47 +0300
+Subject: [PATCH] feat(admin): add admin access control
+
+
+diff --git a/cmd/api/main.go b/cmd/api/main.go
+index 135cc30..7033761 100644
+--- a/cmd/api/main.go
++++ b/cmd/api/main.go
+@@ -68,6 +68,7 @@ func main() {
+ 
+ 	tokens := authtoken.NewManager(cfg.JWTSecret, authTokenTTL)
+ 	authenticator := authmiddleware.New(tokens)
++	adminAuthorizer := authmiddleware.NewAdminAuthorizer(users)
+ 	auth := authservice.New(usersRepository, tokens)
+ 
+ 	userhandler.New(users).RegisterRoutes(router, authenticator.RequireAuthentication)
+@@ -76,6 +77,13 @@ func main() {
+ 		RegisterRoutes(router, authenticator.RequireAuthentication)
+ 	exchangehandler.New(exchanges).RegisterRoutes(router, authenticator.RequireAuthentication)
+ 
++	// Все следующие административные модули регистрируются только внутри этой группы.
++	// JWT сначала определяет пользователя, затем роль проверяется по актуальным данным БД.
++	router.Route("/admin", func(adminRouter chi.Router) {
++		adminRouter.Use(authenticator.RequireAuthentication)
++		adminRouter.Use(adminAuthorizer.RequireAdmin)
++	})
++
+ 	router.Get("/health", health)
+ 
+ 	// chi не матчит "/swagger" шаблоном "/swagger/*", поэтому путь без слеша уводим на index.
+diff --git a/db/smoke.sql b/db/smoke.sql
+index d188a58..77e97df 100644
+--- a/db/smoke.sql
++++ b/db/smoke.sql
+@@ -231,4 +231,15 @@ EXCEPTION WHEN check_violation THEN
+     RAISE NOTICE 'ok 15: у текстового сообщения обязателен текст';
+ END $$;
+ 
++-- 16. обычная регистрация не должна случайно выдавать административные права
++DO $$
++DECLARE admin boolean;
++BEGIN
++    SELECT is_admin INTO admin FROM users WHERE nickname = 'alice';
++    IF admin THEN
++        RAISE EXCEPTION 'новый пользователь неожиданно получил права администратора';
++    END IF;
++    RAISE NOTICE 'ok 16: пользователь по умолчанию не администратор';
++END $$;
++
+ ROLLBACK;
+diff --git a/docs/auth.md b/docs/auth.md
+index 37cbbe8..e8e7990 100644
+--- a/docs/auth.md
++++ b/docs/auth.md
+@@ -65,7 +65,9 @@ access_token=<JWT>; Path=/; Max-Age=43200; HttpOnly; SameSite=Lax
+ ```
+ 
+ JWT не передаётся в JSON. Браузер сохраняет cookie и затем автоматически прикладывает её
+-к запросам на тот же сайт.
++к запросам на тот же сайт. Поле `is_admin` в JSON-профиле сообщает frontend, нужно ли
++показывать административный интерфейс. Само поле не открывает доступ: backend всё равно
++проверяет роль в PostgreSQL.
+ 
+ При неизвестном nickname и неправильном пароле возвращается одинаковая ошибка. По ней
+ нельзя определить, зарегистрирован ли конкретный nickname:
+@@ -117,6 +119,37 @@ Backend отправляет cookie с пустым значением и про
+ Получение профиля через `GET /users/{id}` и регистрация через `POST /users` остаются
+ публичными для MVP.
+ 
++## Доступ администратора
++
++Администратор — обычный пользователь с `users.is_admin = true`. Отдельной таблицы,
++регистрации и пароля администратора нет: он входит через тот же `POST /auth/login`.
++
++Административные маршруты регистрируются внутри группы `/admin` и проходят две проверки:
++
++1. `RequireAuthentication` проверяет cookie и записывает ID пользователя в context.
++2. `RequireAdmin` читает актуальное значение `is_admin` из PostgreSQL.
++
++Роль намеренно не записывается в JWT. Если право выдать или отозвать в БД, изменение
++действует со следующего запроса, а ждать окончания старого JWT не нужно.
++
++| Ситуация | Ответ |
++|---|---|
++| Cookie отсутствует или JWT некорректен | `401 Unauthorized` |
++| Пользователь вошёл, но `is_admin = false` | `403 Forbidden` |
++| Проверка роли завершилась ошибкой | `500 Internal Server Error` |
++
++Регистрация всегда создаёт обычного пользователя. Для локальной проверки существующему
++пользователю можно выдать право напрямую в PostgreSQL:
++
++```sql
++UPDATE users
++SET is_admin = true
++WHERE lower(nickname) = lower('Samir');
++```
++
++Публичного HTTP-маршрута для назначения администраторов нет: иначе пользователь мог бы
++повысить собственные права.
++
+ ## Что хранится в JWT
+ 
+ Используются стандартные claims:
+@@ -229,7 +262,8 @@ go test ./...
+ ## Ограничения MVP
+ 
+ - refresh-токенов нет — через 12 часов нужно войти снова;
+-- ролей и прав администратора нет;
++- есть только две роли: обычный пользователь и администратор;
++- назначение администратора выполняется напрямую в БД;
+ - восстановления пароля нет;
+ - входа через сторонние сервисы нет;
+ - серверного списка отозванных JWT нет.
+diff --git a/docs/db.md b/docs/db.md
+index 2ea6a00..6a7a974 100644
+--- a/docs/db.md
++++ b/docs/db.md
+@@ -47,6 +47,7 @@ erDiagram
+         integer deals_completed
+         integer deals_broken
+         numeric rating
++        boolean is_admin
+     }
+     categories {
+         smallint id PK
+@@ -106,6 +107,7 @@ erDiagram
+ | `description` | `text` NOT NULL DEFAULT `''` | «О себе» пустое по умолчанию: пустая строка и NULL значили бы одно и то же, поэтому NULL исключён |
+ | `deals_completed` / `deals_broken` | `integer` NOT NULL DEFAULT 0, CHECK `>= 0` | Счётчики; отрицательное значение — всегда баг, CHECK ловит его в БД |
+ | `rating` | `numeric(3,2)` NULL, CHECK 0..5 | Средняя оценка: `numeric` точен на дробях, в отличие от `real/double`. NULL = сделок ещё не было, это не то же самое, что 0.00 |
++| `is_admin` | `boolean` NOT NULL DEFAULT false | Право доступа к `/admin`; отдельная таблица администраторов не нужна |
+ | `created_at` / `updated_at` | `timestamptz` | Всегда `timestamptz`, а не `timestamp`: без таймзоны момент времени неопределён |
+ 
+ ### `categories`
+diff --git a/docs/swagger/docs.go b/docs/swagger/docs.go
+index 3051d89..2daefcf 100644
+--- a/docs/swagger/docs.go
++++ b/docs/swagger/docs.go
+@@ -41,9 +41,9 @@ const docTemplate = `{
+                 ],
+                 "responses": {
+                     "200": {
+-                        "description": "Вошедший пользователь, cookie в заголовке Set-Cookie",
++                        "description": "Вошедший пользователь и его роль, cookie в заголовке Set-Cookie",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.UserResponse"
++                            "$ref": "#/definitions/dto.AuthenticatedUserResponse"
+                         }
+                     },
+                     "400": {
+@@ -93,9 +93,9 @@ const docTemplate = `{
+                 "summary": "Текущий пользователь",
+                 "responses": {
+                     "200": {
+-                        "description": "Профиль текущего пользователя",
++                        "description": "Профиль и роль текущего пользователя",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.UserResponse"
++                            "$ref": "#/definitions/dto.AuthenticatedUserResponse"
+                         }
+                     },
+                     "401": {
+@@ -1143,6 +1143,41 @@ const docTemplate = `{
+         }
+     },
+     "definitions": {
++        "dto.AuthenticatedUserResponse": {
++            "type": "object",
++            "properties": {
++                "created_at": {
++                    "type": "string"
++                },
++                "deals_broken": {
++                    "type": "integer"
++                },
++                "deals_completed": {
++                    "type": "integer"
++                },
++                "description": {
++                    "type": "string"
++                },
++                "id": {
++                    "type": "string"
++                },
++                "is_admin": {
++                    "type": "boolean"
++                },
++                "nickname": {
++                    "type": "string"
++                },
++                "photo_url": {
++                    "type": "string"
++                },
++                "rating": {
++                    "type": "number"
++                },
++                "updated_at": {
++                    "type": "string"
++                }
++            }
++        },
+         "dto.BlockedUserResponse": {
+             "type": "object",
+             "properties": {
+diff --git a/docs/swagger/swagger.json b/docs/swagger/swagger.json
+index 8b1550e..ba135fa 100644
+--- a/docs/swagger/swagger.json
++++ b/docs/swagger/swagger.json
+@@ -34,9 +34,9 @@
+                 ],
+                 "responses": {
+                     "200": {
+-                        "description": "Вошедший пользователь, cookie в заголовке Set-Cookie",
++                        "description": "Вошедший пользователь и его роль, cookie в заголовке Set-Cookie",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.UserResponse"
++                            "$ref": "#/definitions/dto.AuthenticatedUserResponse"
+                         }
+                     },
+                     "400": {
+@@ -86,9 +86,9 @@
+                 "summary": "Текущий пользователь",
+                 "responses": {
+                     "200": {
+-                        "description": "Профиль текущего пользователя",
++                        "description": "Профиль и роль текущего пользователя",
+                         "schema": {
+-                            "$ref": "#/definitions/dto.UserResponse"
++                            "$ref": "#/definitions/dto.AuthenticatedUserResponse"
+                         }
+                     },
+                     "401": {
+@@ -1136,6 +1136,41 @@
+         }
+     },
+     "definitions": {
++        "dto.AuthenticatedUserResponse": {
++            "type": "object",
++            "properties": {
++                "created_at": {
++                    "type": "string"
++                },
++                "deals_broken": {
++                    "type": "integer"
++                },
++                "deals_completed": {
++                    "type": "integer"
++                },
++                "description": {
++                    "type": "string"
++                },
++                "id": {
++                    "type": "string"
++                },
++                "is_admin": {
++                    "type": "boolean"
++                },
++                "nickname": {
++                    "type": "string"
++                },
++                "photo_url": {
++                    "type": "string"
++                },
++                "rating": {
++                    "type": "number"
++                },
++                "updated_at": {
++                    "type": "string"
++                }
++            }
++        },
+         "dto.BlockedUserResponse": {
+             "type": "object",
+             "properties": {
+diff --git a/docs/swagger/swagger.yaml b/docs/swagger/swagger.yaml
+index 24c95ce..b551408 100644
+--- a/docs/swagger/swagger.yaml
++++ b/docs/swagger/swagger.yaml
+@@ -1,5 +1,28 @@
+ basePath: /
+ definitions:
++  dto.AuthenticatedUserResponse:
++    properties:
++      created_at:
++        type: string
++      deals_broken:
++        type: integer
++      deals_completed:
++        type: integer
++      description:
++        type: string
++      id:
++        type: string
++      is_admin:
++        type: boolean
++      nickname:
++        type: string
++      photo_url:
++        type: string
++      rating:
++        type: number
++      updated_at:
++        type: string
++    type: object
+   dto.BlockedUserResponse:
+     properties:
+       blocked_at:
+@@ -275,9 +298,9 @@ paths:
+       - application/json
+       responses:
+         "200":
+-          description: Вошедший пользователь, cookie в заголовке Set-Cookie
++          description: Вошедший пользователь и его роль, cookie в заголовке Set-Cookie
+           schema:
+-            $ref: '#/definitions/dto.UserResponse'
++            $ref: '#/definitions/dto.AuthenticatedUserResponse'
+         "400":
+           description: Некорректное тело запроса
+           schema:
+@@ -311,9 +334,9 @@ paths:
+       - application/json
+       responses:
+         "200":
+-          description: Профиль текущего пользователя
++          description: Профиль и роль текущего пользователя
+           schema:
+-            $ref: '#/definitions/dto.UserResponse'
++            $ref: '#/definitions/dto.AuthenticatedUserResponse'
+         "401":
+           description: Нет или истекла cookie access_token
+           schema:
+diff --git a/internal/auth/dto/dto.go b/internal/auth/dto/dto.go
+index fbd9e7c..56c813d 100644
+--- a/internal/auth/dto/dto.go
++++ b/internal/auth/dto/dto.go
+@@ -1,6 +1,25 @@
+ package dto
+ 
++import (
++	userdto "github.com/sweetlife999/chain-of-trades-avito/internal/user/dto"
++	usermodel "github.com/sweetlife999/chain-of-trades-avito/internal/user/model"
++)
++
+ type LoginRequest struct {
+ 	Nickname string `json:"nickname"`
+ 	Password string `json:"password"`
+ }
++
++// AuthenticatedUserResponse расширяет безопасный публичный профиль только для ответов
++// login/me. Публичный GET /users/{id} не раскрывает, кто является администратором.
++type AuthenticatedUserResponse struct {
++	userdto.UserResponse
++	IsAdmin bool `json:"is_admin"`
++}
++
++func UserFromModel(user usermodel.User) AuthenticatedUserResponse {
++	return AuthenticatedUserResponse{
++		UserResponse: userdto.FromModel(user),
++		IsAdmin:      user.IsAdmin,
++	}
++}
+diff --git a/internal/auth/handler/handler.go b/internal/auth/handler/handler.go
+index 12b6bc3..dd6ca03 100644
+--- a/internal/auth/handler/handler.go
++++ b/internal/auth/handler/handler.go
+@@ -55,7 +55,7 @@ func (h *Handler) RegisterRoutes(router chi.Router, requireAuth func(http.Handle
+ // @Accept      json
+ // @Produce     json
+ // @Param       request body     authdto.LoginRequest  true "Учётные данные"
+-// @Success     200     {object} userdto.UserResponse  "Вошедший пользователь, cookie в заголовке Set-Cookie"
++// @Success     200     {object} authdto.AuthenticatedUserResponse "Вошедший пользователь и его роль, cookie в заголовке Set-Cookie"
+ // @Failure     400     {object} userdto.ErrorResponse "Некорректное тело запроса"
+ // @Failure     401     {object} userdto.ErrorResponse "Неверный nickname или пароль"
+ // @Failure     500     {object} userdto.ErrorResponse "Внутренняя ошибка"
+@@ -77,7 +77,7 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 
+ 	h.setAccessCookie(w, result.Token, result.ExpiresAt)
+-	writeJSON(w, http.StatusOK, userdto.FromModel(result.User))
++	writeJSON(w, http.StatusOK, authdto.UserFromModel(result.User))
+ }
+ 
+ // @Summary     Выход
+@@ -94,7 +94,7 @@ func (h *Handler) logout(w http.ResponseWriter, _ *http.Request) {
+ // @Description Возвращает профиль владельца cookie `access_token`. Удобно для проверки, что вход прошёл.
+ // @Tags        auth
+ // @Produce     json
+-// @Success     200 {object} userdto.UserResponse  "Профиль текущего пользователя"
++// @Success     200 {object} authdto.AuthenticatedUserResponse "Профиль и роль текущего пользователя"
+ // @Failure     401 {object} userdto.ErrorResponse "Нет или истекла cookie access_token"
+ // @Failure     500 {object} userdto.ErrorResponse "Внутренняя ошибка"
+ // @Router      /auth/me [get]
+@@ -111,7 +111,7 @@ func (h *Handler) me(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 
+-	writeJSON(w, http.StatusOK, userdto.FromModel(user))
++	writeJSON(w, http.StatusOK, authdto.UserFromModel(user))
+ }
+ 
+ func (h *Handler) setAccessCookie(w http.ResponseWriter, value string, expiresAt time.Time) {
+diff --git a/internal/auth/handler/handler_test.go b/internal/auth/handler/handler_test.go
+index 6e80740..6c2f214 100644
+--- a/internal/auth/handler/handler_test.go
++++ b/internal/auth/handler/handler_test.go
+@@ -45,6 +45,7 @@ func TestLoginReturnsSafeUserAndHttpOnlyCookie(t *testing.T) {
+ 					ID:           userID,
+ 					Nickname:     "Samir",
+ 					PasswordHash: "must-not-be-returned",
++					IsAdmin:      true,
+ 				},
+ 				Token:     "signed-token",
+ 				ExpiresAt: expiresAt,
+@@ -63,6 +64,9 @@ func TestLoginReturnsSafeUserAndHttpOnlyCookie(t *testing.T) {
+ 	if strings.Contains(response.Body.String(), "password") {
+ 		t.Fatalf("response exposes password data: %s", response.Body.String())
+ 	}
++	if !strings.Contains(response.Body.String(), `"is_admin":true`) {
++		t.Fatalf("response does not expose admin flag: %s", response.Body.String())
++	}
+ 
+ 	cookies := response.Result().Cookies()
+ 	if len(cookies) != 1 {
+@@ -132,6 +136,7 @@ func TestMeReturnsCurrentUserWithoutPasswordHash(t *testing.T) {
+ 				ID:           userID,
+ 				Nickname:     "Samir",
+ 				PasswordHash: "must-not-be-returned",
++				IsAdmin:      true,
+ 			}, nil
+ 		},
+ 	}
+@@ -143,6 +148,9 @@ func TestMeReturnsCurrentUserWithoutPasswordHash(t *testing.T) {
+ 	if strings.Contains(response.Body.String(), "password") {
+ 		t.Fatalf("response exposes password data: %s", response.Body.String())
+ 	}
++	if !strings.Contains(response.Body.String(), `"is_admin":true`) {
++		t.Fatalf("response does not expose admin flag: %s", response.Body.String())
++	}
+ }
+ 
+ func TestMeReturns401WhenCurrentUserIsMissing(t *testing.T) {
+diff --git a/internal/auth/middleware/middleware.go b/internal/auth/middleware/middleware.go
+index d5ac81c..b514010 100644
+--- a/internal/auth/middleware/middleware.go
++++ b/internal/auth/middleware/middleware.go
+@@ -1,7 +1,9 @@
+ package middleware
+ 
+ import (
++	"context"
+ 	"encoding/json"
++	"log"
+ 	"net/http"
+ 
+ 	"github.com/google/uuid"
+@@ -16,6 +18,10 @@ type TokenParser interface {
+ 	Parse(string) (uuid.UUID, error)
+ }
+ 
++type AdminChecker interface {
++	IsAdmin(context.Context, uuid.UUID) (bool, error)
++}
++
+ type Authenticator struct {
+ 	tokens TokenParser
+ }
+@@ -24,6 +30,14 @@ func New(tokens TokenParser) *Authenticator {
+ 	return &Authenticator{tokens: tokens}
+ }
+ 
++type AdminAuthorizer struct {
++	users AdminChecker
++}
++
++func NewAdminAuthorizer(users AdminChecker) *AdminAuthorizer {
++	return &AdminAuthorizer{users: users}
++}
++
+ func (a *Authenticator) RequireAuthentication(next http.Handler) http.Handler {
+ 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 		cookie, err := r.Cookie(CookieName)
+@@ -43,8 +57,37 @@ func (a *Authenticator) RequireAuthentication(next http.Handler) http.Handler {
+ 	})
+ }
+ 
++// RequireAdmin запускается после RequireAuthentication. Роль читается из БД, а не
++// из JWT: выданное или отозванное право действует сразу, даже для старой cookie.
++func (a *AdminAuthorizer) RequireAdmin(next http.Handler) http.Handler {
++	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		userID, ok := authcontext.UserID(r.Context())
++		if !ok {
++			writeUnauthorized(w)
++			return
++		}
++
++		isAdmin, err := a.users.IsAdmin(r.Context(), userID)
++		if err != nil {
++			log.Printf("admin authorization: %v", err)
++			writeError(w, http.StatusInternalServerError, "internal server error")
++			return
++		}
++		if !isAdmin {
++			writeError(w, http.StatusForbidden, "forbidden")
++			return
++		}
++
++		next.ServeHTTP(w, r)
++	})
++}
++
+ func writeUnauthorized(w http.ResponseWriter) {
++	writeError(w, http.StatusUnauthorized, "unauthorized")
++}
++
++func writeError(w http.ResponseWriter, status int, message string) {
+ 	w.Header().Set("Content-Type", "application/json")
+-	w.WriteHeader(http.StatusUnauthorized)
+-	_ = json.NewEncoder(w).Encode(userdto.ErrorResponse{Error: "unauthorized"})
++	w.WriteHeader(status)
++	_ = json.NewEncoder(w).Encode(userdto.ErrorResponse{Error: message})
+ }
+diff --git a/internal/auth/middleware/middleware_test.go b/internal/auth/middleware/middleware_test.go
+index 292541e..bba8ede 100644
+--- a/internal/auth/middleware/middleware_test.go
++++ b/internal/auth/middleware/middleware_test.go
+@@ -1,6 +1,7 @@
+ package middleware
+ 
+ import (
++	"context"
+ 	"errors"
+ 	"net/http"
+ 	"net/http/httptest"
+@@ -16,6 +17,14 @@ type fakeTokenParser struct {
+ 	err    error
+ }
+ 
++type fakeAdminChecker struct {
++	check func(context.Context, uuid.UUID) (bool, error)
++}
++
++func (f *fakeAdminChecker) IsAdmin(ctx context.Context, userID uuid.UUID) (bool, error) {
++	return f.check(ctx, userID)
++}
++
+ func (f *fakeTokenParser) Parse(string) (uuid.UUID, error) {
+ 	return f.userID, f.err
+ }
+@@ -84,3 +93,90 @@ func TestRequireAuthenticationReturns401(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestRequireAdminAllowsAdministrator(t *testing.T) {
++	t.Parallel()
++
++	userID := uuid.New()
++	authorizer := NewAdminAuthorizer(&fakeAdminChecker{
++		check: func(_ context.Context, actualID uuid.UUID) (bool, error) {
++			if actualID != userID {
++				t.Fatalf("admin check id = %v, want %v", actualID, userID)
++			}
++			return true, nil
++		},
++	})
++
++	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++		w.WriteHeader(http.StatusNoContent)
++	})
++	request := httptest.NewRequest(http.MethodGet, "/admin", nil)
++	request = request.WithContext(authcontext.WithUserID(request.Context(), userID))
++	response := httptest.NewRecorder()
++
++	authorizer.RequireAdmin(next).ServeHTTP(response, request)
++
++	if response.Code != http.StatusNoContent {
++		t.Fatalf("status = %d, want %d; body = %s", response.Code, http.StatusNoContent, response.Body.String())
++	}
++}
++
++func TestRequireAdminRejectsRequest(t *testing.T) {
++	t.Parallel()
++
++	tests := []struct {
++		name       string
++		withUserID bool
++		check      func(context.Context, uuid.UUID) (bool, error)
++		wantStatus int
++	}{
++		{
++			name:       "missing authenticated user",
++			withUserID: false,
++			check: func(context.Context, uuid.UUID) (bool, error) {
++				t.Fatal("admin checker must not be called")
++				return false, nil
++			},
++			wantStatus: http.StatusUnauthorized,
++		},
++		{
++			name:       "regular user",
++			withUserID: true,
++			check: func(context.Context, uuid.UUID) (bool, error) {
++				return false, nil
++			},
++			wantStatus: http.StatusForbidden,
++		},
++		{
++			name:       "admin lookup failure",
++			withUserID: true,
++			check: func(context.Context, uuid.UUID) (bool, error) {
++				return false, errors.New("database unavailable")
++			},
++			wantStatus: http.StatusInternalServerError,
++		},
++	}
++
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			t.Parallel()
++
++			request := httptest.NewRequest(http.MethodGet, "/admin", nil)
++			if test.withUserID {
++				request = request.WithContext(authcontext.WithUserID(request.Context(), uuid.New()))
++			}
++			response := httptest.NewRecorder()
++			next := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
++				t.Fatal("protected handler must not be called")
++			})
++
++			NewAdminAuthorizer(&fakeAdminChecker{check: test.check}).
++				RequireAdmin(next).
++				ServeHTTP(response, request)
++
++			if response.Code != test.wantStatus {
++				t.Fatalf("status = %d, want %d; body = %s", response.Code, test.wantStatus, response.Body.String())
++			}
++		})
++	}
++}
+diff --git a/internal/db/models.go b/internal/db/models.go
+index d7ff136..c94797b 100644
+--- a/internal/db/models.go
++++ b/internal/db/models.go
+@@ -254,6 +254,7 @@ type User struct {
+ 	Rating         pgtype.Numeric
+ 	CreatedAt      pgtype.Timestamptz
+ 	UpdatedAt      pgtype.Timestamptz
++	IsAdmin        bool
+ }
+ 
+ type UserBlock struct {
+diff --git a/internal/db/users.sql.go b/internal/db/users.sql.go
+index 049864b..980b4bd 100644
+--- a/internal/db/users.sql.go
++++ b/internal/db/users.sql.go
+@@ -14,7 +14,7 @@ import (
+ const createUser = `-- name: CreateUser :one
+ INSERT INTO users (nickname, password_hash, photo_url, description)
+ VALUES ($1, $2, $3, $4)
+-RETURNING id, nickname, password_hash, photo_url, description, deals_completed, deals_broken, rating, created_at, updated_at
++RETURNING id, nickname, password_hash, photo_url, description, deals_completed, deals_broken, rating, created_at, updated_at, is_admin
+ `
+ 
+ type CreateUserParams struct {
+@@ -43,12 +43,13 @@ func (q *Queries) CreateUser(ctx context.Context, arg CreateUserParams) (User, e
+ 		&i.Rating,
+ 		&i.CreatedAt,
+ 		&i.UpdatedAt,
++		&i.IsAdmin,
+ 	)
+ 	return i, err
+ }
+ 
+ const getUserByID = `-- name: GetUserByID :one
+-SELECT id, nickname, password_hash, photo_url, description, deals_completed, deals_broken, rating, created_at, updated_at FROM users WHERE id = $1
++SELECT id, nickname, password_hash, photo_url, description, deals_completed, deals_broken, rating, created_at, updated_at, is_admin FROM users WHERE id = $1
+ `
+ 
+ func (q *Queries) GetUserByID(ctx context.Context, id pgtype.UUID) (User, error) {
+@@ -65,12 +66,13 @@ func (q *Queries) GetUserByID(ctx context.Context, id pgtype.UUID) (User, error)
+ 		&i.Rating,
+ 		&i.CreatedAt,
+ 		&i.UpdatedAt,
++		&i.IsAdmin,
+ 	)
+ 	return i, err
+ }
+ 
+ const getUserByNickname = `-- name: GetUserByNickname :one
+-SELECT id, nickname, password_hash, photo_url, description, deals_completed, deals_broken, rating, created_at, updated_at FROM users WHERE lower(nickname) = lower($1)
++SELECT id, nickname, password_hash, photo_url, description, deals_completed, deals_broken, rating, created_at, updated_at, is_admin FROM users WHERE lower(nickname) = lower($1)
+ `
+ 
+ // Логин: nickname уникален регистронезависимо, запрос обязан идти через lower(),
+@@ -89,17 +91,37 @@ func (q *Queries) GetUserByNickname(ctx context.Context, nickname string) (User,
+ 		&i.Rating,
+ 		&i.CreatedAt,
+ 		&i.UpdatedAt,
++		&i.IsAdmin,
+ 	)
+ 	return i, err
+ }
+ 
++const isUserAdmin = `-- name: IsUserAdmin :one
++SELECT EXISTS (
++    SELECT 1
++    FROM users
++    WHERE id = $1
++      AND is_admin
++)
++`
++
++// Роль читается из БД при каждом обращении к /admin. Поэтому выданное или отозванное
++// право начинает действовать сразу, а пользователю не нужно получать новый JWT.
++// EXISTS всегда возвращает одну строку: удалённый пользователь считается не админом.
++func (q *Queries) IsUserAdmin(ctx context.Context, userID pgtype.UUID) (bool, error) {
++	row := q.db.QueryRow(ctx, isUserAdmin, userID)
++	var exists bool
++	err := row.Scan(&exists)
++	return exists, err
++}
++
+ const updateUserProfile = `-- name: UpdateUserProfile :one
+ UPDATE users SET
+     nickname    = COALESCE($1, nickname),
+     photo_url   = COALESCE($2, photo_url),
+     description = COALESCE($3, description)
+ WHERE id = $4
+-RETURNING id, nickname, password_hash, photo_url, description, deals_completed, deals_broken, rating, created_at, updated_at
++RETURNING id, nickname, password_hash, photo_url, description, deals_completed, deals_broken, rating, created_at, updated_at, is_admin
+ `
+ 
+ type UpdateUserProfileParams struct {
+@@ -130,6 +152,7 @@ func (q *Queries) UpdateUserProfile(ctx context.Context, arg UpdateUserProfilePa
+ 		&i.Rating,
+ 		&i.CreatedAt,
+ 		&i.UpdatedAt,
++		&i.IsAdmin,
+ 	)
+ 	return i, err
+ }
+diff --git a/internal/user/model/user.go b/internal/user/model/user.go
+index 4595b23..e49a695 100644
+--- a/internal/user/model/user.go
++++ b/internal/user/model/user.go
+@@ -15,6 +15,7 @@ type User struct {
+ 	DealsCompleted int32
+ 	DealsBroken    int32
+ 	Rating         *float64
++	IsAdmin        bool
+ 	CreatedAt      time.Time
+ 	UpdatedAt      time.Time
+ }
+diff --git a/internal/user/repository/repository.go b/internal/user/repository/repository.go
+index 9fb439d..041cd9a 100644
+--- a/internal/user/repository/repository.go
++++ b/internal/user/repository/repository.go
+@@ -59,6 +59,15 @@ func (r *Repository) GetByNickname(ctx context.Context, nickname string) (usermo
+ 	return toModel(found)
+ }
+ 
++func (r *Repository) IsAdmin(ctx context.Context, id uuid.UUID) (bool, error) {
++	isAdmin, err := r.queries.IsUserAdmin(ctx, pgUUID(id))
++	if err != nil {
++		return false, fmt.Errorf("check user admin access: %w", err)
++	}
++
++	return isAdmin, nil
++}
++
+ func (r *Repository) Update(ctx context.Context, id uuid.UUID, changes usermodel.Changes) (usermodel.User, error) {
+ 	updated, err := r.queries.UpdateUserProfile(ctx, db.UpdateUserProfileParams{
+ 		Nickname:    optionalText(changes.Nickname),
+@@ -162,6 +171,7 @@ func toModel(user db.User) (usermodel.User, error) {
+ 		DealsCompleted: user.DealsCompleted,
+ 		DealsBroken:    user.DealsBroken,
+ 		Rating:         rating,
++		IsAdmin:        user.IsAdmin,
+ 		CreatedAt:      user.CreatedAt.Time,
+ 		UpdatedAt:      user.UpdatedAt.Time,
+ 	}, nil
+diff --git a/internal/user/service/service.go b/internal/user/service/service.go
+index cc97158..62f0346 100644
+--- a/internal/user/service/service.go
++++ b/internal/user/service/service.go
+@@ -30,6 +30,7 @@ var (
+ type Repository interface {
+ 	Create(context.Context, usermodel.NewUser) (usermodel.User, error)
+ 	GetByID(context.Context, uuid.UUID) (usermodel.User, error)
++	IsAdmin(context.Context, uuid.UUID) (bool, error)
+ 	Update(context.Context, uuid.UUID, usermodel.Changes) (usermodel.User, error)
+ 	Block(context.Context, uuid.UUID, uuid.UUID) error
+ 	ListBlocked(context.Context, uuid.UUID) ([]usermodel.BlockedUser, error)
+@@ -101,6 +102,15 @@ func (s *Service) GetByID(ctx context.Context, id uuid.UUID) (usermodel.User, er
+ 	return s.repository.GetByID(ctx, id)
+ }
+ 
++func (s *Service) IsAdmin(ctx context.Context, id uuid.UUID) (bool, error) {
++	isAdmin, err := s.repository.IsAdmin(ctx, id)
++	if err != nil {
++		return false, fmt.Errorf("check admin access: %w", err)
++	}
++
++	return isAdmin, nil
++}
++
+ func (s *Service) Update(ctx context.Context, id uuid.UUID, input UpdateInput) (usermodel.User, error) {
+ 	if input.Nickname == nil && input.PhotoURL == nil && input.Description == nil {
+ 		return usermodel.User{}, validationError("at least one field must be provided")
+diff --git a/internal/user/service/service_test.go b/internal/user/service/service_test.go
+index 5b2bebf..307a5e4 100644
+--- a/internal/user/service/service_test.go
++++ b/internal/user/service/service_test.go
+@@ -14,6 +14,7 @@ import (
+ type fakeRepository struct {
+ 	create      func(context.Context, usermodel.NewUser) (usermodel.User, error)
+ 	get         func(context.Context, uuid.UUID) (usermodel.User, error)
++	isAdmin     func(context.Context, uuid.UUID) (bool, error)
+ 	update      func(context.Context, uuid.UUID, usermodel.Changes) (usermodel.User, error)
+ 	block       func(context.Context, uuid.UUID, uuid.UUID) error
+ 	listBlocked func(context.Context, uuid.UUID) ([]usermodel.BlockedUser, error)
+@@ -28,6 +29,13 @@ func (f *fakeRepository) GetByID(ctx context.Context, id uuid.UUID) (usermodel.U
+ 	return f.get(ctx, id)
+ }
+ 
++func (f *fakeRepository) IsAdmin(ctx context.Context, id uuid.UUID) (bool, error) {
++	if f.isAdmin == nil {
++		return false, nil
++	}
++	return f.isAdmin(ctx, id)
++}
++
+ func (f *fakeRepository) Update(ctx context.Context, id uuid.UUID, changes usermodel.Changes) (usermodel.User, error) {
+ 	return f.update(ctx, id, changes)
+ }
+diff --git a/migrations/00007_admin_access.sql b/migrations/00007_admin_access.sql
+new file mode 100644
+index 0000000..550b847
+--- /dev/null
++++ b/migrations/00007_admin_access.sql
+@@ -0,0 +1,11 @@
++-- +goose Up
++
++-- Администратор остаётся обычным пользователем и входит через общий /auth/login.
++-- Отдельная таблица admins дублировала бы nickname, пароль и профиль пользователя.
++ALTER TABLE users
++    ADD COLUMN is_admin boolean NOT NULL DEFAULT false;
++
++-- +goose Down
++
++ALTER TABLE users
++    DROP COLUMN is_admin;
+diff --git a/queries/users.sql b/queries/users.sql
+index 1107ad8..4b46676 100644
+--- a/queries/users.sql
++++ b/queries/users.sql
+@@ -11,6 +11,17 @@ SELECT * FROM users WHERE id = $1;
+ -- name: GetUserByNickname :one
+ SELECT * FROM users WHERE lower(nickname) = lower(sqlc.arg(nickname));
+ 
++-- Роль читается из БД при каждом обращении к /admin. Поэтому выданное или отозванное
++-- право начинает действовать сразу, а пользователю не нужно получать новый JWT.
++-- EXISTS всегда возвращает одну строку: удалённый пользователь считается не админом.
++-- name: IsUserAdmin :one
++SELECT EXISTS (
++    SELECT 1
++    FROM users
++    WHERE id = sqlc.arg(user_id)
++      AND is_admin
++);
++
+ -- TODO: NULL в аргументе означает «не менять поле», поэтому сбросить photo_url обратно
+ -- в NULL этим запросом нельзя. Понадобится отдельный ClearUserPhoto.
+ -- name: UpdateUserProfile :one

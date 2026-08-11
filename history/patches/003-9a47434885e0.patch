@@ -1,0 +1,1625 @@
+From 9a47434885e08f54a825ff231ed1c5b19d6eff02 Mon Sep 17 00:00:00 2001
+From: Samir Shaidullin <srshaydullin@edu.hse.ru>
+Date: Tue, 4 Aug 2026 18:40:10 +0300
+Subject: [PATCH] feat: add user authentication and authorization
+
+
+diff --git a/.env.example b/.env.example
+index 2a04252..062fff3 100644
+--- a/.env.example
++++ b/.env.example
+@@ -9,3 +9,9 @@ POSTGRES_PORT=5432
+ DATABASE_URL=postgres://app:app@localhost:5432/chain_of_trades?sslmode=disable
+ 
+ HTTP_ADDR=:8080
++
++# Минимум 32 символа. Для реального окружения сгенерировать случайное значение.
++JWT_SECRET=local-dev-secret-change-me-1234567890
++
++# false позволяет использовать cookie через локальный HTTP; в production должно быть true.
++COOKIE_SECURE=false
+diff --git a/README.md b/README.md
+index 18f5551..09696f4 100644
+--- a/README.md
++++ b/README.md
+@@ -4,8 +4,8 @@ MVP сервиса многостороннего обмена: пользова
+ получить взамен, сервис собирает участников в цепочку, где каждый отдаёт ненужное и
+ получает нужное.
+ 
+-Пока в репозитории только слой данных — схема БД и миграции. API и frontend приезжают
+-следующими задачами.
++В backend уже есть схема БД, CRU пользователей, вход по JWT и защита обновления профиля.
++Остальные части API и frontend добавляются отдельными задачами.
+ 
+ ## Запуск БД
+ 
+@@ -25,5 +25,10 @@ make smoke   # проверяет схему на живой БД
+ | `queries/` | SQL-запросы, из которых sqlc генерирует Go-код |
+ | `internal/db/` | Сгенерированный sqlc код — РУКАМИ НЕ ПРАВИТЬ! Только `make sqlc` |
+ | `cmd/migrate/` | Накат миграций (`up`, `down`, `status`, `reset`) |
++| `cmd/api/` | Точка запуска HTTP API |
+ | `db/smoke.sql` | Проверка констрейнтов и триггеров на живой БД |
+ | `docs/db.md` | Схема, обоснование выбора PostgreSQL и типов данных |
++| `docs/users.md` | CRU пользователей, маршруты и коды ответа |
++| `docs/auth.md` | Вход, JWT, cookie и защищённые маршруты |
++| `internal/user/` | Handler, service, repository, DTO и model пользователей |
++| `internal/auth/` | Вход, JWT и middleware аутентификации |
+diff --git a/cmd/api/main.go b/cmd/api/main.go
+index a294892..276de86 100644
+--- a/cmd/api/main.go
++++ b/cmd/api/main.go
+@@ -9,6 +9,10 @@ import (
+ 	"github.com/go-chi/chi/v5"
+ 	"github.com/go-chi/chi/v5/middleware"
+ 
++	authhandler "github.com/sweetlife999/chain-of-trades-avito/internal/auth/handler"
++	authmiddleware "github.com/sweetlife999/chain-of-trades-avito/internal/auth/middleware"
++	authservice "github.com/sweetlife999/chain-of-trades-avito/internal/auth/service"
++	authtoken "github.com/sweetlife999/chain-of-trades-avito/internal/auth/token"
+ 	"github.com/sweetlife999/chain-of-trades-avito/internal/config"
+ 	"github.com/sweetlife999/chain-of-trades-avito/internal/database"
+ 	db "github.com/sweetlife999/chain-of-trades-avito/internal/db"
+@@ -17,6 +21,8 @@ import (
+ 	userservice "github.com/sweetlife999/chain-of-trades-avito/internal/user/service"
+ )
+ 
++const authTokenTTL = 12 * time.Hour
++
+ func main() {
+ 	cfg, err := config.Load()
+ 	if err != nil {
+@@ -36,8 +42,16 @@ func main() {
+ 	router.Use(middleware.Recoverer)
+ 
+ 	queries := db.New(pool)
+-	users := userservice.New(userrepository.New(queries))
+-	userhandler.New(users).RegisterRoutes(router)
++	usersRepository := userrepository.New(queries)
++	users := userservice.New(usersRepository)
++
++	tokens := authtoken.NewManager(cfg.JWTSecret, authTokenTTL)
++	authenticator := authmiddleware.New(tokens)
++	auth := authservice.New(usersRepository, tokens)
++
++	userhandler.New(users).RegisterRoutes(router, authenticator.RequireAuthentication)
++	authhandler.New(auth, cfg.CookieSecure, authTokenTTL).
++		RegisterRoutes(router, authenticator.RequireAuthentication)
+ 
+ 	router.Get("/health", func(w http.ResponseWriter, _ *http.Request) {
+ 		w.Header().Set("Content-Type", "application/json")
+diff --git a/docs/auth.md b/docs/auth.md
+new file mode 100644
+index 0000000..37cbbe8
+--- /dev/null
++++ b/docs/auth.md
+@@ -0,0 +1,238 @@
++# Аутентификация и авторизация
++
++Этот модуль позволяет пользователю войти в систему, оставаться авторизованным между
++запросами и обращаться к защищённым маршрутам.
++
++Два похожих термина означают разные вещи:
++
++- **аутентификация** отвечает на вопрос «кто делает запрос?»;
++- **авторизация** отвечает на вопрос «разрешено ли этому пользователю действие?».
++
++Например, JWT подтверждает, что запрос отправил определённый пользователь — это
++аутентификация. Сравнение его ID с ID профиля перед обновлением — авторизация.
++
++## Как работает вход
++
++```text
++nickname + password
++        ↓
++поиск пользователя в PostgreSQL
++        ↓
++сравнение пароля с bcrypt-хешем
++        ↓
++создание подписанного JWT на 12 часов
++        ↓
++JWT сохраняется в HttpOnly cookie
++```
++
++JWT содержит ID пользователя и время окончания действия. Он подписан секретом backend,
++поэтому изменить ID или срок действия незаметно не получится. JWT не шифруется, поэтому
++в него нельзя класть пароль или другие секретные данные.
++
++## Маршруты
++
++| Метод и путь | Что делает | Успешный ответ |
++|---|---|---|
++| `POST /auth/login` | Проверяет nickname и password, создаёт cookie | `200 OK` |
++| `POST /auth/logout` | Удаляет cookie | `204 No Content` |
++| `GET /auth/me` | Возвращает текущего пользователя | `200 OK` |
++
++Регистрация остаётся в модуле пользователей: `POST /users`.
++
++### Вход
++
++```http
++POST /auth/login
++Content-Type: application/json
++```
++
++```json
++{
++  "nickname": "Samir",
++  "password": "password123"
++}
++```
++
++Nickname ищется без учёта регистра, поэтому `Samir` и `samir` относятся к одному
++пользователю. Пароль сравнивается с bcrypt-хешем из БД. Открытый пароль и
++`password_hash` не возвращаются клиенту.
++
++При успешном входе backend возвращает безопасные данные пользователя и добавляет
++заголовок `Set-Cookie`:
++
++```text
++access_token=<JWT>; Path=/; Max-Age=43200; HttpOnly; SameSite=Lax
++```
++
++JWT не передаётся в JSON. Браузер сохраняет cookie и затем автоматически прикладывает её
++к запросам на тот же сайт.
++
++При неизвестном nickname и неправильном пароле возвращается одинаковая ошибка. По ней
++нельзя определить, зарегистрирован ли конкретный nickname:
++
++```json
++{
++  "error": "invalid nickname or password"
++}
++```
++
++### Текущий пользователь
++
++```http
++GET /auth/me
++Cookie: access_token=<JWT>
++```
++
++Middleware проверяет cookie до вызова handler:
++
++1. Cookie существует и не пустая.
++2. Токен подписан ожидаемым секретом.
++3. Используется только алгоритм `HS256`.
++4. Присутствует срок действия `exp`, и он ещё не истёк.
++5. Поле `sub` содержит корректный UUID пользователя.
++
++После проверки ID пользователя записывается в `context` текущего HTTP-запроса. Handler
++`GET /auth/me` получает этот ID из context, загружает пользователя из БД и возвращает
++его без `password_hash`.
++
++### Выход
++
++```http
++POST /auth/logout
++```
++
++Backend отправляет cookie с пустым значением и прошедшим сроком действия. Браузер
++удаляет её. Сам JWT нельзя отозвать на сервере раньше срока, но после удаления cookie
++браузер перестаёт его отправлять.
++
++## Защита профиля
++
++Маршрут `PATCH /users/{id}` требует аутентификацию. После проверки JWT ID текущего
++пользователя сравнивается с `{id}` в адресе:
++
++- ID совпадают — профиль можно изменить;
++- cookie отсутствует или токен некорректен — `401 Unauthorized`;
++- пользователь пытается изменить другой профиль — `403 Forbidden`.
++
++Получение профиля через `GET /users/{id}` и регистрация через `POST /users` остаются
++публичными для MVP.
++
++## Что хранится в JWT
++
++Используются стандартные claims:
++
++| Claim | Значение |
++|---|---|
++| `iss` | Имя сервиса `chain-of-trades-avito` |
++| `sub` | UUID пользователя |
++| `iat` | Время создания токена |
++| `exp` | Время окончания действия через 12 часов |
++
++Подпись создаётся алгоритмом `HS256`. При чтении токена backend явно разрешает только
++этот алгоритм, а также проверяет подпись, issuer и expiration.
++
++## Cookie
++
++| Параметр | Зачем нужен |
++|---|---|
++| `HttpOnly` | JavaScript в браузере не может прочитать JWT |
++| `SameSite=Lax` | Снижает риск отправки cookie в нежелательных межсайтовых запросах |
++| `Path=/` | Cookie работает для всех маршрутов API |
++| `Max-Age=43200` | Cookie живёт 12 часов, как и JWT |
++| `Secure` | В production разрешает отправку cookie только через HTTPS |
++
++Для локальной разработки используется обычный HTTP, поэтому `COOKIE_SECURE=false`. В
++production эта переменная должна быть равна `true`.
++
++## Коды ответа
++
++| Код | Когда возвращается |
++|---|---|
++| `200 OK` | Вход выполнен или текущий пользователь получен |
++| `204 No Content` | Выход выполнен, тела ответа нет |
++| `400 Bad Request` | Некорректный JSON входа |
++| `401 Unauthorized` | Неверные данные входа, cookie отсутствует или JWT не прошёл проверку |
++| `403 Forbidden` | Пользователь пытается изменить чужой профиль |
++| `500 Internal Server Error` | Непредвиденная ошибка backend |
++
++## Где находится код
++
++```text
++internal/auth/
++├── authcontext/  — сохраняет и читает ID пользователя из context
++├── dto/          — JSON запроса на вход и ошибки
++├── handler/      — маршруты login, logout и me
++├── middleware/   — проверяет cookie и JWT
++├── service/      — проверяет пароль и создаёт токен
++└── token/        — подписывает и разбирает JWT
++```
++
++Модуль использует существующий `internal/user/repository`: по nickname он получает
++пользователя с хешем для проверки пароля, а по ID — данные для `/auth/me`.
++
++## Настройка
++
++В `.env` нужны две переменные:
++
++```dotenv
++JWT_SECRET=<случайная строка длиной не меньше 32 символов>
++COOKIE_SECURE=false
++```
++
++Настоящий `JWT_SECRET` хранится только в `.env`, который игнорируется Git. В репозитории
++есть лишь пример `.env.example`.
++
++## Запуск и ручная проверка
++
++```bash
++make up
++make run
++```
++
++Сначала зарегистрировать пользователя:
++
++```bash
++curl -i -X POST http://localhost:8080/users \
++  -H 'Content-Type: application/json' \
++  -d '{"nickname":"Samir","password":"password123"}'
++```
++
++Войти и сохранить cookie во временный файл:
++
++```bash
++curl -i -c /tmp/auth.cookies -X POST http://localhost:8080/auth/login \
++  -H 'Content-Type: application/json' \
++  -d '{"nickname":"Samir","password":"password123"}'
++```
++
++Получить текущего пользователя:
++
++```bash
++curl -i -b /tmp/auth.cookies http://localhost:8080/auth/me
++```
++
++Выйти:
++
++```bash
++curl -i -b /tmp/auth.cookies -X POST http://localhost:8080/auth/logout
++```
++
++Автоматические проверки запускаются командой:
++
++```bash
++go test ./...
++```
++
++Тесты отдельно проверяют правильный и неправильный пароль, подпись, алгоритм и срок
++действия JWT, middleware, параметры cookie, маршруты и коды `401`/`403`.
++
++## Ограничения MVP
++
++- refresh-токенов нет — через 12 часов нужно войти снова;
++- ролей и прав администратора нет;
++- восстановления пароля нет;
++- входа через сторонние сервисы нет;
++- серверного списка отозванных JWT нет.
++
++Для текущего MVP этого достаточно: пользователь может зарегистрироваться, войти,
++получить свой профиль, безопасно изменить его и выйти.
+diff --git a/docs/users.md b/docs/users.md
+index 3253210..c47b8d8 100644
+--- a/docs/users.md
++++ b/docs/users.md
+@@ -93,6 +93,10 @@ Content-Type: application/json
+ Можно изменить `nickname`, `photo_url` и `description`. Нужно передать хотя бы одно из
+ этих полей. Пароль этим маршрутом не меняется.
+ 
++Маршрут защищён авторизацией. Без действующей cookie backend возвращает
++`401 Unauthorized`, а при попытке изменить чужой профиль — `403 Forbidden`. Подробнее —
++в [документации авторизации](auth.md).
++
+ ## Проверка данных
+ 
+ - nickname после очистки должен содержать от 3 до 32 символов;
+@@ -147,8 +151,6 @@ sqlc — генерирует типобезопасный Go-код из querie
+ 
+ ## Ограничения текущей версии
+ 
+-- Авторизация ещё не подключена, поэтому `PATCH /users/{id}` пока технически не проверяет,
+-  что пользователь изменяет именно свой профиль. Это будет добавлено в issue #8.
+ - Сбросить `photo_url` обратно в SQL `NULL` пока нельзя. Фотографию можно заменить, а
+   отдельная операция очистки появится при необходимости.
+ - Удаление пользователя для MVP не реализуется.
+diff --git a/go.mod b/go.mod
+index 675307b..be2d166 100644
+--- a/go.mod
++++ b/go.mod
+@@ -4,6 +4,7 @@ go 1.25.7
+ 
+ require (
+ 	github.com/go-chi/chi/v5 v5.3.1
++	github.com/golang-jwt/jwt/v5 v5.3.1
+ 	github.com/google/uuid v1.6.0
+ 	github.com/jackc/pgx/v5 v5.10.0
+ 	github.com/pressly/goose/v3 v3.27.3
+diff --git a/go.sum b/go.sum
+index 38b585c..8ee6d8d 100644
+--- a/go.sum
++++ b/go.sum
+@@ -5,6 +5,8 @@ github.com/dustin/go-humanize v1.0.1 h1:GzkhY7T5VNhEkwH0PVJgjz+fX1rhBrR7pRT3mDkp
+ github.com/dustin/go-humanize v1.0.1/go.mod h1:Mu1zIs6XwVuF/gI1OepvI0qD18qycQx+mFykh5fBlto=
+ github.com/go-chi/chi/v5 v5.3.1 h1:3j4HZLGZQ3JpMCrPJF/Jl3mYJfWLKBfNJ6quurUGCf8=
+ github.com/go-chi/chi/v5 v5.3.1/go.mod h1:R+tYY2hNuVUUjxoPtqUdgBqevM9s9njzkTLutVsOCto=
++github.com/golang-jwt/jwt/v5 v5.3.1 h1:kYf81DTWFe7t+1VvL7eS+jKFVWaUnK9cB1qbwn63YCY=
++github.com/golang-jwt/jwt/v5 v5.3.1/go.mod h1:fxCRLWMO43lRc8nhHWY6LGqRcf+1gQWArsqaEUEa5bE=
+ github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
+ github.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=
+ github.com/jackc/pgpassfile v1.0.0 h1:/6Hmqy13Ss2zCq62VdNG8tM1wchn8zjSGOBJ6icpsIM=
+diff --git a/internal/auth/authcontext/context.go b/internal/auth/authcontext/context.go
+new file mode 100644
+index 0000000..d4e798d
+--- /dev/null
++++ b/internal/auth/authcontext/context.go
+@@ -0,0 +1,18 @@
++package authcontext
++
++import (
++	"context"
++
++	"github.com/google/uuid"
++)
++
++type userIDKey struct{}
++
++func WithUserID(ctx context.Context, userID uuid.UUID) context.Context {
++	return context.WithValue(ctx, userIDKey{}, userID)
++}
++
++func UserID(ctx context.Context) (uuid.UUID, bool) {
++	userID, ok := ctx.Value(userIDKey{}).(uuid.UUID)
++	return userID, ok
++}
+diff --git a/internal/auth/dto/dto.go b/internal/auth/dto/dto.go
+new file mode 100644
+index 0000000..aee5d6e
+--- /dev/null
++++ b/internal/auth/dto/dto.go
+@@ -0,0 +1,10 @@
++package dto
++
++type LoginRequest struct {
++	Nickname string `json:"nickname"`
++	Password string `json:"password"`
++}
++
++type ErrorResponse struct {
++	Error string `json:"error"`
++}
+diff --git a/internal/auth/handler/handler.go b/internal/auth/handler/handler.go
+new file mode 100644
+index 0000000..f5d2a01
+--- /dev/null
++++ b/internal/auth/handler/handler.go
+@@ -0,0 +1,157 @@
++package handler
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"io"
++	"log"
++	"net/http"
++	"time"
++
++	"github.com/go-chi/chi/v5"
++	"github.com/google/uuid"
++
++	authcontext "github.com/sweetlife999/chain-of-trades-avito/internal/auth/authcontext"
++	authdto "github.com/sweetlife999/chain-of-trades-avito/internal/auth/dto"
++	authmiddleware "github.com/sweetlife999/chain-of-trades-avito/internal/auth/middleware"
++	authservice "github.com/sweetlife999/chain-of-trades-avito/internal/auth/service"
++	userdto "github.com/sweetlife999/chain-of-trades-avito/internal/user/dto"
++	usermodel "github.com/sweetlife999/chain-of-trades-avito/internal/user/model"
++)
++
++const maxRequestBodyBytes = 1 << 20
++
++type Service interface {
++	Login(context.Context, authservice.LoginInput) (authservice.LoginResult, error)
++	CurrentUser(context.Context, uuid.UUID) (usermodel.User, error)
++}
++
++type Handler struct {
++	service      Service
++	cookieSecure bool
++	cookieTTL    time.Duration
++}
++
++func New(service Service, cookieSecure bool, cookieTTL time.Duration) *Handler {
++	return &Handler{
++		service:      service,
++		cookieSecure: cookieSecure,
++		cookieTTL:    cookieTTL,
++	}
++}
++
++func (h *Handler) RegisterRoutes(router chi.Router, requireAuth func(http.Handler) http.Handler) {
++	router.Route("/auth", func(router chi.Router) {
++		router.Post("/login", h.login)
++		router.Post("/logout", h.logout)
++		router.With(requireAuth).Get("/me", h.me)
++	})
++}
++
++func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
++	var request authdto.LoginRequest
++	if err := decodeJSON(w, r, &request); err != nil {
++		writeError(w, http.StatusBadRequest, "invalid request body")
++		return
++	}
++
++	result, err := h.service.Login(r.Context(), authservice.LoginInput{
++		Nickname: request.Nickname,
++		Password: request.Password,
++	})
++	if err != nil {
++		handleServiceError(w, err)
++		return
++	}
++
++	h.setAccessCookie(w, result.Token, result.ExpiresAt)
++	writeJSON(w, http.StatusOK, userdto.FromModel(result.User))
++}
++
++func (h *Handler) logout(w http.ResponseWriter, _ *http.Request) {
++	h.clearAccessCookie(w)
++	w.WriteHeader(http.StatusNoContent)
++}
++
++func (h *Handler) me(w http.ResponseWriter, r *http.Request) {
++	userID, ok := authcontext.UserID(r.Context())
++	if !ok {
++		writeError(w, http.StatusUnauthorized, "unauthorized")
++		return
++	}
++
++	user, err := h.service.CurrentUser(r.Context(), userID)
++	if err != nil {
++		handleServiceError(w, err)
++		return
++	}
++
++	writeJSON(w, http.StatusOK, userdto.FromModel(user))
++}
++
++func (h *Handler) setAccessCookie(w http.ResponseWriter, value string, expiresAt time.Time) {
++	http.SetCookie(w, &http.Cookie{
++		Name:     authmiddleware.CookieName,
++		Value:    value,
++		Path:     "/",
++		Expires:  expiresAt,
++		MaxAge:   int(h.cookieTTL.Seconds()),
++		HttpOnly: true,
++		Secure:   h.cookieSecure,
++		SameSite: http.SameSiteLaxMode,
++	})
++}
++
++func (h *Handler) clearAccessCookie(w http.ResponseWriter) {
++	http.SetCookie(w, &http.Cookie{
++		Name:     authmiddleware.CookieName,
++		Value:    "",
++		Path:     "/",
++		Expires:  time.Unix(1, 0).UTC(),
++		MaxAge:   -1,
++		HttpOnly: true,
++		Secure:   h.cookieSecure,
++		SameSite: http.SameSiteLaxMode,
++	})
++}
++
++func decodeJSON(w http.ResponseWriter, r *http.Request, destination any) error {
++	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
++	decoder := json.NewDecoder(r.Body)
++	decoder.DisallowUnknownFields()
++
++	if err := decoder.Decode(destination); err != nil {
++		return err
++	}
++
++	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
++		return errors.New("request body must contain one JSON object")
++	}
++
++	return nil
++}
++
++func handleServiceError(w http.ResponseWriter, err error) {
++	switch {
++	case errors.Is(err, authservice.ErrInvalidCredentials):
++		writeError(w, http.StatusUnauthorized, "invalid nickname or password")
++	case errors.Is(err, authservice.ErrUnauthorized):
++		writeError(w, http.StatusUnauthorized, "unauthorized")
++	default:
++		log.Printf("auth handler: %v", err)
++		writeError(w, http.StatusInternalServerError, "internal server error")
++	}
++}
++
++func writeError(w http.ResponseWriter, status int, message string) {
++	writeJSON(w, status, authdto.ErrorResponse{Error: message})
++}
++
++func writeJSON(w http.ResponseWriter, status int, value any) {
++	w.Header().Set("Content-Type", "application/json")
++	w.WriteHeader(status)
++	if err := json.NewEncoder(w).Encode(value); err != nil {
++		log.Printf("encode JSON response: %v", err)
++	}
++}
+diff --git a/internal/auth/handler/handler_test.go b/internal/auth/handler/handler_test.go
+new file mode 100644
+index 0000000..6e80740
+--- /dev/null
++++ b/internal/auth/handler/handler_test.go
+@@ -0,0 +1,206 @@
++package handler
++
++import (
++	"context"
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/go-chi/chi/v5"
++	"github.com/google/uuid"
++
++	authcontext "github.com/sweetlife999/chain-of-trades-avito/internal/auth/authcontext"
++	authservice "github.com/sweetlife999/chain-of-trades-avito/internal/auth/service"
++	usermodel "github.com/sweetlife999/chain-of-trades-avito/internal/user/model"
++)
++
++type fakeService struct {
++	login       func(context.Context, authservice.LoginInput) (authservice.LoginResult, error)
++	currentUser func(context.Context, uuid.UUID) (usermodel.User, error)
++}
++
++func (f *fakeService) Login(ctx context.Context, input authservice.LoginInput) (authservice.LoginResult, error) {
++	return f.login(ctx, input)
++}
++
++func (f *fakeService) CurrentUser(ctx context.Context, userID uuid.UUID) (usermodel.User, error) {
++	return f.currentUser(ctx, userID)
++}
++
++func TestLoginReturnsSafeUserAndHttpOnlyCookie(t *testing.T) {
++	t.Parallel()
++
++	userID := uuid.New()
++	expiresAt := time.Now().Add(12 * time.Hour).UTC()
++	service := &fakeService{
++		login: func(_ context.Context, input authservice.LoginInput) (authservice.LoginResult, error) {
++			if input.Nickname != "Samir" || input.Password != "password123" {
++				t.Fatalf("Login() input = %#v", input)
++			}
++			return authservice.LoginResult{
++				User: usermodel.User{
++					ID:           userID,
++					Nickname:     "Samir",
++					PasswordHash: "must-not-be-returned",
++				},
++				Token:     "signed-token",
++				ExpiresAt: expiresAt,
++			}, nil
++		},
++	}
++
++	response := performRequest(service, true, 12*time.Hour, http.MethodPost, "/auth/login", `{
++		"nickname":"Samir",
++		"password":"password123"
++	}`, passThroughAuth)
++
++	if response.Code != http.StatusOK {
++		t.Fatalf("status = %d, want %d; body = %s", response.Code, http.StatusOK, response.Body.String())
++	}
++	if strings.Contains(response.Body.String(), "password") {
++		t.Fatalf("response exposes password data: %s", response.Body.String())
++	}
++
++	cookies := response.Result().Cookies()
++	if len(cookies) != 1 {
++		t.Fatalf("cookies count = %d, want 1", len(cookies))
++	}
++	cookie := cookies[0]
++	if cookie.Name != "access_token" || cookie.Value != "signed-token" {
++		t.Fatalf("cookie = %#v", cookie)
++	}
++	if !cookie.HttpOnly || !cookie.Secure || cookie.SameSite != http.SameSiteLaxMode {
++		t.Fatalf("cookie security flags = %#v", cookie)
++	}
++	if cookie.MaxAge != int((12*time.Hour).Seconds()) || !cookie.Expires.Equal(expiresAt.Truncate(time.Second)) {
++		t.Fatalf("cookie lifetime = %#v", cookie)
++	}
++}
++
++func TestLoginReturns401ForInvalidCredentials(t *testing.T) {
++	t.Parallel()
++
++	service := &fakeService{
++		login: func(context.Context, authservice.LoginInput) (authservice.LoginResult, error) {
++			return authservice.LoginResult{}, authservice.ErrInvalidCredentials
++		},
++	}
++
++	response := performRequest(service, false, 12*time.Hour, http.MethodPost, "/auth/login", `{
++		"nickname":"Samir",
++		"password":"wrong-password"
++	}`, passThroughAuth)
++
++	if response.Code != http.StatusUnauthorized {
++		t.Fatalf("status = %d, want %d; body = %s", response.Code, http.StatusUnauthorized, response.Body.String())
++	}
++	if len(response.Result().Cookies()) != 0 {
++		t.Fatal("invalid login must not create a cookie")
++	}
++}
++
++func TestLogoutClearsCookie(t *testing.T) {
++	t.Parallel()
++
++	response := performRequest(&fakeService{}, false, 12*time.Hour, http.MethodPost, "/auth/logout", "", passThroughAuth)
++	if response.Code != http.StatusNoContent {
++		t.Fatalf("status = %d, want %d", response.Code, http.StatusNoContent)
++	}
++
++	cookies := response.Result().Cookies()
++	if len(cookies) != 1 {
++		t.Fatalf("cookies count = %d, want 1", len(cookies))
++	}
++	if cookies[0].Value != "" || cookies[0].MaxAge >= 0 || !cookies[0].Expires.Before(time.Now()) {
++		t.Fatalf("logout cookie = %#v", cookies[0])
++	}
++}
++
++func TestMeReturnsCurrentUserWithoutPasswordHash(t *testing.T) {
++	t.Parallel()
++
++	userID := uuid.New()
++	service := &fakeService{
++		currentUser: func(_ context.Context, actualID uuid.UUID) (usermodel.User, error) {
++			if actualID != userID {
++				t.Fatalf("CurrentUser() id = %v, want %v", actualID, userID)
++			}
++			return usermodel.User{
++				ID:           userID,
++				Nickname:     "Samir",
++				PasswordHash: "must-not-be-returned",
++			}, nil
++		},
++	}
++
++	response := performRequest(service, false, 12*time.Hour, http.MethodGet, "/auth/me", "", authenticateAs(userID))
++	if response.Code != http.StatusOK {
++		t.Fatalf("status = %d, want %d; body = %s", response.Code, http.StatusOK, response.Body.String())
++	}
++	if strings.Contains(response.Body.String(), "password") {
++		t.Fatalf("response exposes password data: %s", response.Body.String())
++	}
++}
++
++func TestMeReturns401WhenCurrentUserIsMissing(t *testing.T) {
++	t.Parallel()
++
++	service := &fakeService{
++		currentUser: func(context.Context, uuid.UUID) (usermodel.User, error) {
++			return usermodel.User{}, authservice.ErrUnauthorized
++		},
++	}
++
++	response := performRequest(service, false, 12*time.Hour, http.MethodGet, "/auth/me", "", authenticateAs(uuid.New()))
++	if response.Code != http.StatusUnauthorized {
++		t.Fatalf("status = %d, want %d; body = %s", response.Code, http.StatusUnauthorized, response.Body.String())
++	}
++}
++
++func TestLoginRejectsInvalidJSON(t *testing.T) {
++	t.Parallel()
++
++	service := &fakeService{
++		login: func(context.Context, authservice.LoginInput) (authservice.LoginResult, error) {
++			return authservice.LoginResult{}, errors.New("must not be called")
++		},
++	}
++	response := performRequest(service, false, 12*time.Hour, http.MethodPost, "/auth/login", `{"unknown":true}`, passThroughAuth)
++	if response.Code != http.StatusBadRequest {
++		t.Fatalf("status = %d, want %d; body = %s", response.Code, http.StatusBadRequest, response.Body.String())
++	}
++}
++
++func performRequest(
++	service Service,
++	cookieSecure bool,
++	cookieTTL time.Duration,
++	method string,
++	path string,
++	body string,
++	requireAuth func(http.Handler) http.Handler,
++) *httptest.ResponseRecorder {
++	router := chi.NewRouter()
++	New(service, cookieSecure, cookieTTL).RegisterRoutes(router, requireAuth)
++
++	request := httptest.NewRequest(method, path, strings.NewReader(body))
++	request.Header.Set("Content-Type", "application/json")
++	response := httptest.NewRecorder()
++	router.ServeHTTP(response, request)
++	return response
++}
++
++func authenticateAs(userID uuid.UUID) func(http.Handler) http.Handler {
++	return func(next http.Handler) http.Handler {
++		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			next.ServeHTTP(w, r.WithContext(authcontext.WithUserID(r.Context(), userID)))
++		})
++	}
++}
++
++func passThroughAuth(next http.Handler) http.Handler {
++	return next
++}
+diff --git a/internal/auth/middleware/middleware.go b/internal/auth/middleware/middleware.go
+new file mode 100644
+index 0000000..9535b8e
+--- /dev/null
++++ b/internal/auth/middleware/middleware.go
+@@ -0,0 +1,50 @@
++package middleware
++
++import (
++	"encoding/json"
++	"net/http"
++
++	"github.com/google/uuid"
++
++	authcontext "github.com/sweetlife999/chain-of-trades-avito/internal/auth/authcontext"
++	authdto "github.com/sweetlife999/chain-of-trades-avito/internal/auth/dto"
++)
++
++const CookieName = "access_token"
++
++type TokenParser interface {
++	Parse(string) (uuid.UUID, error)
++}
++
++type Authenticator struct {
++	tokens TokenParser
++}
++
++func New(tokens TokenParser) *Authenticator {
++	return &Authenticator{tokens: tokens}
++}
++
++func (a *Authenticator) RequireAuthentication(next http.Handler) http.Handler {
++	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		cookie, err := r.Cookie(CookieName)
++		if err != nil || cookie.Value == "" {
++			writeUnauthorized(w)
++			return
++		}
++
++		userID, err := a.tokens.Parse(cookie.Value)
++		if err != nil {
++			writeUnauthorized(w)
++			return
++		}
++
++		ctx := authcontext.WithUserID(r.Context(), userID)
++		next.ServeHTTP(w, r.WithContext(ctx))
++	})
++}
++
++func writeUnauthorized(w http.ResponseWriter) {
++	w.Header().Set("Content-Type", "application/json")
++	w.WriteHeader(http.StatusUnauthorized)
++	_ = json.NewEncoder(w).Encode(authdto.ErrorResponse{Error: "unauthorized"})
++}
+diff --git a/internal/auth/middleware/middleware_test.go b/internal/auth/middleware/middleware_test.go
+new file mode 100644
+index 0000000..292541e
+--- /dev/null
++++ b/internal/auth/middleware/middleware_test.go
+@@ -0,0 +1,86 @@
++package middleware
++
++import (
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	"github.com/google/uuid"
++
++	authcontext "github.com/sweetlife999/chain-of-trades-avito/internal/auth/authcontext"
++)
++
++type fakeTokenParser struct {
++	userID uuid.UUID
++	err    error
++}
++
++func (f *fakeTokenParser) Parse(string) (uuid.UUID, error) {
++	return f.userID, f.err
++}
++
++func TestRequireAuthenticationAddsUserIDToContext(t *testing.T) {
++	t.Parallel()
++
++	wantID := uuid.New()
++	authenticator := New(&fakeTokenParser{userID: wantID})
++	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		actualID, ok := authcontext.UserID(r.Context())
++		if !ok || actualID != wantID {
++			t.Fatalf("context user id = %v, %v; want %v, true", actualID, ok, wantID)
++		}
++		w.WriteHeader(http.StatusNoContent)
++	})
++
++	request := httptest.NewRequest(http.MethodGet, "/protected", nil)
++	request.AddCookie(&http.Cookie{Name: CookieName, Value: "valid-token"})
++	response := httptest.NewRecorder()
++	authenticator.RequireAuthentication(next).ServeHTTP(response, request)
++
++	if response.Code != http.StatusNoContent {
++		t.Fatalf("status = %d, want %d", response.Code, http.StatusNoContent)
++	}
++}
++
++func TestRequireAuthenticationReturns401(t *testing.T) {
++	t.Parallel()
++
++	tests := []struct {
++		name   string
++		parser *fakeTokenParser
++		cookie *http.Cookie
++	}{
++		{name: "missing cookie", parser: &fakeTokenParser{}},
++		{
++			name:   "invalid token",
++			parser: &fakeTokenParser{err: errors.New("invalid token")},
++			cookie: &http.Cookie{Name: CookieName, Value: "invalid-token"},
++		},
++		{
++			name:   "empty cookie",
++			parser: &fakeTokenParser{},
++			cookie: &http.Cookie{Name: CookieName, Value: ""},
++		},
++	}
++
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			t.Parallel()
++
++			request := httptest.NewRequest(http.MethodGet, "/protected", nil)
++			if test.cookie != nil {
++				request.AddCookie(test.cookie)
++			}
++			response := httptest.NewRecorder()
++			next := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
++				t.Fatal("protected handler must not be called")
++			})
++
++			New(test.parser).RequireAuthentication(next).ServeHTTP(response, request)
++			if response.Code != http.StatusUnauthorized {
++				t.Fatalf("status = %d, want %d; body = %s", response.Code, http.StatusUnauthorized, response.Body.String())
++			}
++		})
++	}
++}
+diff --git a/internal/auth/service/service.go b/internal/auth/service/service.go
+new file mode 100644
+index 0000000..984d623
+--- /dev/null
++++ b/internal/auth/service/service.go
+@@ -0,0 +1,89 @@
++package service
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"strings"
++	"time"
++
++	"github.com/google/uuid"
++	"golang.org/x/crypto/bcrypt"
++
++	usermodel "github.com/sweetlife999/chain-of-trades-avito/internal/user/model"
++	userrepository "github.com/sweetlife999/chain-of-trades-avito/internal/user/repository"
++)
++
++var (
++	ErrInvalidCredentials = errors.New("invalid nickname or password")
++	ErrUnauthorized       = errors.New("unauthorized")
++)
++
++type Repository interface {
++	GetByNickname(context.Context, string) (usermodel.User, error)
++	GetByID(context.Context, uuid.UUID) (usermodel.User, error)
++}
++
++type TokenIssuer interface {
++	Generate(uuid.UUID) (string, time.Time, error)
++}
++
++type Service struct {
++	repository Repository
++	tokens     TokenIssuer
++}
++
++type LoginInput struct {
++	Nickname string
++	Password string
++}
++
++type LoginResult struct {
++	User      usermodel.User
++	Token     string
++	ExpiresAt time.Time
++}
++
++func New(repository Repository, tokens TokenIssuer) *Service {
++	return &Service{
++		repository: repository,
++		tokens:     tokens,
++	}
++}
++
++func (s *Service) Login(ctx context.Context, input LoginInput) (LoginResult, error) {
++	user, err := s.repository.GetByNickname(ctx, strings.TrimSpace(input.Nickname))
++	if err != nil {
++		if errors.Is(err, userrepository.ErrNotFound) {
++			return LoginResult{}, ErrInvalidCredentials
++		}
++		return LoginResult{}, fmt.Errorf("find user for login: %w", err)
++	}
++
++	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(input.Password)); err != nil {
++		return LoginResult{}, ErrInvalidCredentials
++	}
++
++	signedToken, expiresAt, err := s.tokens.Generate(user.ID)
++	if err != nil {
++		return LoginResult{}, fmt.Errorf("generate access token: %w", err)
++	}
++
++	return LoginResult{
++		User:      user,
++		Token:     signedToken,
++		ExpiresAt: expiresAt,
++	}, nil
++}
++
++func (s *Service) CurrentUser(ctx context.Context, userID uuid.UUID) (usermodel.User, error) {
++	user, err := s.repository.GetByID(ctx, userID)
++	if err != nil {
++		if errors.Is(err, userrepository.ErrNotFound) {
++			return usermodel.User{}, ErrUnauthorized
++		}
++		return usermodel.User{}, fmt.Errorf("get current user: %w", err)
++	}
++
++	return user, nil
++}
+diff --git a/internal/auth/service/service_test.go b/internal/auth/service/service_test.go
+new file mode 100644
+index 0000000..9c58220
+--- /dev/null
++++ b/internal/auth/service/service_test.go
+@@ -0,0 +1,139 @@
++package service
++
++import (
++	"context"
++	"errors"
++	"testing"
++	"time"
++
++	"github.com/google/uuid"
++	"golang.org/x/crypto/bcrypt"
++
++	usermodel "github.com/sweetlife999/chain-of-trades-avito/internal/user/model"
++	userrepository "github.com/sweetlife999/chain-of-trades-avito/internal/user/repository"
++)
++
++type fakeRepository struct {
++	getByNickname func(context.Context, string) (usermodel.User, error)
++	getByID       func(context.Context, uuid.UUID) (usermodel.User, error)
++}
++
++func (f *fakeRepository) GetByNickname(ctx context.Context, nickname string) (usermodel.User, error) {
++	return f.getByNickname(ctx, nickname)
++}
++
++func (f *fakeRepository) GetByID(ctx context.Context, id uuid.UUID) (usermodel.User, error) {
++	return f.getByID(ctx, id)
++}
++
++type fakeTokenIssuer struct {
++	generate func(uuid.UUID) (string, time.Time, error)
++}
++
++func (f *fakeTokenIssuer) Generate(userID uuid.UUID) (string, time.Time, error) {
++	return f.generate(userID)
++}
++
++func TestLoginChecksPasswordAndCreatesToken(t *testing.T) {
++	t.Parallel()
++
++	userID := uuid.New()
++	passwordHash, err := bcrypt.GenerateFromPassword([]byte("password123"), bcrypt.MinCost)
++	if err != nil {
++		t.Fatalf("GenerateFromPassword() error = %v", err)
++	}
++	wantExpiry := time.Now().Add(12 * time.Hour)
++
++	repository := &fakeRepository{
++		getByNickname: func(_ context.Context, nickname string) (usermodel.User, error) {
++			if nickname != "Samir" {
++				t.Fatalf("GetByNickname() nickname = %q, want Samir", nickname)
++			}
++			return usermodel.User{
++				ID:           userID,
++				Nickname:     "Samir",
++				PasswordHash: string(passwordHash),
++			}, nil
++		},
++	}
++	tokens := &fakeTokenIssuer{
++		generate: func(actualID uuid.UUID) (string, time.Time, error) {
++			if actualID != userID {
++				t.Fatalf("Generate() id = %v, want %v", actualID, userID)
++			}
++			return "signed-token", wantExpiry, nil
++		},
++	}
++
++	result, err := New(repository, tokens).Login(context.Background(), LoginInput{
++		Nickname: "  Samir  ",
++		Password: "password123",
++	})
++	if err != nil {
++		t.Fatalf("Login() error = %v", err)
++	}
++	if result.User.ID != userID || result.Token != "signed-token" || !result.ExpiresAt.Equal(wantExpiry) {
++		t.Fatalf("Login() result = %#v", result)
++	}
++}
++
++func TestLoginRejectsInvalidCredentials(t *testing.T) {
++	t.Parallel()
++
++	passwordHash, err := bcrypt.GenerateFromPassword([]byte("password123"), bcrypt.MinCost)
++	if err != nil {
++		t.Fatalf("GenerateFromPassword() error = %v", err)
++	}
++
++	tests := []struct {
++		name       string
++		repository *fakeRepository
++	}{
++		{
++			name: "unknown nickname",
++			repository: &fakeRepository{
++				getByNickname: func(context.Context, string) (usermodel.User, error) {
++					return usermodel.User{}, userrepository.ErrNotFound
++				},
++			},
++		},
++		{
++			name: "wrong password",
++			repository: &fakeRepository{
++				getByNickname: func(context.Context, string) (usermodel.User, error) {
++					return usermodel.User{PasswordHash: string(passwordHash)}, nil
++				},
++			},
++		},
++	}
++
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			t.Parallel()
++
++			service := New(test.repository, &fakeTokenIssuer{})
++			_, err := service.Login(context.Background(), LoginInput{
++				Nickname: "Samir",
++				Password: "wrong-password",
++			})
++			if !errors.Is(err, ErrInvalidCredentials) {
++				t.Fatalf("Login() error = %v, want ErrInvalidCredentials", err)
++			}
++		})
++	}
++}
++
++func TestCurrentUserReturnsUnauthorizedWhenUserIsMissing(t *testing.T) {
++	t.Parallel()
++
++	repository := &fakeRepository{
++		getByID: func(context.Context, uuid.UUID) (usermodel.User, error) {
++			return usermodel.User{}, userrepository.ErrNotFound
++		},
++	}
++
++	_, err := New(repository, &fakeTokenIssuer{}).CurrentUser(context.Background(), uuid.New())
++	if !errors.Is(err, ErrUnauthorized) {
++		t.Fatalf("CurrentUser() error = %v, want ErrUnauthorized", err)
++	}
++}
+diff --git a/internal/auth/token/token.go b/internal/auth/token/token.go
+new file mode 100644
+index 0000000..267cd45
+--- /dev/null
++++ b/internal/auth/token/token.go
+@@ -0,0 +1,73 @@
++package token
++
++import (
++	"errors"
++	"fmt"
++	"time"
++
++	"github.com/golang-jwt/jwt/v5"
++	"github.com/google/uuid"
++)
++
++const issuer = "chain-of-trades-avito"
++
++var ErrInvalidToken = errors.New("invalid token")
++
++type Manager struct {
++	secret []byte
++	ttl    time.Duration
++}
++
++func NewManager(secret string, ttl time.Duration) *Manager {
++	return &Manager{
++		secret: []byte(secret),
++		ttl:    ttl,
++	}
++}
++
++func (m *Manager) Generate(userID uuid.UUID) (string, time.Time, error) {
++	now := time.Now().UTC()
++	expiresAt := now.Add(m.ttl)
++
++	claims := jwt.RegisteredClaims{
++		Issuer:    issuer,
++		Subject:   userID.String(),
++		IssuedAt:  jwt.NewNumericDate(now),
++		ExpiresAt: jwt.NewNumericDate(expiresAt),
++	}
++
++	signed, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(m.secret)
++	if err != nil {
++		return "", time.Time{}, fmt.Errorf("sign JWT: %w", err)
++	}
++
++	return signed, expiresAt, nil
++}
++
++func (m *Manager) Parse(raw string) (uuid.UUID, error) {
++	claims := &jwt.RegisteredClaims{}
++	parsed, err := jwt.ParseWithClaims(
++		raw,
++		claims,
++		func(token *jwt.Token) (any, error) {
++			if token.Method.Alg() != jwt.SigningMethodHS256.Alg() {
++				return nil, ErrInvalidToken
++			}
++
++			return m.secret, nil
++		},
++		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
++		jwt.WithExpirationRequired(),
++		jwt.WithIssuer(issuer),
++	)
++	if err != nil || !parsed.Valid {
++		return uuid.Nil, ErrInvalidToken
++	}
++
++	userID, err := uuid.Parse(claims.Subject)
++	if err != nil {
++		return uuid.Nil, ErrInvalidToken
++	}
++
++	return userID, nil
++}
+diff --git a/internal/auth/token/token_test.go b/internal/auth/token/token_test.go
+new file mode 100644
+index 0000000..f344217
+--- /dev/null
++++ b/internal/auth/token/token_test.go
+@@ -0,0 +1,111 @@
++package token
++
++import (
++	"errors"
++	"testing"
++	"time"
++
++	"github.com/golang-jwt/jwt/v5"
++	"github.com/google/uuid"
++)
++
++const testSecret = "test-secret-with-at-least-32-characters"
++
++func TestManagerGeneratesAndParsesToken(t *testing.T) {
++	t.Parallel()
++
++	manager := NewManager(testSecret, 12*time.Hour)
++	userID := uuid.New()
++
++	raw, expiresAt, err := manager.Generate(userID)
++	if err != nil {
++		t.Fatalf("Generate() error = %v", err)
++	}
++	if raw == "" {
++		t.Fatal("Generate() returned an empty token")
++	}
++	if remaining := time.Until(expiresAt); remaining < 11*time.Hour+59*time.Minute || remaining > 12*time.Hour {
++		t.Fatalf("token lifetime = %v, want about 12h", remaining)
++	}
++
++	actualID, err := manager.Parse(raw)
++	if err != nil {
++		t.Fatalf("Parse() error = %v", err)
++	}
++	if actualID != userID {
++		t.Fatalf("Parse() user id = %v, want %v", actualID, userID)
++	}
++}
++
++func TestManagerRejectsInvalidTokens(t *testing.T) {
++	t.Parallel()
++
++	userID := uuid.New()
++	tests := []struct {
++		name  string
++		build func(t *testing.T) string
++	}{
++		{
++			name: "expired token",
++			build: func(t *testing.T) string {
++				raw, _, err := NewManager(testSecret, -time.Minute).Generate(userID)
++				if err != nil {
++					t.Fatalf("Generate() error = %v", err)
++				}
++				return raw
++			},
++		},
++		{
++			name: "wrong signature",
++			build: func(t *testing.T) string {
++				raw, _, err := NewManager("another-secret-with-at-least-32-chars", time.Hour).Generate(userID)
++				if err != nil {
++					t.Fatalf("Generate() error = %v", err)
++				}
++				return raw
++			},
++		},
++		{
++			name: "wrong algorithm",
++			build: func(t *testing.T) string {
++				claims := jwt.RegisteredClaims{
++					Issuer:    issuer,
++					Subject:   userID.String(),
++					ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
++				}
++				raw, err := jwt.NewWithClaims(jwt.SigningMethodHS384, claims).SignedString([]byte(testSecret))
++				if err != nil {
++					t.Fatalf("SignedString() error = %v", err)
++				}
++				return raw
++			},
++		},
++		{
++			name: "invalid subject",
++			build: func(t *testing.T) string {
++				claims := jwt.RegisteredClaims{
++					Issuer:    issuer,
++					Subject:   "not-a-uuid",
++					ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
++				}
++				raw, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(testSecret))
++				if err != nil {
++					t.Fatalf("SignedString() error = %v", err)
++				}
++				return raw
++			},
++		},
++	}
++
++	manager := NewManager(testSecret, time.Hour)
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			t.Parallel()
++
++			_, err := manager.Parse(test.build(t))
++			if !errors.Is(err, ErrInvalidToken) {
++				t.Fatalf("Parse() error = %v, want ErrInvalidToken", err)
++			}
++		})
++	}
++}
+diff --git a/internal/config/config.go b/internal/config/config.go
+index 5d21487..0574982 100644
+--- a/internal/config/config.go
++++ b/internal/config/config.go
+@@ -2,14 +2,18 @@ package config
+ 
+ import (
+ 	"errors"
++	"fmt"
+ 	"os"
++	"strconv"
+ )
+ 
+ const defaultHTTPAddress = ":8080"
+ 
+ type Config struct {
+-	HTTPAddress string
+-	DatabaseURL string
++	HTTPAddress  string
++	DatabaseURL  string
++	JWTSecret    string
++	CookieSecure bool
+ }
+ 
+ func Load() (Config, error) {
+@@ -23,8 +27,24 @@ func Load() (Config, error) {
+ 		return Config{}, errors.New("DATABASE_URL is not set")
+ 	}
+ 
++	jwtSecret := os.Getenv("JWT_SECRET")
++	if len(jwtSecret) < 32 {
++		return Config{}, errors.New("JWT_SECRET must contain at least 32 characters")
++	}
++
++	cookieSecure := false
++	if value := os.Getenv("COOKIE_SECURE"); value != "" {
++		parsed, err := strconv.ParseBool(value)
++		if err != nil {
++			return Config{}, fmt.Errorf("parse COOKIE_SECURE: %w", err)
++		}
++		cookieSecure = parsed
++	}
++
+ 	return Config{
+-		HTTPAddress: httpAddress,
+-		DatabaseURL: databaseURL,
++		HTTPAddress:  httpAddress,
++		DatabaseURL:  databaseURL,
++		JWTSecret:    jwtSecret,
++		CookieSecure: cookieSecure,
+ 	}, nil
+ }
+diff --git a/internal/user/handler/handler.go b/internal/user/handler/handler.go
+index 2bbe967..643c31d 100644
+--- a/internal/user/handler/handler.go
++++ b/internal/user/handler/handler.go
+@@ -11,6 +11,7 @@ import (
+ 	"github.com/go-chi/chi/v5"
+ 	"github.com/google/uuid"
+ 
++	authcontext "github.com/sweetlife999/chain-of-trades-avito/internal/auth/authcontext"
+ 	userdto "github.com/sweetlife999/chain-of-trades-avito/internal/user/dto"
+ 	usermodel "github.com/sweetlife999/chain-of-trades-avito/internal/user/model"
+ 	userservice "github.com/sweetlife999/chain-of-trades-avito/internal/user/service"
+@@ -32,10 +33,10 @@ func New(service Service) *Handler {
+ 	return &Handler{service: service}
+ }
+ 
+-func (h *Handler) RegisterRoutes(router chi.Router) {
++func (h *Handler) RegisterRoutes(router chi.Router, requireAuth func(http.Handler) http.Handler) {
+ 	router.Post("/users", h.create)
+ 	router.Get("/users/{id}", h.getByID)
+-	router.Patch("/users/{id}", h.update)
++	router.With(requireAuth).Patch("/users/{id}", h.update)
+ }
+ 
+ func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
+@@ -81,6 +82,16 @@ func (h *Handler) update(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 
++	currentUserID, ok := authcontext.UserID(r.Context())
++	if !ok {
++		writeError(w, http.StatusUnauthorized, "unauthorized")
++		return
++	}
++	if currentUserID != id {
++		writeError(w, http.StatusForbidden, "forbidden")
++		return
++	}
++
+ 	var request userdto.UpdateUserRequest
+ 	if err := decodeJSON(w, r, &request); err != nil {
+ 		writeError(w, http.StatusBadRequest, "invalid request body")
+diff --git a/internal/user/handler/handler_test.go b/internal/user/handler/handler_test.go
+index 9daf1e9..0c5ee46 100644
+--- a/internal/user/handler/handler_test.go
++++ b/internal/user/handler/handler_test.go
+@@ -12,6 +12,7 @@ import (
+ 	"github.com/go-chi/chi/v5"
+ 	"github.com/google/uuid"
+ 
++	authcontext "github.com/sweetlife999/chain-of-trades-avito/internal/auth/authcontext"
+ 	usermodel "github.com/sweetlife999/chain-of-trades-avito/internal/user/model"
+ 	userservice "github.com/sweetlife999/chain-of-trades-avito/internal/user/service"
+ )
+@@ -102,6 +103,50 @@ func TestUpdateReturns200(t *testing.T) {
+ 	}
+ }
+ 
++func TestUpdateReturns401WithoutAuthenticatedUser(t *testing.T) {
++	t.Parallel()
++
++	service := &fakeService{
++		update: func(context.Context, uuid.UUID, userservice.UpdateInput) (usermodel.User, error) {
++			t.Fatal("Update() must not be called")
++			return usermodel.User{}, nil
++		},
++	}
++
++	response := performRequestWithAuth(
++		service,
++		http.MethodPatch,
++		"/users/"+uuid.New().String(),
++		`{"description":"new description"}`,
++		passThroughAuth,
++	)
++	if response.Code != http.StatusUnauthorized {
++		t.Fatalf("status = %d, want %d; body = %s", response.Code, http.StatusUnauthorized, response.Body.String())
++	}
++}
++
++func TestUpdateReturns403ForDifferentUser(t *testing.T) {
++	t.Parallel()
++
++	service := &fakeService{
++		update: func(context.Context, uuid.UUID, userservice.UpdateInput) (usermodel.User, error) {
++			t.Fatal("Update() must not be called")
++			return usermodel.User{}, nil
++		},
++	}
++
++	response := performRequestWithAuth(
++		service,
++		http.MethodPatch,
++		"/users/"+uuid.New().String(),
++		`{"description":"new description"}`,
++		authenticateAs(uuid.New()),
++	)
++	if response.Code != http.StatusForbidden {
++		t.Fatalf("status = %d, want %d; body = %s", response.Code, http.StatusForbidden, response.Body.String())
++	}
++}
++
+ func TestHandlerErrorStatuses(t *testing.T) {
+ 	t.Parallel()
+ 
+@@ -147,8 +192,18 @@ func TestHandlerErrorStatuses(t *testing.T) {
+ }
+ 
+ func performRequest(service Service, method, path, body string) *httptest.ResponseRecorder {
++	return performRequestWithAuth(service, method, path, body, authenticateAsPathUser)
++}
++
++func performRequestWithAuth(
++	service Service,
++	method string,
++	path string,
++	body string,
++	requireAuth func(http.Handler) http.Handler,
++) *httptest.ResponseRecorder {
+ 	router := chi.NewRouter()
+-	New(service).RegisterRoutes(router)
++	New(service).RegisterRoutes(router, requireAuth)
+ 
+ 	request := httptest.NewRequest(method, path, strings.NewReader(body))
+ 	request.Header.Set("Content-Type", "application/json")
+@@ -156,3 +211,26 @@ func performRequest(service Service, method, path, body string) *httptest.Respon
+ 	router.ServeHTTP(response, request)
+ 	return response
+ }
++
++func authenticateAs(userID uuid.UUID) func(http.Handler) http.Handler {
++	return func(next http.Handler) http.Handler {
++		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			r = r.WithContext(authcontext.WithUserID(r.Context(), userID))
++			next.ServeHTTP(w, r)
++		})
++	}
++}
++
++func passThroughAuth(next http.Handler) http.Handler {
++	return next
++}
++
++func authenticateAsPathUser(next http.Handler) http.Handler {
++	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		userID, err := uuid.Parse(chi.URLParam(r, "id"))
++		if err == nil {
++			r = r.WithContext(authcontext.WithUserID(r.Context(), userID))
++		}
++		next.ServeHTTP(w, r)
++	})
++}
+diff --git a/internal/user/model/user.go b/internal/user/model/user.go
+index a554034..4e6be94 100644
+--- a/internal/user/model/user.go
++++ b/internal/user/model/user.go
+@@ -9,6 +9,7 @@ import (
+ type User struct {
+ 	ID             uuid.UUID
+ 	Nickname       string
++	PasswordHash   string
+ 	PhotoURL       *string
+ 	Description    string
+ 	DealsCompleted int32
+diff --git a/internal/user/repository/repository.go b/internal/user/repository/repository.go
+index f40614c..283487f 100644
+--- a/internal/user/repository/repository.go
++++ b/internal/user/repository/repository.go
+@@ -50,6 +50,15 @@ func (r *Repository) GetByID(ctx context.Context, id uuid.UUID) (usermodel.User,
+ 	return toModel(found)
+ }
+ 
++func (r *Repository) GetByNickname(ctx context.Context, nickname string) (usermodel.User, error) {
++	found, err := r.queries.GetUserByNickname(ctx, nickname)
++	if err != nil {
++		return usermodel.User{}, fmt.Errorf("get user by nickname: %w", translateError(err))
++	}
++
++	return toModel(found)
++}
++
+ func (r *Repository) Update(ctx context.Context, id uuid.UUID, changes usermodel.Changes) (usermodel.User, error) {
+ 	updated, err := r.queries.UpdateUserProfile(ctx, db.UpdateUserProfileParams{
+ 		Nickname:    optionalText(changes.Nickname),
+@@ -98,6 +107,7 @@ func toModel(user db.User) (usermodel.User, error) {
+ 	return usermodel.User{
+ 		ID:             uuid.UUID(user.ID.Bytes),
+ 		Nickname:       user.Nickname,
++		PasswordHash:   user.PasswordHash,
+ 		PhotoURL:       photoURL,
+ 		Description:    user.Description,
+ 		DealsCompleted: user.DealsCompleted,

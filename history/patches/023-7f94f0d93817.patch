@@ -1,0 +1,877 @@
+From 7f94f0d938177cb31409e157ad531393fad1cedb Mon Sep 17 00:00:00 2001
+From: tresfour707 <businessqq34@outlook.com>
+Date: Fri, 7 Aug 2026 00:31:49 +0300
+Subject: [PATCH] =?UTF-8?q?=D0=BF=D0=BE=D1=84=D0=B8=D0=BA=D1=81=D0=B8?=
+ =?UTF-8?q?=D0=BB=20=D0=B4=D1=83=D0=B1=D0=BB=D0=B8=D0=BA=D0=B0=D1=82=D1=8B?=
+ =?UTF-8?q?=20=D0=B2=20=D0=BE=D0=B1=D0=BC=D0=B5=D0=BD=D0=B0=D1=85?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+
+diff --git a/db/smoke.sql b/db/smoke.sql
+index d188a58..2a2021d 100644
+--- a/db/smoke.sql
++++ b/db/smoke.sql
+@@ -32,7 +32,8 @@ INSERT INTO item_wants (item_id, category_id) VALUES
+     ('bbbbbbbb-0000-0000-0000-000000000000', (SELECT id FROM categories WHERE slug = 'phones')),
+     ('cccccccc-0000-0000-0000-000000000000', (SELECT id FROM categories WHERE slug = 'bikes'));
+ 
+-INSERT INTO chains (id) VALUES ('dddddddd-0000-0000-0000-000000000000');
++INSERT INTO chains (id, signature)
++VALUES ('dddddddd-0000-0000-0000-000000000000', 'smoke:dddddddd-0000-0000-0000-000000000000');
+ 
+ INSERT INTO chain_participants (chain_id, user_id, gives_item_id, receives_item_id, position) VALUES
+     ('dddddddd-0000-0000-0000-000000000000', '11111111-1111-1111-1111-111111111111',
+diff --git a/docs/exchange-search.md b/docs/exchange-search.md
+index ff13ac1..47059e7 100644
+--- a/docs/exchange-search.md
++++ b/docs/exchange-search.md
+@@ -128,12 +128,29 @@ DFS возвращает последовательность объявлени
+ Если запись хотя бы одного участника завершилась ошибкой, PostgreSQL откатывает всю
+ транзакцию. Полупустого обмена в базе не остаётся.
+ 
++### Как защищаемся от точных повторов
++
++Для каждого обмена service строит каноническую подпись из направленных передач
++`gives_item_id → receives_item_id`. Пары сортируются, поэтому обход одного цикла с другой
++стартовой вершины даёт ту же подпись. Изменение хотя бы одного объявления или направления
++передачи создаёт другую подпись.
++
++Подпись хранится в `chains.signature` под ограничением `UNIQUE`. Поэтому два параллельных
++DFS не могут сохранить один точный цикл дважды: первая транзакция создаёт обмен, а вторая
++получает конфликт подписи. Конфликт считается нормальным результатом поиска, после него
++service исключает уже существующий цикл и пробует следующую альтернативу.
++
++Подпись остаётся у закрытого обмена. Поэтому точная отменённая комбинация больше не
++создаётся, но обмен с частично другим составом по-прежнему разрешён.
++
+ ## Когда поиск запускается повторно
+ 
+ Поиск запускается автоматически:
+ 
+ - после `POST /items`;
+-- после `PATCH /items/{id}`, если изменились `category` или `wants`.
++- после `PATCH /items/{id}`, если изменились `category` или `wants`;
++- после срыва уже подтверждённого обмена, когда его объявления переходят из `reserved`
++  обратно в `available`.
+ 
+ Название, описание и фотографии не влияют на совместимость, поэтому их изменение не
+ запускает DFS.
+@@ -142,6 +159,9 @@ DFS возвращает последовательность объявлени
+ repository проверяет участие объявления в таком обмене, а API возвращает `409 Conflict`.
+ Это не позволяет незаметно изменить уже предложенные участникам условия.
+ 
++После отказа от ещё не подтверждённого `proposed`-обмена повторный DFS не запускается:
++его объявления и до отказа оставались `available`, поэтому доступность графа не изменилась.
++
+ ## Что происходит при ошибках
+ 
+ Есть две разные ситуации:
+diff --git a/internal/db/exchange_save.sql.go b/internal/db/exchange_save.sql.go
+index 34bc29f..8e1fdb1 100644
+--- a/internal/db/exchange_save.sql.go
++++ b/internal/db/exchange_save.sql.go
+@@ -12,12 +12,14 @@ import (
+ )
+ 
+ const createExchange = `-- name: CreateExchange :one
+-INSERT INTO chains DEFAULT VALUES
++INSERT INTO chains (signature)
++VALUES ($1)
++ON CONFLICT (signature) DO NOTHING
+ RETURNING id
+ `
+ 
+-func (q *Queries) CreateExchange(ctx context.Context) (pgtype.UUID, error) {
+-	row := q.db.QueryRow(ctx, createExchange)
++func (q *Queries) CreateExchange(ctx context.Context, signature string) (pgtype.UUID, error) {
++	row := q.db.QueryRow(ctx, createExchange, signature)
+ 	var id pgtype.UUID
+ 	err := row.Scan(&id)
+ 	return id, err
+diff --git a/internal/db/models.go b/internal/db/models.go
+index d7ff136..9415229 100644
+--- a/internal/db/models.go
++++ b/internal/db/models.go
+@@ -201,6 +201,7 @@ type Chain struct {
+ 	CreatedAt pgtype.Timestamptz
+ 	UpdatedAt pgtype.Timestamptz
+ 	ClosedAt  pgtype.Timestamptz
++	Signature string
+ }
+ 
+ type ChainMessage struct {
+diff --git a/internal/exchange/handler/decision_integration_test.go b/internal/exchange/handler/decision_integration_test.go
+index 8f0d5fa..d8b88b9 100644
+--- a/internal/exchange/handler/decision_integration_test.go
++++ b/internal/exchange/handler/decision_integration_test.go
+@@ -72,6 +72,11 @@ func TestExchangeDecisionsIntegration(t *testing.T) {
+ 		{UserID: users[1], GivesItemID: items[1], ReceivesItemID: items[2], Position: 1},
+ 		{UserID: users[2], GivesItemID: items[2], ReceivesItemID: items[0], Position: 2},
+ 	}
++	competingParticipants := []exchangemodel.Participant{
++		{UserID: users[0], GivesItemID: items[0], ReceivesItemID: items[2], Position: 0},
++		{UserID: users[1], GivesItemID: items[1], ReceivesItemID: items[0], Position: 1},
++		{UserID: users[2], GivesItemID: items[2], ReceivesItemID: items[1], Position: 2},
++	}
+ 
+ 	repository := exchangerepository.New(pool)
+ 	service := exchangeservice.New(repository)
+@@ -79,7 +84,10 @@ func TestExchangeDecisionsIntegration(t *testing.T) {
+ 	if err != nil {
+ 		t.Fatalf("create first exchange: %v", err)
+ 	}
+-	secondExchangeID, err := repository.SaveExchange(ctx, exchangemodel.Exchange{Participants: participants})
++	if _, err := repository.SaveExchange(ctx, exchangemodel.Exchange{Participants: participants}); !errors.Is(err, exchangerepository.ErrDuplicateExchange) {
++		t.Fatalf("create exact duplicate error = %v, want %v", err, exchangerepository.ErrDuplicateExchange)
++	}
++	secondExchangeID, err := repository.SaveExchange(ctx, exchangemodel.Exchange{Participants: competingParticipants})
+ 	if err != nil {
+ 		t.Fatalf("create competing exchange: %v", err)
+ 	}
+diff --git a/internal/exchange/handler/messages_integration_test.go b/internal/exchange/handler/messages_integration_test.go
+index 74d355d..3449dad 100644
+--- a/internal/exchange/handler/messages_integration_test.go
++++ b/internal/exchange/handler/messages_integration_test.go
+@@ -33,8 +33,8 @@ func TestExchangeMessagesIntegration(t *testing.T) {
+ 		t.Fatalf("open database: %v", err)
+ 	}
+ 
+-	users := []uuid.UUID{uuid.New(), uuid.New()}
+-	items := []uuid.UUID{uuid.New(), uuid.New()}
++	users := []uuid.UUID{uuid.New(), uuid.New(), uuid.New()}
++	items := []uuid.UUID{uuid.New(), uuid.New(), uuid.New()}
+ 	t.Cleanup(func() {
+ 		cleanupIntegrationData(context.Background(), pool, users, items)
+ 		pool.Close()
+@@ -83,9 +83,13 @@ func TestExchangeMessagesIntegration(t *testing.T) {
+ 	if err != nil {
+ 		t.Fatalf("create exchange: %v", err)
+ 	}
+-	// Второй обмен на тех же вещах: подтверждение первого обязано закрыть его и объяснить
+-	// участникам, почему он закрылся.
+-	competingID, err := repository.SaveExchange(ctx, exchangemodel.Exchange{Participants: participants})
++	// Конкурирующий обмен использует одно общее объявление, но имеет другую подпись:
++	// подтверждение первого обязано закрыть его и объяснить участникам причину.
++	competingParticipants := []exchangemodel.Participant{
++		{UserID: users[0], GivesItemID: items[0], ReceivesItemID: items[2], Position: 0},
++		{UserID: users[2], GivesItemID: items[2], ReceivesItemID: items[0], Position: 1},
++	}
++	competingID, err := repository.SaveExchange(ctx, exchangemodel.Exchange{Participants: competingParticipants})
+ 	if err != nil {
+ 		t.Fatalf("create competing exchange: %v", err)
+ 	}
+diff --git a/internal/exchange/handler/recovery_integration_test.go b/internal/exchange/handler/recovery_integration_test.go
+index 895a4f2..9c60b6d 100644
+--- a/internal/exchange/handler/recovery_integration_test.go
++++ b/internal/exchange/handler/recovery_integration_test.go
+@@ -27,8 +27,8 @@ func TestExchangeRecoveryIntegration(t *testing.T) {
+ 		t.Fatalf("open database: %v", err)
+ 	}
+ 
+-	users := []uuid.UUID{uuid.New(), uuid.New(), uuid.New(), uuid.New()}
+-	items := []uuid.UUID{uuid.New(), uuid.New(), uuid.New(), uuid.New()}
++	users := []uuid.UUID{uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()}
++	items := []uuid.UUID{uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()}
+ 	t.Cleanup(func() {
+ 		cleanupIntegrationData(context.Background(), pool, users, items)
+ 		pool.Close()
+@@ -46,8 +46,8 @@ func TestExchangeRecoveryIntegration(t *testing.T) {
+ 		}
+ 	}
+ 
+-	categories := []string{"books", "hobby", "sports", "sports"}
+-	wants := []string{"hobby", "sports", "books", "books"}
++	categories := []string{"books", "hobby", "sports", "sports", "sports"}
++	wants := []string{"hobby", "sports", "books", "books", "books"}
+ 	for index, itemID := range items {
+ 		if _, err := pool.Exec(ctx, `
+ 			INSERT INTO items (id, owner_id, category_id, title, photo_urls, created_at)
+@@ -94,15 +94,47 @@ func TestExchangeRecoveryIntegration(t *testing.T) {
+ 	}
+ 	assertChainStatus(t, ctx, pool, originalID, "cancelled")
+ 
++	var proposedAfterDecline int
++	if err := pool.QueryRow(ctx, `
++		SELECT count(DISTINCT chain.id)
++		FROM chains AS chain
++		JOIN chain_participants AS participant ON participant.chain_id = chain.id
++		WHERE chain.status = 'proposed'
++		  AND participant.gives_item_id = ANY($1::uuid[])`, items).Scan(&proposedAfterDecline); err != nil {
++		t.Fatalf("count proposals after proposed decline: %v", err)
++	}
++	if proposedAfterDecline != 0 {
++		t.Fatalf("proposals after proposed decline = %d, want 0", proposedAfterDecline)
++	}
++
++	confirmedParticipants := []exchangemodel.Participant{
++		{UserID: users[0], GivesItemID: items[0], ReceivesItemID: items[1], Position: 0},
++		{UserID: users[1], GivesItemID: items[1], ReceivesItemID: items[3], Position: 1},
++		{UserID: users[3], GivesItemID: items[3], ReceivesItemID: items[0], Position: 2},
++	}
++	confirmedID, err := repository.SaveExchange(ctx, exchangemodel.Exchange{Participants: confirmedParticipants})
++	if err != nil {
++		t.Fatalf("create exchange that will break: %v", err)
++	}
++	for _, userID := range []uuid.UUID{users[0], users[1], users[3]} {
++		if err := service.ConfirmParticipation(ctx, confirmedID, userID); err != nil {
++			t.Fatalf("confirm exchange for user %s: %v", userID, err)
++		}
++	}
++
++	if err := service.DeclineParticipation(ctx, confirmedID, users[3]); err != nil {
++		t.Fatalf("decline confirmed exchange: %v", err)
++	}
++	assertChainStatus(t, ctx, pool, confirmedID, "cancelled")
++
+ 	var recoveredID uuid.UUID
+ 	if err := pool.QueryRow(ctx, `
+ 		SELECT chain.id
+ 		FROM chains AS chain
+ 		WHERE chain.status = 'proposed'
+-		  AND chain.id <> $1
+ 		  AND NOT EXISTS (
+ 			SELECT 1
+-			FROM unnest($2::uuid[]) AS expected(item_id)
++			FROM unnest($1::uuid[]) AS expected(item_id)
+ 			WHERE NOT EXISTS (
+ 				SELECT 1
+ 				FROM chain_participants AS participant
+@@ -110,24 +142,12 @@ func TestExchangeRecoveryIntegration(t *testing.T) {
+ 				  AND participant.gives_item_id = expected.item_id
+ 			)
+ 		  )
+-		  AND (SELECT count(*) FROM chain_participants WHERE chain_id = chain.id) = cardinality($2::uuid[])
++		  AND (SELECT count(*) FROM chain_participants WHERE chain_id = chain.id) = cardinality($1::uuid[])
+ 		LIMIT 1`,
+-		originalID,
+-		[]uuid.UUID{items[0], items[1], items[3]},
++		[]uuid.UUID{items[0], items[1], items[4]},
+ 	).Scan(&recoveredID); err != nil {
+-		t.Fatalf("find recovered exchange with alternative item: %v", err)
+-	}
+-
+-	for _, userID := range []uuid.UUID{users[0], users[1], users[3]} {
+-		if err := service.ConfirmParticipation(ctx, recoveredID, userID); err != nil {
+-			t.Fatalf("confirm recovered exchange for user %s: %v", userID, err)
+-		}
+-	}
+-
+-	if err := service.DeclineParticipation(ctx, recoveredID, users[3]); err != nil {
+-		t.Fatalf("decline confirmed exchange: %v", err)
++		t.Fatalf("find recovered exchange with a new exact composition: %v", err)
+ 	}
+-	assertChainStatus(t, ctx, pool, recoveredID, "cancelled")
+ 
+ 	for _, itemID := range []uuid.UUID{items[0], items[1], items[3]} {
+ 		var status string
+diff --git a/internal/exchange/model/exchange.go b/internal/exchange/model/exchange.go
+index 28b760d..c780ffc 100644
+--- a/internal/exchange/model/exchange.go
++++ b/internal/exchange/model/exchange.go
+@@ -1,6 +1,11 @@
+ package model
+ 
+-import "github.com/google/uuid"
++import (
++	"sort"
++	"strings"
++
++	"github.com/google/uuid"
++)
+ 
+ type Exchange struct {
+ 	Participants []Participant
+@@ -17,3 +22,15 @@ type Participant struct {
+ 	ReceivesItemID uuid.UUID
+ 	Position       int32
+ }
++
++// Signature возвращает каноническую подпись направленного цикла. Порядок строк
++// участников не влияет на результат, а направление каждой передачи сохраняется.
++func (e Exchange) Signature() string {
++	transfers := make([]string, len(e.Participants))
++	for index, participant := range e.Participants {
++		transfers[index] = participant.GivesItemID.String() + ">" + participant.ReceivesItemID.String()
++	}
++
++	sort.Strings(transfers)
++	return strings.Join(transfers, "|")
++}
+diff --git a/internal/exchange/model/exchange_test.go b/internal/exchange/model/exchange_test.go
+new file mode 100644
+index 0000000..b93a335
+--- /dev/null
++++ b/internal/exchange/model/exchange_test.go
+@@ -0,0 +1,38 @@
++package model
++
++import (
++	"testing"
++
++	"github.com/google/uuid"
++)
++
++func TestExchangeSignaturePreservesTransfersAndIgnoresParticipantOrder(t *testing.T) {
++	t.Parallel()
++
++	itemA := uuid.MustParse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
++	itemB := uuid.MustParse("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")
++	itemC := uuid.MustParse("cccccccc-cccc-cccc-cccc-cccccccccccc")
++
++	first := Exchange{Participants: []Participant{
++		{GivesItemID: itemA, ReceivesItemID: itemB},
++		{GivesItemID: itemB, ReceivesItemID: itemC},
++		{GivesItemID: itemC, ReceivesItemID: itemA},
++	}}
++	rotated := Exchange{Participants: []Participant{
++		{GivesItemID: itemC, ReceivesItemID: itemA},
++		{GivesItemID: itemA, ReceivesItemID: itemB},
++		{GivesItemID: itemB, ReceivesItemID: itemC},
++	}}
++	reversed := Exchange{Participants: []Participant{
++		{GivesItemID: itemA, ReceivesItemID: itemC},
++		{GivesItemID: itemC, ReceivesItemID: itemB},
++		{GivesItemID: itemB, ReceivesItemID: itemA},
++	}}
++
++	if first.Signature() != rotated.Signature() {
++		t.Fatalf("rotated signature = %q, want %q", rotated.Signature(), first.Signature())
++	}
++	if first.Signature() == reversed.Signature() {
++		t.Fatalf("reversed transfer direction must produce another signature: %q", first.Signature())
++	}
++}
+diff --git a/internal/exchange/repository/decision.go b/internal/exchange/repository/decision.go
+index 1061dfc..24f7463 100644
+--- a/internal/exchange/repository/decision.go
++++ b/internal/exchange/repository/decision.go
+@@ -82,10 +82,14 @@ func (r *Repository) DeclineParticipation(
+ 			if item.Status != expectedItemStatus {
+ 				return ErrConflict
+ 			}
+-			recoveryNodes = append(recoveryNodes, exchangemodel.Node{
+-				ItemID:  uuid.UUID(item.ID.Bytes),
+-				OwnerID: uuid.UUID(item.OwnerID.Bytes),
+-			})
++			// proposed-обмен не резервирует объявления, поэтому его отмена не
++			// меняет граф доступности и не требует повторного DFS.
++			if exchangeStatus == db.ChainStatusConfirmed {
++				recoveryNodes = append(recoveryNodes, exchangemodel.Node{
++					ItemID:  uuid.UUID(item.ID.Bytes),
++					OwnerID: uuid.UUID(item.OwnerID.Bytes),
++				})
++			}
+ 		}
+ 
+ 		if err := declineParticipation(ctx, queries, exchangeID, userID); err != nil {
+diff --git a/internal/exchange/repository/decision_test.go b/internal/exchange/repository/decision_test.go
+index cc22bcc..8718d9c 100644
+--- a/internal/exchange/repository/decision_test.go
++++ b/internal/exchange/repository/decision_test.go
+@@ -140,8 +140,8 @@ func TestDeclineParticipationCancelsExchange(t *testing.T) {
+ 	if err != nil {
+ 		t.Fatalf("DeclineParticipation() error = %v", err)
+ 	}
+-	if len(nodes) != 1 || nodes[0].ItemID != itemID || nodes[0].OwnerID != ownerID {
+-		t.Fatalf("recovery nodes = %+v, want item %s owned by %s", nodes, itemID, ownerID)
++	if len(nodes) != 0 {
++		t.Fatalf("recovery nodes = %+v, want none for proposed exchange", nodes)
+ 	}
+ 	if !queries.declined || !queries.cancelled {
+ 		t.Fatalf(
+diff --git a/internal/exchange/repository/repository.go b/internal/exchange/repository/repository.go
+index 307fa14..5a3c59a 100644
+--- a/internal/exchange/repository/repository.go
++++ b/internal/exchange/repository/repository.go
+@@ -2,9 +2,11 @@ package repository
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"fmt"
+ 
+ 	"github.com/google/uuid"
++	"github.com/jackc/pgx/v5"
+ 	"github.com/jackc/pgx/v5/pgtype"
+ 	"github.com/jackc/pgx/v5/pgxpool"
+ 
+@@ -12,6 +14,8 @@ import (
+ 	exchangemodel "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/model"
+ )
+ 
++var ErrDuplicateExchange = errors.New("exchange cycle already exists")
++
+ type neighborQueries interface {
+ 	FindExchangeNeighbors(context.Context, pgtype.UUID) ([]db.FindExchangeNeighborsRow, error)
+ 	HasUserBlockConflict(context.Context, db.HasUserBlockConflictParams) (bool, error)
+@@ -94,7 +98,10 @@ func (r *Repository) SaveExchange(
+ 	var exchangeID uuid.UUID
+ 
+ 	err := r.transactions.WithinTransaction(ctx, func(queries exchangeWriteQueries) error {
+-		id, err := queries.CreateExchange(ctx)
++		id, err := queries.CreateExchange(ctx, exchange.Signature())
++		if errors.Is(err, pgx.ErrNoRows) {
++			return ErrDuplicateExchange
++		}
+ 		if err != nil {
+ 			return fmt.Errorf("create exchange: %w", err)
+ 		}
+diff --git a/internal/exchange/repository/repository_test.go b/internal/exchange/repository/repository_test.go
+index ea50c6c..dc9127d 100644
+--- a/internal/exchange/repository/repository_test.go
++++ b/internal/exchange/repository/repository_test.go
+@@ -7,6 +7,7 @@ import (
+ 	"testing"
+ 
+ 	"github.com/google/uuid"
++	"github.com/jackc/pgx/v5"
+ 	"github.com/jackc/pgx/v5/pgtype"
+ 
+ 	db "github.com/sweetlife999/chain-of-trades-avito/internal/db"
+@@ -159,6 +160,12 @@ func TestSaveExchange(t *testing.T) {
+ 		t.Fatalf("SaveExchange() ID = %s, want %s", actualID, exchangeID)
+ 	}
+ 
++	wantSignature := firstItemID.String() + ">" + secondItemID.String() + "|" +
++		secondItemID.String() + ">" + firstItemID.String()
++	if queries.signature != wantSignature {
++		t.Fatalf("signature = %q, want %q", queries.signature, wantSignature)
++	}
++
+ 	wantParams := []db.CreateExchangeParticipantParams{
+ 		{
+ 			ChainID:        pgUUID(exchangeID),
+@@ -203,6 +210,22 @@ func TestSaveExchangeCreateErrorRollsBack(t *testing.T) {
+ 	}
+ }
+ 
++func TestSaveExchangeDuplicateRollsBack(t *testing.T) {
++	t.Parallel()
++
++	queries := &fakeExchangeWriteQueries{createErr: pgx.ErrNoRows}
++	transactions := &fakeTransactionManager{queries: queries}
++	repository := newRepository(&fakeNeighborQueries{}, transactions)
++
++	_, err := repository.SaveExchange(context.Background(), exchangemodel.Exchange{})
++	if !errors.Is(err, ErrDuplicateExchange) {
++		t.Fatalf("SaveExchange() error = %v, want %v", err, ErrDuplicateExchange)
++	}
++	if transactions.committed {
++		t.Fatal("duplicate exchange transaction was committed")
++	}
++}
++
+ func TestSaveExchangeParticipantErrorRollsBack(t *testing.T) {
+ 	t.Parallel()
+ 
+@@ -257,6 +280,7 @@ type fakeNeighborQueries struct {
+ type fakeExchangeWriteQueries struct {
+ 	exchangeID     pgtype.UUID
+ 	createErr      error
++	signature      string
+ 	participantErr error
+ 	participants   []db.CreateExchangeParticipantParams
+ 
+@@ -333,7 +357,8 @@ func assertRecordedEvents(
+ 	}
+ }
+ 
+-func (f *fakeExchangeWriteQueries) CreateExchange(context.Context) (pgtype.UUID, error) {
++func (f *fakeExchangeWriteQueries) CreateExchange(_ context.Context, signature string) (pgtype.UUID, error) {
++	f.signature = signature
+ 	return f.exchangeID, f.createErr
+ }
+ 
+diff --git a/internal/exchange/repository/transaction.go b/internal/exchange/repository/transaction.go
+index cd0a74a..6473c1f 100644
+--- a/internal/exchange/repository/transaction.go
++++ b/internal/exchange/repository/transaction.go
+@@ -11,7 +11,7 @@ import (
+ )
+ 
+ type exchangeWriteQueries interface {
+-	CreateExchange(context.Context) (pgtype.UUID, error)
++	CreateExchange(context.Context, string) (pgtype.UUID, error)
+ 	CreateExchangeParticipant(context.Context, db.CreateExchangeParticipantParams) error
+ 	LockExchangeDecisionItems(context.Context, pgtype.UUID) error
+ 	LockExchange(context.Context, pgtype.UUID) (db.ChainStatus, error)
+diff --git a/internal/exchange/service/service.go b/internal/exchange/service/service.go
+index b253db8..a43464e 100644
+--- a/internal/exchange/service/service.go
++++ b/internal/exchange/service/service.go
+@@ -22,11 +22,12 @@ const (
+ )
+ 
+ var (
+-	ErrInvalidCycle = errors.New("invalid exchange cycle")
+-	ErrValidation   = errors.New("invalid exchange input")
+-	ErrForbidden    = exchangerepository.ErrNotParticipant
+-	ErrConflict     = exchangerepository.ErrConflict
+-	ErrNotFound     = exchangerepository.ErrNotFound
++	ErrInvalidCycle      = errors.New("invalid exchange cycle")
++	ErrValidation        = errors.New("invalid exchange input")
++	ErrForbidden         = exchangerepository.ErrNotParticipant
++	ErrConflict          = exchangerepository.ErrConflict
++	ErrNotFound          = exchangerepository.ErrNotFound
++	ErrDuplicateExchange = exchangerepository.ErrDuplicateExchange
+ )
+ 
+ type Repository interface {
+@@ -195,24 +196,33 @@ func (s *Service) FindAndSave(
+ 	ctx context.Context,
+ 	start exchangemodel.Node,
+ ) (exchangemodel.SearchResult, error) {
+-	cycle, err := s.FindCycle(ctx, start)
+-	if err != nil {
+-		return exchangemodel.SearchResult{}, fmt.Errorf("search exchange: %w", err)
+-	}
++	excludedCycles := make(map[string]struct{})
+ 
+-	if cycle == nil {
+-		return exchangemodel.SearchResult{}, nil
+-	}
++	for {
++		cycle, err := s.findCycle(ctx, start, excludedCycles)
++		if err != nil {
++			return exchangemodel.SearchResult{}, fmt.Errorf("search exchange: %w", err)
++		}
++		if cycle == nil {
++			return exchangemodel.SearchResult{}, nil
++		}
+ 
+-	exchangeID, err := s.SaveCycle(ctx, cycle)
+-	if err != nil {
+-		return exchangemodel.SearchResult{}, fmt.Errorf("persist found exchange: %w", err)
+-	}
++		exchangeID, err := s.SaveCycle(ctx, cycle)
++		if errors.Is(err, ErrDuplicateExchange) {
++			// Подпись уже могла существовать до запуска поиска или быть сохранена
++			// параллельным DFS. Исключаем этот цикл и ищем следующую альтернативу.
++			excludedCycles[cycleKey(cycle)] = struct{}{}
++			continue
++		}
++		if err != nil {
++			return exchangemodel.SearchResult{}, fmt.Errorf("persist found exchange: %w", err)
++		}
+ 
+-	return exchangemodel.SearchResult{
+-		ExchangeID: exchangeID,
+-		Found:      true,
+-	}, nil
++		return exchangemodel.SearchResult{
++			ExchangeID: exchangeID,
++			Found:      true,
++		}, nil
++	}
+ }
+ 
+ func (s *Service) ListForUser(ctx context.Context, userID uuid.UUID) ([]exchangemodel.Details, error) {
+@@ -282,38 +292,48 @@ func (s *Service) recoverExchanges(ctx context.Context, nodes []exchangemodel.No
+ 		return
+ 	}
+ 
+-	// Не создаём только что отменённую комбинацию снова в том же запуске DFS.
+-	// Новые составы разрешены, а постоянное исключение людей делает user_blocks.
+-	excludedCycles := map[string]struct{}{cycleKey(nodes): {}}
++	// Узлы освобождённых объявлений приходят из БД в порядке UUID, а не в порядке
++	// передачи, поэтому направленную подпись отменённого цикла из них не строим.
++	// Сохранённая UNIQUE-подпись отклонит точный повтор, после чего цикл попадёт
++	// в этот локальный набор и DFS продолжит искать альтернативу.
++	excludedCycles := make(map[string]struct{})
+ 
+ 	for _, start := range nodes {
+-		cycle, err := s.findCycle(ctx, start, excludedCycles)
+-		if err != nil {
+-			s.logger.Printf("recover exchange search for item %s: %v", start.ItemID, err)
+-			continue
+-		}
+-		if cycle == nil {
+-			continue
+-		}
++		for {
++			cycle, err := s.findCycle(ctx, start, excludedCycles)
++			if err != nil {
++				s.logger.Printf("recover exchange search for item %s: %v", start.ItemID, err)
++				break
++			}
++			if cycle == nil {
++				break
++			}
+ 
+-		if _, err := s.SaveCycle(ctx, cycle); err != nil {
+-			s.logger.Printf("save recovered exchange for item %s: %v", start.ItemID, err)
+-			continue
+-		}
++			signature := cycleKey(cycle)
++			if _, err := s.SaveCycle(ctx, cycle); errors.Is(err, ErrDuplicateExchange) {
++				excludedCycles[signature] = struct{}{}
++				continue
++			} else if err != nil {
++				s.logger.Printf("save recovered exchange for item %s: %v", start.ItemID, err)
++				break
++			}
+ 
+-		// Один и тот же цикл можно обойти с каждого объявления. Сигнатура без
+-		// учёта порядка не даёт сохранить его несколько раз за один recovery.
+-		excludedCycles[cycleKey(cycle)] = struct{}{}
++			// Один и тот же цикл можно обойти с каждого объявления. Каноническая
++			// подпись не даёт сохранить его несколько раз за один recovery.
++			excludedCycles[signature] = struct{}{}
++			break
++		}
+ 	}
+ }
+ 
+ func cycleKey(cycle []exchangemodel.Node) string {
+-	itemIDs := make([]string, len(cycle))
++	transfers := make([]string, len(cycle))
+ 	for index, node := range cycle {
+-		itemIDs[index] = node.ItemID.String()
++		next := cycle[(index+1)%len(cycle)]
++		transfers[index] = node.ItemID.String() + ">" + next.ItemID.String()
+ 	}
+-	sort.Strings(itemIDs)
+-	return strings.Join(itemIDs, ",")
++	sort.Strings(transfers)
++	return strings.Join(transfers, "|")
+ }
+ 
+ func (s *Service) CompleteParticipation(
+diff --git a/internal/exchange/service/service_test.go b/internal/exchange/service/service_test.go
+index 931c837..db181e9 100644
+--- a/internal/exchange/service/service_test.go
++++ b/internal/exchange/service/service_test.go
+@@ -453,6 +453,38 @@ func TestFindAndSaveSaveError(t *testing.T) {
+ 	}
+ }
+ 
++func TestFindAndSaveSkipsDuplicateAndSavesAlternative(t *testing.T) {
++	t.Parallel()
++
++	start := testNode(1)
++	first := testNode(2)
++	alternative := testNode(3)
++	repository := &fakeRepository{
++		neighbors: map[uuid.UUID][]exchangemodel.Node{
++			start.ItemID:       {first, alternative},
++			first.ItemID:       {start},
++			alternative.ItemID: {start},
++		},
++		savedExchangeID: uuid.New(),
++		saveErrors:      []error{ErrDuplicateExchange, nil},
++	}
++
++	result, err := New(repository).FindAndSave(context.Background(), start)
++	if err != nil {
++		t.Fatalf("FindAndSave() error = %v", err)
++	}
++	if !result.Found {
++		t.Fatal("FindAndSave() Found = false, want alternative exchange")
++	}
++	if repository.saveCalls != 2 {
++		t.Fatalf("SaveExchange() calls = %d, want 2", repository.saveCalls)
++	}
++	if len(repository.savedExchange.Participants) != 2 ||
++		repository.savedExchange.Participants[1].GivesItemID != alternative.ItemID {
++		t.Fatalf("saved exchange = %+v, want cycle through alternative item", repository.savedExchange)
++	}
++}
++
+ func TestListForUser(t *testing.T) {
+ 	t.Parallel()
+ 
+@@ -608,6 +640,7 @@ func TestDeclineParticipationRecoversWithDifferentCycle(t *testing.T) {
+ 	alternative := testNode(4)
+ 	repository := &fakeRepository{
+ 		declineRecovery: original,
++		saveErrors:      []error{ErrDuplicateExchange, nil},
+ 		neighbors: map[uuid.UUID][]exchangemodel.Node{
+ 			original[0].ItemID: {original[1]},
+ 			original[1].ItemID: {original[2], alternative},
+@@ -619,8 +652,8 @@ func TestDeclineParticipationRecoversWithDifferentCycle(t *testing.T) {
+ 	if err := New(repository).DeclineParticipation(context.Background(), uuid.New(), original[0].OwnerID); err != nil {
+ 		t.Fatalf("DeclineParticipation() error = %v", err)
+ 	}
+-	if repository.saveCalls != 1 {
+-		t.Fatalf("SaveExchange() calls = %d, want 1", repository.saveCalls)
++	if repository.saveCalls != 2 {
++		t.Fatalf("SaveExchange() calls = %d, want duplicate plus alternative", repository.saveCalls)
+ 	}
+ 
+ 	wantItems := map[uuid.UUID]bool{
+@@ -646,13 +679,14 @@ func TestDeclineParticipationDoesNotRecreateSameCycle(t *testing.T) {
+ 	repository := &fakeRepository{
+ 		declineRecovery: nodes,
+ 		neighbors:       cycleGraph(nodes),
++		saveErr:         ErrDuplicateExchange,
+ 	}
+ 
+ 	if err := New(repository).DeclineParticipation(context.Background(), uuid.New(), nodes[0].OwnerID); err != nil {
+ 		t.Fatalf("DeclineParticipation() error = %v", err)
+ 	}
+-	if repository.saveCalls != 0 {
+-		t.Fatalf("SaveExchange() calls = %d, want 0", repository.saveCalls)
++	if repository.saveCalls != 1 {
++		t.Fatalf("SaveExchange() calls = %d, want one rejected duplicate", repository.saveCalls)
+ 	}
+ }
+ 
+@@ -934,6 +968,7 @@ type fakeRepository struct {
+ 	savedExchange       exchangemodel.Exchange
+ 	savedExchangeID     uuid.UUID
+ 	saveErr             error
++	saveErrors          []error
+ 	saveCalls           int
+ 	listedExchanges     []exchangemodel.Details
+ 	listedUserID        uuid.UUID
+@@ -1045,6 +1080,9 @@ func (f *fakeRepository) SaveExchange(
+ ) (uuid.UUID, error) {
+ 	f.saveCalls++
+ 	f.savedExchange = exchange
++	if len(f.saveErrors) >= f.saveCalls {
++		return f.savedExchangeID, f.saveErrors[f.saveCalls-1]
++	}
+ 	return f.savedExchangeID, f.saveErr
+ }
+ 
+diff --git a/internal/item/repository/repository_test.go b/internal/item/repository/repository_test.go
+index 16cd431..c5855ee 100644
+--- a/internal/item/repository/repository_test.go
++++ b/internal/item/repository/repository_test.go
+@@ -175,7 +175,11 @@ func TestRepositoryAgainstDatabase(t *testing.T) {
+ 		t.Fatalf("Create() partner item error = %v", err)
+ 	}
+ 	var chainID uuid.UUID
+-	if err := pool.QueryRow(ctx, `INSERT INTO chains DEFAULT VALUES RETURNING id`).Scan(&chainID); err != nil {
++	if err := pool.QueryRow(
++		ctx,
++		`INSERT INTO chains (signature) VALUES ($1) RETURNING id`,
++		"item-delete-test:"+uuid.NewString(),
++	).Scan(&chainID); err != nil {
+ 		t.Fatalf("create chain: %v", err)
+ 	}
+ 	// Живая цепочка держит и вещи, и пользователя (chain_participants.user_id RESTRICT),
+diff --git a/internal/user/handler/blocks_integration_test.go b/internal/user/handler/blocks_integration_test.go
+index 3f9e161..0a108b3 100644
+--- a/internal/user/handler/blocks_integration_test.go
++++ b/internal/user/handler/blocks_integration_test.go
+@@ -32,7 +32,8 @@ func TestUserBlocksIntegration(t *testing.T) {
+ 	}
+ 
+ 	users := []uuid.UUID{uuid.New(), uuid.New()}
+-	items := []uuid.UUID{uuid.New(), uuid.New()}
++	items := []uuid.UUID{uuid.New(), uuid.New(), uuid.New(), uuid.New()}
++	itemOwners := []uuid.UUID{users[0], users[1], users[0], users[1]}
+ 	var exchanges []uuid.UUID
+ 	t.Cleanup(func() {
+ 		cleanupUserBlocksIntegration(context.Background(), pool, exchanges, items, users)
+@@ -52,7 +53,7 @@ func TestUserBlocksIntegration(t *testing.T) {
+ 		}
+ 	}
+ 
+-	categories := []string{"books", "phones"}
++	categories := []string{"books", "phones", "books", "phones"}
+ 	for index, itemID := range items {
+ 		_, err := pool.Exec(ctx, `
+ 			INSERT INTO items (id, owner_id, category_id, title, photo_urls, created_at)
+@@ -65,7 +66,7 @@ func TestUserBlocksIntegration(t *testing.T) {
+ 				'2000-01-01 00:00:00+00'::timestamptz + ($5 * interval '1 second')
+ 			)`,
+ 			itemID,
+-			users[index],
++			itemOwners[index],
+ 			categories[index],
+ 			"Blocks integration item",
+ 			index,
+@@ -92,13 +93,17 @@ func TestUserBlocksIntegration(t *testing.T) {
+ 		{UserID: users[0], GivesItemID: items[0], ReceivesItemID: items[1], Position: 0},
+ 		{UserID: users[1], GivesItemID: items[1], ReceivesItemID: items[0], Position: 1},
+ 	}
++	confirmedParticipants := []exchangemodel.Participant{
++		{UserID: users[0], GivesItemID: items[2], ReceivesItemID: items[3], Position: 0},
++		{UserID: users[1], GivesItemID: items[3], ReceivesItemID: items[2], Position: 1},
++	}
+ 
+ 	proposedID, err := exchangeRepository.SaveExchange(ctx, exchangemodel.Exchange{Participants: participants})
+ 	if err != nil {
+ 		t.Fatalf("create proposed exchange: %v", err)
+ 	}
+ 	exchanges = append(exchanges, proposedID)
+-	confirmedID, err := exchangeRepository.SaveExchange(ctx, exchangemodel.Exchange{Participants: participants})
++	confirmedID, err := exchangeRepository.SaveExchange(ctx, exchangemodel.Exchange{Participants: confirmedParticipants})
+ 	if err != nil {
+ 		t.Fatalf("create confirmed exchange: %v", err)
+ 	}
+diff --git a/migrations/00008_exchange_signatures.sql b/migrations/00008_exchange_signatures.sql
+new file mode 100644
+index 0000000..495a38e
+--- /dev/null
++++ b/migrations/00008_exchange_signatures.sql
+@@ -0,0 +1,52 @@
++-- +goose Up
++
++-- Подпись описывает точный направленный цикл обмена. Она не зависит от того,
++-- с какого объявления DFS начал обход: пары gives_item_id -> receives_item_id
++-- сортируются перед объединением.
++ALTER TABLE chains
++    ADD COLUMN signature text;
++
++-- Старые данные могли уже содержать дубли. Первой записи оставляем каноническую
++-- подпись, а ошибочным историческим копиям назначаем служебную уникальную подпись.
++-- Благодаря этому миграция не удаляет пользовательскую историю и одновременно
++-- запрещает создавать новые копии того же цикла.
++WITH base_signatures AS (
++    SELECT
++        chain.id,
++        chain.created_at,
++        COALESCE(
++            string_agg(
++                participant.gives_item_id::text || '>' || participant.receives_item_id::text,
++                '|' ORDER BY participant.gives_item_id::text, participant.receives_item_id::text
++            ),
++            'legacy:' || chain.id::text
++        ) AS signature
++    FROM chains AS chain
++    LEFT JOIN chain_participants AS participant ON participant.chain_id = chain.id
++    GROUP BY chain.id, chain.created_at
++), ranked_signatures AS (
++    SELECT
++        id,
++        signature,
++        row_number() OVER (PARTITION BY signature ORDER BY created_at, id) AS duplicate_number
++    FROM base_signatures
++)
++UPDATE chains AS chain
++SET signature = CASE
++    WHEN ranked.duplicate_number = 1 THEN ranked.signature
++    ELSE ranked.signature || '|legacy:' || ranked.id::text
++END
++FROM ranked_signatures AS ranked
++WHERE chain.id = ranked.id;
++
++ALTER TABLE chains
++    ALTER COLUMN signature SET NOT NULL;
++
++CREATE UNIQUE INDEX chains_signature_unique_idx ON chains (signature);
++
++-- +goose Down
++
++DROP INDEX chains_signature_unique_idx;
++
++ALTER TABLE chains
++    DROP COLUMN signature;
+diff --git a/queries/exchange_save.sql b/queries/exchange_save.sql
+index 291f654..18e0106 100644
+--- a/queries/exchange_save.sql
++++ b/queries/exchange_save.sql
+@@ -1,5 +1,7 @@
+ -- name: CreateExchange :one
+-INSERT INTO chains DEFAULT VALUES
++INSERT INTO chains (signature)
++VALUES (sqlc.arg(signature))
++ON CONFLICT (signature) DO NOTHING
+ RETURNING id;
+ 
+ -- name: CreateExchangeParticipant :exec

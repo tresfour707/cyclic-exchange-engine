@@ -1,0 +1,142 @@
+From 435d9b45aefe66807276bd576f430cd0c005c5dd Mon Sep 17 00:00:00 2001
+From: tresfour707 <businessqq34@outlook.com>
+Date: Mon, 10 Aug 2026 02:45:09 +0300
+Subject: [PATCH] test(exchange): verify ranked search integration
+
+
+diff --git a/Makefile b/Makefile
+index c52a5e2..b2d062a 100644
+--- a/Makefile
++++ b/Makefile
+@@ -57,7 +57,7 @@ smoke:
+ # Живые сценарии: поиск обмена и конкурентное подтверждение/отказ с резервированием.
+ test-exchange-integration:
+ 	go test -tags=integration ./internal/exchange/handler \
+-		-run 'Test(ThreeUserExchange|ExchangeDecisions|AsyncExchangeSearch)Integration' -count=1
++		-run 'Test(ThreeUserExchange|ExchangeDecisions|AsyncExchangeSearch|ExchangeRanking)Integration' -count=1
+ 
+ # Живой сценарий треда: переписка, события сделки и счётчик непрочитанного.
+ test-exchange-messages-integration:
+diff --git a/docs/exchange-search.md b/docs/exchange-search.md
+index 4b93a19..10cc31d 100644
+--- a/docs/exchange-search.md
++++ b/docs/exchange-search.md
+@@ -248,6 +248,25 @@ repository проверяет участие объявления в таком
+ При этом сохранение самого найденного обмена транзакционно, поэтому техническая ошибка не
+ может оставить частичный обмен.
+ 
++## Ранжирование найденных обменов
++
++DFS отвечает только за совместимость и собирает до 100 уникальных кандидатов. Затем exchange
++service одним запросом получает статистику их участников, сортирует варианты и сохраняет не
++больше 10 лучших. Благодаря расширенному пулу хороший вариант не теряется только потому, что
++DFS обнаружил его одиннадцатым.
++
++Итоговая оценка цикла складывается из четырёх нормализованных частей:
++
++- 50% — средний рейтинг участников;
++- 30% — надёжность по соотношению завершённых и сорванных сделок;
++- 10% — подтверждённый опыт, ограниченный двадцатью сделками;
++- 10% — компактность: при равных пользователях короткая цепочка выше длинной.
++
++Для участника без оценок используется нейтральный рейтинг `3.0`. Надёжность считается со
++сглаживанием, поэтому новый пользователь без истории не становится ни идеальным, ни плохим.
++Если итоговые оценки равны, применяется стабильная сортировка по каноническому составу вещей:
++одинаковая база всегда выдаёт одинаковый порядок.
++
+ ## Разделение по слоям
+ 
+ ### Item service
+@@ -295,12 +314,15 @@ DFS и SQL.
+ ## Проверка
+ 
+ Модульные тесты проверяют циклы из 2, 3 и 5 участников, несколько альтернатив, лимит в 10
+-результатов, дедупликацию перестановок одного состава, запрет шестого участника,
+-backtracking, повтор объявления, повтор владельца, отсутствие цикла и ошибки repository.
++результатов, ранжирование расширенного пула, нейтральную оценку новых пользователей,
++дедупликацию перестановок одного состава, запрет шестого участника, backtracking, повтор
++объявления, повтор владельца, отсутствие цикла и ошибки repository.
+ 
+ Интеграционные тесты создают пользователей и объявления в PostgreSQL, проверяют, что до
+ запуска worker обмена ещё нет, после обработки очереди он появляется, а выбор одного из
+-нескольких вариантов отменяет конкурирующий и резервирует только его вещи.
++нескольких вариантов отменяет конкурирующий и резервирует только его вещи. Отдельный сценарий
++подтверждает, что вариант с более надёжным участником сохраняется первым, даже если DFS нашёл
++его позже.
+ 
+ ```bash
+ go test ./...
+diff --git a/internal/exchange/handler/recovery_integration_test.go b/internal/exchange/handler/recovery_integration_test.go
+index fe0eb26..1ec25a4 100644
+--- a/internal/exchange/handler/recovery_integration_test.go
++++ b/internal/exchange/handler/recovery_integration_test.go
+@@ -138,6 +138,69 @@ func TestMultipleExchangeSearchIntegration(t *testing.T) {
+ 	}
+ }
+ 
++func TestExchangeRankingIntegration(t *testing.T) {
++	databaseURL := os.Getenv("DATABASE_URL")
++	if databaseURL == "" {
++		t.Skip("DATABASE_URL is not set")
++	}
++
++	ctx := context.Background()
++	pool, err := pgxpool.New(ctx, databaseURL)
++	if err != nil {
++		t.Fatalf("open database: %v", err)
++	}
++	users, items := seedExchangeGraph(
++		t,
++		ctx,
++		pool,
++		"ranking",
++		[]string{"books", "hobby", "hobby"},
++		[]string{"hobby", "books", "books"},
++	)
++
++	// Оба варианта совместимы, но третий пользователь заметно надёжнее второго.
++	// Вещь ненадёжного пользователя создаётся раньше, поэтому этот тест доказывает,
++	// что порядок сохранения задаёт ranking, а не порядок обхода DFS.
++	if _, err := pool.Exec(ctx, `
++		UPDATE users
++		SET deals_completed = CASE id WHEN $1 THEN 1 WHEN $2 THEN 20 ELSE 0 END,
++			deals_broken = CASE id WHEN $1 THEN 9 ELSE 0 END,
++			rating = CASE id WHEN $1 THEN 1.0 WHEN $2 THEN 5.0 ELSE 3.0 END
++		WHERE id = ANY($3::uuid[])`, users[1], users[2], users); err != nil {
++		t.Fatalf("prepare ranking stats: %v", err)
++	}
++
++	service := exchangeservice.New(exchangerepository.New(pool))
++	result, err := service.FindAndSaveAll(ctx, exchangemodel.Node{ItemID: items[0], OwnerID: users[0]})
++	if err != nil {
++		t.Fatalf("find ranked exchanges: %v", err)
++	}
++	if !result.Found || len(result.ExchangeIDs) != 2 {
++		t.Fatalf("ranked search result = %+v, want two exchanges", result)
++	}
++
++	var containsBest, containsWorse bool
++	if err := pool.QueryRow(ctx, `
++		SELECT
++			EXISTS (
++				SELECT 1 FROM chain_participants
++				WHERE chain_id = $1 AND gives_item_id = $2
++			),
++			EXISTS (
++				SELECT 1 FROM chain_participants
++				WHERE chain_id = $1 AND gives_item_id = $3
++			)`, result.ExchangeIDs[0], items[2], items[1]).Scan(&containsBest, &containsWorse); err != nil {
++		t.Fatalf("inspect first ranked exchange: %v", err)
++	}
++	if !containsBest || containsWorse {
++		t.Fatalf(
++			"first ranked exchange contains best=%t worse=%t, want true and false",
++			containsBest,
++			containsWorse,
++		)
++	}
++}
++
+ func TestExchangeRecoveryIntegration(t *testing.T) {
+ 	databaseURL := os.Getenv("DATABASE_URL")
+ 	if databaseURL == "" {

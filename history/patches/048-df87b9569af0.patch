@@ -1,0 +1,305 @@
+From df87b9569af0b27c2147864caea2e384fe82556e Mon Sep 17 00:00:00 2001
+From: tresfour707 <businessqq34@outlook.com>
+Date: Mon, 10 Aug 2026 03:04:55 +0300
+Subject: [PATCH] feat(items): manage item search visibility
+
+
+diff --git a/internal/item/service/service.go b/internal/item/service/service.go
+index 6f6bd08..1f5478c 100644
+--- a/internal/item/service/service.go
++++ b/internal/item/service/service.go
+@@ -25,11 +25,12 @@ const (
+ )
+ 
+ var (
+-	ErrValidation      = errors.New("validation error")
+-	ErrForbidden       = errors.New("item belongs to another user")
+-	ErrNotFound        = itemrepository.ErrNotFound
+-	ErrUnknownCategory = itemrepository.ErrUnknownCategory
+-	ErrItemInChain     = itemrepository.ErrItemInChain
++	ErrValidation               = errors.New("validation error")
++	ErrForbidden                = itemrepository.ErrForbidden
++	ErrNotFound                 = itemrepository.ErrNotFound
++	ErrUnknownCategory          = itemrepository.ErrUnknownCategory
++	ErrItemInChain              = itemrepository.ErrItemInChain
++	ErrSearchVisibilityConflict = itemrepository.ErrSearchVisibilityConflict
+ 	// Обе приходят из обмена: пункт вещи пишет его транзакция, она же и решает, что
+ 	// пункта нет или вещь уже вне оборота.
+ 	ErrUnknownPickupPoint = exchangeservice.ErrUnknownPickupPoint
+@@ -45,6 +46,12 @@ type Repository interface {
+ 	ListCategories(context.Context) ([]itemmodel.Category, error)
+ 	HasOpenExchange(context.Context, uuid.UUID) (bool, error)
+ 	ClearPickupPoint(context.Context, uuid.UUID, uuid.UUID) error
++	SetSearchVisibility(
++		context.Context,
++		uuid.UUID,
++		uuid.UUID,
++		bool,
++	) (itemmodel.SearchVisibilityChange, error)
+ }
+ 
+ type ExchangeFinder interface {
+@@ -248,6 +255,39 @@ func (s *Service) Delete(ctx context.Context, id uuid.UUID, userID uuid.UUID) er
+ 	return s.repository.Delete(ctx, id)
+ }
+ 
++// SetSearchVisibility включает или выключает участие объявления в автоматическом
++// подборе. Изменение и отмена ещё не подтверждённых предложений уже завершены в БД к
++// моменту постановки новых поисков в очередь, поэтому worker не увидит промежуточное
++// состояние.
++func (s *Service) SetSearchVisibility(
++	ctx context.Context,
++	id uuid.UUID,
++	userID uuid.UUID,
++	enabled bool,
++) (itemmodel.Item, error) {
++	change, err := s.repository.SetSearchVisibility(ctx, id, userID, enabled)
++	if err != nil {
++		return itemmodel.Item{}, err
++	}
++	if !change.Changed {
++		return change.Item, nil
++	}
++
++	if enabled {
++		s.findExchange(ctx, change.Item)
++		return change.Item, nil
++	}
++
++	for _, candidate := range change.RecoveryCandidates {
++		s.scheduleSearch(ctx, exchangemodel.Node{
++			ItemID:  candidate.ItemID,
++			OwnerID: candidate.OwnerID,
++		})
++	}
++
++	return change.Item, nil
++}
++
+ // SetPickupPoint отмечает, что владелец отнёс вещь в пункт выдачи. Отнести можно и вещь,
+ // которая ни в каком обмене не участвует: к моменту сборки цепочки она уже будет на месте.
+ // Саму запись делает exchange — там же, где живёт переход обмена в доставку.
+@@ -308,16 +348,20 @@ func sameWants(a []string, b []string) bool {
+ }
+ 
+ func (s *Service) findExchange(ctx context.Context, item itemmodel.Item) {
++	s.scheduleSearch(ctx, exchangemodel.Node{
++		ItemID:  item.ID,
++		OwnerID: item.OwnerID,
++	})
++}
++
++func (s *Service) scheduleSearch(ctx context.Context, node exchangemodel.Node) {
+ 	if s.exchanges == nil {
+ 		return
+ 	}
+ 
+-	err := s.exchanges.ScheduleSearch(ctx, exchangemodel.Node{
+-		ItemID:  item.ID,
+-		OwnerID: item.OwnerID,
+-	})
++	err := s.exchanges.ScheduleSearch(ctx, node)
+ 	if err != nil {
+-		s.logger.Printf("automatic exchange search for item %s: %v", item.ID, err)
++		s.logger.Printf("automatic exchange search for item %s: %v", node.ItemID, err)
+ 	}
+ }
+ 
+diff --git a/internal/item/service/service_test.go b/internal/item/service/service_test.go
+index 78a3bd2..fc5d101 100644
+--- a/internal/item/service/service_test.go
++++ b/internal/item/service/service_test.go
+@@ -15,12 +15,18 @@ import (
+ )
+ 
+ type fakeRepository struct {
+-	create     func(context.Context, itemmodel.NewItem) (itemmodel.Item, error)
+-	get        func(context.Context, uuid.UUID) (itemmodel.Item, error)
+-	update     func(context.Context, uuid.UUID, itemmodel.Changes) (itemmodel.Item, error)
+-	remove     func(context.Context, uuid.UUID) error
+-	categories func(context.Context) ([]itemmodel.Category, error)
+-	hasOpen    func(context.Context, uuid.UUID) (bool, error)
++	create              func(context.Context, itemmodel.NewItem) (itemmodel.Item, error)
++	get                 func(context.Context, uuid.UUID) (itemmodel.Item, error)
++	update              func(context.Context, uuid.UUID, itemmodel.Changes) (itemmodel.Item, error)
++	remove              func(context.Context, uuid.UUID) error
++	categories          func(context.Context) ([]itemmodel.Category, error)
++	hasOpen             func(context.Context, uuid.UUID) (bool, error)
++	setSearchVisibility func(
++		context.Context,
++		uuid.UUID,
++		uuid.UUID,
++		bool,
++	) (itemmodel.SearchVisibilityChange, error)
+ 
+ 	clearedPickupItem  uuid.UUID
+ 	clearedPickupOwner uuid.UUID
+@@ -67,6 +73,15 @@ func (f *fakeRepository) HasOpenExchange(ctx context.Context, id uuid.UUID) (boo
+ 	return f.hasOpen(ctx, id)
+ }
+ 
++func (f *fakeRepository) SetSearchVisibility(
++	ctx context.Context,
++	id uuid.UUID,
++	ownerID uuid.UUID,
++	enabled bool,
++) (itemmodel.SearchVisibilityChange, error) {
++	return f.setSearchVisibility(ctx, id, ownerID, enabled)
++}
++
+ func validCreateInput() CreateInput {
+ 	return CreateInput{
+ 		OwnerID:   uuid.New(),
+@@ -485,6 +500,136 @@ func TestSearchErrorIsLoggedWithoutBreakingCreate(t *testing.T) {
+ 	}
+ }
+ 
++func TestSetSearchVisibilitySchedulesPublishedItem(t *testing.T) {
++	t.Parallel()
++
++	itemID, ownerID := uuid.New(), uuid.New()
++	published := itemmodel.Item{ID: itemID, OwnerID: ownerID, Status: "available"}
++	repository := &fakeRepository{
++		setSearchVisibility: func(
++			_ context.Context,
++			actualItemID uuid.UUID,
++			actualOwnerID uuid.UUID,
++			enabled bool,
++		) (itemmodel.SearchVisibilityChange, error) {
++			if actualItemID != itemID || actualOwnerID != ownerID || !enabled {
++				t.Fatalf("SetSearchVisibility(%s, %s, %t), want (%s, %s, true)",
++					actualItemID, actualOwnerID, enabled, itemID, ownerID)
++			}
++			return itemmodel.SearchVisibilityChange{Item: published, Changed: true}, nil
++		},
++	}
++	finder := &fakeExchangeFinder{}
++
++	actual, err := newWithDependencies(repository, finder, log.Default()).SetSearchVisibility(
++		context.Background(), itemID, ownerID, true,
++	)
++	if err != nil {
++		t.Fatalf("SetSearchVisibility() error = %v", err)
++	}
++	if actual.ID != itemID || finder.calls != 1 || finder.node.ItemID != itemID || finder.node.OwnerID != ownerID {
++		t.Fatalf("item = %+v, scheduled = %+v, calls = %d", actual, finder.node, finder.calls)
++	}
++}
++
++func TestSetSearchVisibilitySchedulesOnlyRecoveryCandidatesOnWithdrawal(t *testing.T) {
++	t.Parallel()
++
++	itemID, ownerID := uuid.New(), uuid.New()
++	first := itemmodel.SearchCandidate{ItemID: uuid.New(), OwnerID: uuid.New()}
++	second := itemmodel.SearchCandidate{ItemID: uuid.New(), OwnerID: uuid.New()}
++	repository := &fakeRepository{
++		setSearchVisibility: func(
++			context.Context,
++			uuid.UUID,
++			uuid.UUID,
++			bool,
++		) (itemmodel.SearchVisibilityChange, error) {
++			return itemmodel.SearchVisibilityChange{
++				Item:               itemmodel.Item{ID: itemID, OwnerID: ownerID, Status: "withdrawn"},
++				RecoveryCandidates: []itemmodel.SearchCandidate{first, second},
++				Changed:            true,
++			}, nil
++		},
++	}
++	finder := &fakeExchangeFinder{}
++
++	_, err := newWithDependencies(repository, finder, log.Default()).SetSearchVisibility(
++		context.Background(), itemID, ownerID, false,
++	)
++	if err != nil {
++		t.Fatalf("SetSearchVisibility() error = %v", err)
++	}
++	if finder.calls != 2 || len(finder.nodes) != 2 {
++		t.Fatalf("scheduled calls = %d, nodes = %+v, want two recovery nodes", finder.calls, finder.nodes)
++	}
++	if finder.nodes[0].ItemID != first.ItemID || finder.nodes[0].OwnerID != first.OwnerID ||
++		finder.nodes[1].ItemID != second.ItemID || finder.nodes[1].OwnerID != second.OwnerID {
++		t.Fatalf("scheduled nodes = %+v, want %+v and %+v", finder.nodes, first, second)
++	}
++	for _, node := range finder.nodes {
++		if node.ItemID == itemID {
++			t.Fatal("withdrawn item was scheduled for search")
++		}
++	}
++}
++
++func TestSetSearchVisibilityDoesNotScheduleAfterIdempotentRequest(t *testing.T) {
++	t.Parallel()
++
++	itemID, ownerID := uuid.New(), uuid.New()
++	repository := &fakeRepository{
++		setSearchVisibility: func(
++			context.Context,
++			uuid.UUID,
++			uuid.UUID,
++			bool,
++		) (itemmodel.SearchVisibilityChange, error) {
++			return itemmodel.SearchVisibilityChange{
++				Item: itemmodel.Item{ID: itemID, OwnerID: ownerID, Status: "withdrawn"},
++			}, nil
++		},
++	}
++	finder := &fakeExchangeFinder{}
++
++	_, err := newWithDependencies(repository, finder, log.Default()).SetSearchVisibility(
++		context.Background(), itemID, ownerID, false,
++	)
++	if err != nil {
++		t.Fatalf("SetSearchVisibility() error = %v", err)
++	}
++	if finder.calls != 0 {
++		t.Fatalf("ScheduleSearch() calls = %d, want 0", finder.calls)
++	}
++}
++
++func TestSetSearchVisibilityReturnsRepositoryErrorWithoutSearch(t *testing.T) {
++	t.Parallel()
++
++	databaseError := errors.New("database unavailable")
++	repository := &fakeRepository{
++		setSearchVisibility: func(
++			context.Context,
++			uuid.UUID,
++			uuid.UUID,
++			bool,
++		) (itemmodel.SearchVisibilityChange, error) {
++			return itemmodel.SearchVisibilityChange{}, databaseError
++		},
++	}
++	finder := &fakeExchangeFinder{}
++
++	_, err := newWithDependencies(repository, finder, log.Default()).SetSearchVisibility(
++		context.Background(), uuid.New(), uuid.New(), false,
++	)
++	if !errors.Is(err, databaseError) {
++		t.Fatalf("SetSearchVisibility() error = %v, want %v", err, databaseError)
++	}
++	if finder.calls != 0 {
++		t.Fatalf("ScheduleSearch() calls = %d, want 0", finder.calls)
++	}
++}
++
+ func TestCompatibilityUpdateRejectsItemInOpenExchange(t *testing.T) {
+ 	t.Parallel()
+ 
+@@ -547,6 +692,7 @@ func TestCompatibilityUpdateCheckError(t *testing.T) {
+ type fakeExchangeFinder struct {
+ 	err   error
+ 	node  exchangemodel.Node
++	nodes []exchangemodel.Node
+ 	calls int
+ 
+ 	pickupItem  uuid.UUID
+@@ -574,6 +720,7 @@ func (f *fakeExchangeFinder) ScheduleSearch(
+ ) error {
+ 	f.calls++
+ 	f.node = node
++	f.nodes = append(f.nodes, node)
+ 	return f.err
+ }
+ 

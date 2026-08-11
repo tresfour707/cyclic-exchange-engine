@@ -1,0 +1,515 @@
+From 0a0dd39b2f01e7690d8456d88b34ed769e677cff Mon Sep 17 00:00:00 2001
+From: tresfour707 <businessqq34@outlook.com>
+Date: Mon, 10 Aug 2026 10:00:20 +0300
+Subject: [PATCH] feat(support): add user support chat
+
+
+diff --git a/frontend/src/Api/support/support.ts b/frontend/src/Api/support/support.ts
+new file mode 100644
+index 0000000..cdb2422
+--- /dev/null
++++ b/frontend/src/Api/support/support.ts
+@@ -0,0 +1,99 @@
++import axios from "axios";
++
++import api from "../client";
++import {
++  AdminSupportPageSchema,
++  SupportMessageSchema,
++  SupportThreadMessagesSchema,
++  SupportThreadSchema,
++  type TAdminSupportPage,
++  type TSupportMessage,
++  type TSupportThread,
++  type TSupportThreadMessages,
++} from "./support.types";
++
++export const getSupportError = (error: unknown, fallback: string) => {
++  if (axios.isAxiosError<{ error?: string }>(error)) {
++    return error.response?.data?.error ?? fallback;
++  }
++  return fallback;
++};
++
++export const getSupportThreads = async (): Promise<TSupportThread[]> => {
++  const { data } = await api.get("/support/threads");
++  return SupportThreadSchema.array().parse(data);
++};
++
++export const createSupportThread = async (request: {
++  subject: string;
++  body: string;
++}): Promise<TSupportThread> => {
++  const { data } = await api.post("/support/threads", request);
++  return SupportThreadSchema.parse(data);
++};
++
++export const getSupportMessages = async (
++  threadID: string,
++): Promise<TSupportThreadMessages> => {
++  const { data } = await api.get(`/support/threads/${threadID}/messages`);
++  return SupportThreadMessagesSchema.parse(data);
++};
++
++export const sendSupportMessage = async ({
++  threadID,
++  body,
++}: {
++  threadID: string;
++  body: string;
++}): Promise<TSupportMessage> => {
++  const { data } = await api.post(`/support/threads/${threadID}/messages`, { body });
++  return SupportMessageSchema.parse(data);
++};
++
++export const closeSupportThread = async (
++  threadID: string,
++): Promise<TSupportThread> => {
++  const { data } = await api.post(`/support/threads/${threadID}/close`);
++  return SupportThreadSchema.parse(data);
++};
++
++export const getAdminSupportThreads = async (params: {
++  status?: string;
++  limit?: number;
++  offset?: number;
++} = {}): Promise<TAdminSupportPage> => {
++  const { data } = await api.get("/admin/support/threads", { params });
++  return AdminSupportPageSchema.parse(data);
++};
++
++export const getAdminSupportMessages = async (
++  threadID: string,
++): Promise<TSupportThreadMessages> => {
++  const { data } = await api.get(`/admin/support/threads/${threadID}/messages`);
++  return SupportThreadMessagesSchema.parse(data);
++};
++
++export const assignAdminSupportThread = async (
++  threadID: string,
++): Promise<TSupportThread> => {
++  const { data } = await api.post(`/admin/support/threads/${threadID}/assign`);
++  return SupportThreadSchema.parse(data);
++};
++
++export const sendAdminSupportMessage = async ({
++  threadID,
++  body,
++}: {
++  threadID: string;
++  body: string;
++}): Promise<TSupportMessage> => {
++  const { data } = await api.post(`/admin/support/threads/${threadID}/messages`, { body });
++  return SupportMessageSchema.parse(data);
++};
++
++export const closeAdminSupportThread = async (
++  threadID: string,
++): Promise<TSupportThread> => {
++  const { data } = await api.post(`/admin/support/threads/${threadID}/close`);
++  return SupportThreadSchema.parse(data);
++};
+diff --git a/frontend/src/Api/support/support.types.ts b/frontend/src/Api/support/support.types.ts
+new file mode 100644
+index 0000000..3d48104
+--- /dev/null
++++ b/frontend/src/Api/support/support.types.ts
+@@ -0,0 +1,47 @@
++import { z } from "zod";
++
++export const SupportPersonSchema = z.object({
++  id: z.string(),
++  nickname: z.string(),
++  photo_url: z.string().nullable().optional(),
++  is_admin: z.boolean(),
++});
++
++export const SupportThreadSchema = z.object({
++  id: z.string(),
++  user: SupportPersonSchema.nullish(),
++  subject: z.string(),
++  status: z.enum(["open", "in_progress", "closed"]),
++  assigned_admin: SupportPersonSchema.nullable(),
++  last_message: z.string().optional().default(""),
++  last_message_at: z.string().nullable(),
++  unread_count: z.number().int().nonnegative(),
++  created_at: z.string(),
++  updated_at: z.string(),
++  closed_at: z.string().nullable(),
++});
++
++export const SupportMessageSchema = z.object({
++  id: z.string(),
++  thread_id: z.string(),
++  author: SupportPersonSchema,
++  body: z.string(),
++  created_at: z.string(),
++});
++
++export const SupportThreadMessagesSchema = z.object({
++  thread: SupportThreadSchema,
++  messages: z.array(SupportMessageSchema),
++});
++
++export const AdminSupportPageSchema = z.object({
++  threads: z.array(SupportThreadSchema),
++  total: z.number().int().nonnegative(),
++  limit: z.number().int().positive(),
++  offset: z.number().int().nonnegative(),
++});
++
++export type TSupportThread = z.infer<typeof SupportThreadSchema>;
++export type TSupportMessage = z.infer<typeof SupportMessageSchema>;
++export type TSupportThreadMessages = z.infer<typeof SupportThreadMessagesSchema>;
++export type TAdminSupportPage = z.infer<typeof AdminSupportPageSchema>;
+diff --git a/frontend/src/App/App.tsx b/frontend/src/App/App.tsx
+index d241b2f..856aba0 100644
+--- a/frontend/src/App/App.tsx
++++ b/frontend/src/App/App.tsx
+@@ -98,6 +98,12 @@ const NotificationsPage = lazy(() =>
+   ),
+ );
+ 
++const SupportPage = lazy(() =>
++  import("../Components/Pages/Support/SupportPage").then((module) => ({
++    default: module.SupportPage,
++  })),
++);
++
+ function App() {
+   return (
+     <QueryClientProvider client={queryClient}>
+@@ -123,6 +129,7 @@ function App() {
+                   <Route path="/exchanges/create" element={<CreateChain />} />
+                   <Route path="/exchanges/:id" element={<ExchangeDetails />} />
+                   <Route path="/notifications" element={<NotificationsPage />} />
++                  <Route path="/support" element={<SupportPage />} />
+                   <Route path="/admin" element={<AdminRoute />} />
+                 </Route>
+               </Routes>
+diff --git a/frontend/src/Components/Pages/Header/Header.tsx b/frontend/src/Components/Pages/Header/Header.tsx
+index dee14fb..2ea48af 100644
+--- a/frontend/src/Components/Pages/Header/Header.tsx
++++ b/frontend/src/Components/Pages/Header/Header.tsx
+@@ -7,6 +7,7 @@ import {
+   Link2 as ChainsIcon,
+   Menu as MenuIcon,
+   ShieldCheck,
++  Headset,
+   UserRound as ProfileIcon,
+   X as CloseMenuIcon,
+   type LucideIcon,
+@@ -32,6 +33,7 @@ const navigationItems: NavigationItem[] = [
+   { to: "/feed", label: "Обмены", Icon: UpdateIcon },
+   { to: "/myItems", label: "Мои вещи", Icon: MyThings },
+   { to: "/exchanges", label: "Мои цепочки", Icon: ChainsIcon },
++  { to: "/support", label: "Поддержка", Icon: Headset },
+ ];
+ 
+ const adminNavigationItem: NavigationItem = {
+diff --git a/frontend/src/Components/Pages/Support/Styles.module.scss b/frontend/src/Components/Pages/Support/Styles.module.scss
+new file mode 100644
+index 0000000..6b09fba
+--- /dev/null
++++ b/frontend/src/Components/Pages/Support/Styles.module.scss
+@@ -0,0 +1,64 @@
++.support {
++  width: min(1180px, calc(100% - 32px));
++  margin: 32px auto 64px;
++  color: #17212b;
++
++  button, input, textarea { font: inherit; }
++  button { cursor: pointer; }
++
++  &__header { display: flex; align-items: center; justify-content: space-between; gap: 24px; margin-bottom: 24px; }
++  &__title { margin: 0 0 6px; font-size: clamp(30px, 4vw, 42px); }
++  &__subtitle { margin: 0; color: #66717d; }
++  &__newButton, &__primary { display: inline-flex; align-items: center; justify-content: center; gap: 8px; border: 0; border-radius: 12px; padding: 12px 18px; color: #fff; background: #00a86b; font-weight: 700; }
++  &__newButton:disabled { cursor: not-allowed; opacity: .45; }
++  &__workspace { display: grid; grid-template-columns: 320px minmax(0, 1fr); min-height: 650px; overflow: hidden; border: 1px solid #e0e5e9; border-radius: 20px; background: #fff; box-shadow: 0 12px 40px rgb(25 39 52 / 7%); }
++  &__sidebar { padding: 18px; border-right: 1px solid #e5e9ec; background: #f8faf9; }
++  &__sidebar h2 { margin: 2px 4px 16px; font-size: 18px; }
++  &__thread { width: 100%; margin-bottom: 8px; padding: 14px; border: 1px solid transparent; border-radius: 13px; background: transparent; text-align: left; color: #64707a; }
++  &__thread:hover, &__thread_active { border-color: #bee8d5; background: #fff; }
++  &__threadTop { display: flex; justify-content: space-between; gap: 8px; color: #1d2730; }
++  &__threadTop strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
++  &__threadTop b { min-width: 22px; height: 22px; padding: 2px 6px; border-radius: 11px; color: #fff; background: #00a86b; text-align: center; font-size: 12px; }
++  &__thread > span:not(:first-child), &__thread small { display: block; margin-top: 6px; font-size: 12px; }
++  &__chat { min-width: 0; display: flex; flex-direction: column; }
++  &__chatHeader { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 84px; padding: 16px 22px; border-bottom: 1px solid #e5e9ec; }
++  &__chatHeader h2 { margin: 0 0 5px; font-size: 20px; }
++  &__chatHeader span { color: #68737c; font-size: 13px; }
++  &__chatHeader button { display: inline-flex; gap: 7px; align-items: center; border: 0; background: transparent; color: #587064; }
++  &__messages { flex: 1; display: flex; flex-direction: column; gap: 12px; overflow-y: auto; padding: 24px; background: #f4f7f5; }
++  &__message { align-self: flex-start; max-width: min(76%, 620px); padding: 11px 14px; border-radius: 4px 16px 16px; background: #fff; box-shadow: 0 4px 15px rgb(28 43 35 / 6%); }
++  &__message_own { align-self: flex-end; border-radius: 16px 4px 16px 16px; background: #dff5e9; }
++  &__message strong, &__message time { font-size: 12px; color: #5e7268; }
++  &__message p { margin: 5px 0; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
++  &__message time { display: block; text-align: right; }
++  &__composer { display: flex; gap: 10px; padding: 16px; border-top: 1px solid #e5e9ec; }
++  &__composer textarea { flex: 1; resize: none; border: 1px solid #d7dde1; border-radius: 13px; padding: 12px 14px; outline: 0; }
++  &__composer textarea:focus { border-color: #00a86b; }
++  &__composer button { align-self: stretch; width: 50px; border: 0; border-radius: 13px; color: #fff; background: #00a86b; }
++  &__composer button:disabled { opacity: .4; cursor: not-allowed; }
++  &__empty, &__emptySmall { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; color: #748078; text-align: center; }
++  &__empty { flex: 1; padding: 40px; }
++  &__empty h2, &__empty p { margin: 0; }
++  &__emptySmall { padding: 42px 10px; font-size: 13px; }
++  &__state, &__error, &__closed { padding: 12px 18px; color: #68747d; }
++  &__error { color: #b42318; }
++  &__closed { margin: 0; background: #f7f7f7; text-align: center; }
++  &__create { position: relative; margin-bottom: 20px; padding: 22px; border: 1px solid #dbe4df; border-radius: 17px; background: #fff; }
++  &__create h2 { margin: 0 0 16px; }
++  &__create label { display: grid; gap: 7px; margin: 12px 0; font-weight: 600; }
++  &__create input, &__create textarea { border: 1px solid #d6dde0; border-radius: 11px; padding: 11px 13px; resize: vertical; }
++  &__closeForm { position: absolute; top: 14px; right: 14px; border: 0; background: transparent; }
++}
++
++@media (max-width: 760px) {
++  .support {
++    width: min(100% - 20px, 1180px);
++    margin-top: 18px;
++    &__header { align-items: flex-start; flex-direction: column; }
++    &__workspace { grid-template-columns: 1fr; }
++    &__sidebar { border-right: 0; border-bottom: 1px solid #e5e9ec; max-height: 250px; overflow: auto; }
++    &__chat { min-height: 560px; }
++    &__message { max-width: 88%; }
++    &__newButton { width: 100%; }
++  }
++}
+diff --git a/frontend/src/Components/Pages/Support/SupportPage.tsx b/frontend/src/Components/Pages/Support/SupportPage.tsx
+new file mode 100644
+index 0000000..a47c494
+--- /dev/null
++++ b/frontend/src/Components/Pages/Support/SupportPage.tsx
+@@ -0,0 +1,230 @@
++import { type FormEvent, memo, useEffect, useMemo, useState } from "react";
++import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
++import clsx from "clsx";
++import { CheckCircle2, Headset, Plus, Send, X } from "lucide-react";
++import { useSearchParams } from "react-router-dom";
++
++import styles from "./Styles.module.scss";
++import {
++  closeSupportThread,
++  createSupportThread,
++  getSupportError,
++  getSupportMessages,
++  getSupportThreads,
++  sendSupportMessage,
++} from "../../../Api/support/support";
++import type { TSupportThread } from "../../../Api/support/support.types";
++import { useAuthSelector } from "../../../Hooks/useAuthDispatch";
++import { AuthRequiredState } from "../../UI/AuthRequiredState/AuthRequiredState";
++
++const statusLabels: Record<TSupportThread["status"], string> = {
++  open: "Ждёт ответа",
++  in_progress: "В работе",
++  closed: "Закрыто",
++};
++
++const formatDate = (value: string) =>
++  new Intl.DateTimeFormat("ru-RU", {
++    day: "2-digit",
++    month: "short",
++    hour: "2-digit",
++    minute: "2-digit",
++  }).format(new Date(value));
++
++const SupportPageComponent = () => {
++  const { isAuth, user } = useAuthSelector();
++  const queryClient = useQueryClient();
++  const [searchParams, setSearchParams] = useSearchParams();
++  const [creating, setCreating] = useState(false);
++  const [subject, setSubject] = useState("");
++  const [firstMessage, setFirstMessage] = useState("");
++  const [message, setMessage] = useState("");
++  const [error, setError] = useState("");
++
++  const selectedID = searchParams.get("thread") ?? "";
++  const threadsQuery = useQuery({
++    queryKey: ["support", "threads"],
++    queryFn: getSupportThreads,
++    enabled: isAuth,
++    refetchInterval: 5000,
++  });
++  const threads = useMemo(() => threadsQuery.data ?? [], [threadsQuery.data]);
++  const activeThread = threads.find((thread) => thread.status !== "closed");
++
++  useEffect(() => {
++    if (selectedID || threads.length === 0) {
++      return;
++    }
++    setSearchParams({ thread: (activeThread ?? threads[0]).id }, { replace: true });
++  }, [activeThread, selectedID, setSearchParams, threads]);
++
++  const messagesQuery = useQuery({
++    queryKey: ["support", "messages", selectedID],
++    queryFn: () => getSupportMessages(selectedID),
++    enabled: isAuth && Boolean(selectedID),
++    refetchInterval: 3000,
++  });
++
++  const refresh = async () => {
++    await Promise.all([
++      queryClient.invalidateQueries({ queryKey: ["support"] }),
++      queryClient.invalidateQueries({ queryKey: ["notifications"] }),
++    ]);
++  };
++
++  const createMutation = useMutation({
++    mutationFn: createSupportThread,
++    onSuccess: async (thread) => {
++      setCreating(false);
++      setSubject("");
++      setFirstMessage("");
++      setError("");
++      setSearchParams({ thread: thread.id });
++      await refresh();
++    },
++    onError: (requestError) =>
++      setError(getSupportError(requestError, "Не удалось создать обращение")),
++  });
++  const sendMutation = useMutation({
++    mutationFn: sendSupportMessage,
++    onSuccess: async () => {
++      setMessage("");
++      setError("");
++      await refresh();
++    },
++    onError: (requestError) =>
++      setError(getSupportError(requestError, "Не удалось отправить сообщение")),
++  });
++  const closeMutation = useMutation({
++    mutationFn: closeSupportThread,
++    onSuccess: refresh,
++    onError: (requestError) =>
++      setError(getSupportError(requestError, "Не удалось закрыть обращение")),
++  });
++
++  if (!isAuth) {
++    return (
++      <main className={styles.support}>
++        <AuthRequiredState
++          description="Войдите, чтобы написать в поддержку и увидеть историю обращений."
++          returnTo="/support"
++          title="Поддержка доступна после входа"
++        />
++      </main>
++    );
++  }
++
++  const selectedThread = messagesQuery.data?.thread;
++  const canCreate = !activeThread;
++
++  const submitCreate = (event: FormEvent) => {
++    event.preventDefault();
++    createMutation.mutate({ subject: subject.trim(), body: firstMessage.trim() });
++  };
++  const submitMessage = (event: FormEvent) => {
++    event.preventDefault();
++    if (selectedID && message.trim()) {
++      sendMutation.mutate({ threadID: selectedID, body: message.trim() });
++    }
++  };
++
++  return (
++    <main className={styles.support}>
++      <header className={styles.support__header}>
++        <div>
++          <h1 className={styles.support__title}>Поддержка</h1>
++          <p className={styles.support__subtitle}>Задайте вопрос — ответ придёт прямо в этот чат.</p>
++        </div>
++        <button
++          className={styles.support__newButton}
++          disabled={!canCreate}
++          title={!canCreate ? "Сначала закройте текущее обращение" : undefined}
++          type="button"
++          onClick={() => setCreating(true)}
++        >
++          <Plus size={18} /> Новое обращение
++        </button>
++      </header>
++
++      {creating && (
++        <form className={styles.support__create} onSubmit={submitCreate}>
++          <button aria-label="Закрыть форму" className={styles.support__closeForm} type="button" onClick={() => setCreating(false)}>
++            <X size={20} />
++          </button>
++          <h2>Новое обращение</h2>
++          <label>Тема<input maxLength={160} required value={subject} onChange={(event) => setSubject(event.target.value)} /></label>
++          <label>Что случилось?<textarea maxLength={4000} required rows={5} value={firstMessage} onChange={(event) => setFirstMessage(event.target.value)} /></label>
++          {error && <p className={styles.support__error}>{error}</p>}
++          <button className={styles.support__primary} disabled={createMutation.isPending} type="submit">
++            {createMutation.isPending ? "Отправляем..." : "Отправить обращение"}
++          </button>
++        </form>
++      )}
++
++      <div className={styles.support__workspace}>
++        <aside className={styles.support__sidebar}>
++          <h2>Мои обращения</h2>
++          {threadsQuery.isPending && <p className={styles.support__state}>Загрузка...</p>}
++          {threadsQuery.isError && <p className={styles.support__error}>Не удалось загрузить обращения.</p>}
++          {!threadsQuery.isPending && threads.length === 0 && (
++            <div className={styles.support__emptySmall}><Headset size={28} /><span>Обращений пока нет</span></div>
++          )}
++          {threads.map((thread) => (
++            <button
++              className={clsx(styles.support__thread, thread.id === selectedID && styles.support__thread_active)}
++              key={thread.id}
++              type="button"
++              onClick={() => setSearchParams({ thread: thread.id })}
++            >
++              <span className={styles.support__threadTop}><strong>{thread.subject}</strong>{thread.unread_count > 0 && <b>{thread.unread_count}</b>}</span>
++              <span>{statusLabels[thread.status]}</span>
++              <small>{formatDate(thread.last_message_at ?? thread.created_at)}</small>
++            </button>
++          ))}
++        </aside>
++
++        <section className={styles.support__chat}>
++          {!selectedID && (
++            <div className={styles.support__empty}><Headset size={46} /><h2>Напишите нам</h2><p>Создайте обращение, и команда поддержки поможет разобраться.</p></div>
++          )}
++          {selectedID && messagesQuery.isPending && <p className={styles.support__state}>Загружаем переписку...</p>}
++          {selectedID && messagesQuery.isError && <p className={styles.support__error}>Не удалось открыть переписку.</p>}
++          {selectedThread && (
++            <>
++              <div className={styles.support__chatHeader}>
++                <div><h2>{selectedThread.subject}</h2><span>{statusLabels[selectedThread.status]}{selectedThread.assigned_admin ? ` · ${selectedThread.assigned_admin.nickname}` : ""}</span></div>
++                {selectedThread.status !== "closed" && (
++                  <button disabled={closeMutation.isPending} type="button" onClick={() => closeMutation.mutate(selectedThread.id)}>
++                    <CheckCircle2 size={17} /> Закрыть
++                  </button>
++                )}
++              </div>
++              <div className={styles.support__messages}>
++                {(messagesQuery.data?.messages ?? []).map((item) => {
++                  const own = item.author.id === user?.id;
++                  return (
++                    <article className={clsx(styles.support__message, own && styles.support__message_own)} key={item.id}>
++                      <strong>{own ? "Вы" : item.author.nickname}</strong>
++                      <p>{item.body}</p><time>{formatDate(item.created_at)}</time>
++                    </article>
++                  );
++                })}
++              </div>
++              {error && <p className={styles.support__error}>{error}</p>}
++              {selectedThread.status !== "closed" ? (
++                <form className={styles.support__composer} onSubmit={submitMessage}>
++                  <textarea aria-label="Сообщение" maxLength={4000} placeholder="Напишите сообщение..." required rows={2} value={message} onChange={(event) => setMessage(event.target.value)} />
++                  <button aria-label="Отправить" disabled={sendMutation.isPending || !message.trim()} type="submit"><Send size={20} /></button>
++                </form>
++              ) : (
++                <p className={styles.support__closed}>Обращение закрыто. Можно создать новое.</p>
++              )}
++            </>
++          )}
++        </section>
++      </div>
++    </main>
++  );
++};
++
++export const SupportPage = memo(SupportPageComponent);

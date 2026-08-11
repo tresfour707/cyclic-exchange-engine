@@ -1,0 +1,409 @@
+From a83bf92514f989d7eb0896f48be03043d1fa92b1 Mon Sep 17 00:00:00 2001
+From: tresfour707 <businessqq34@outlook.com>
+Date: Wed, 5 Aug 2026 23:48:36 +0300
+Subject: [PATCH] fix(exchange): cancel competing proposals after confirmation
+
+
+diff --git a/internal/db/exchange_decision.sql.go b/internal/db/exchange_decision.sql.go
+index 4f1eee6..aba37d2 100644
+--- a/internal/db/exchange_decision.sql.go
++++ b/internal/db/exchange_decision.sql.go
+@@ -29,6 +29,41 @@ func (q *Queries) AcceptExchangeParticipant(ctx context.Context, arg AcceptExcha
+ 	return err
+ }
+ 
++const cancelCompetingProposedExchanges = `-- name: CancelCompetingProposedExchanges :execrows
++WITH current_items AS (
++    SELECT participant.gives_item_id AS item_id
++    FROM chain_participants AS participant
++    WHERE participant.chain_id = $1
++    UNION
++    SELECT participant.receives_item_id AS item_id
++    FROM chain_participants AS participant
++    WHERE participant.chain_id = $1
++)
++UPDATE chains AS competing_exchange
++SET status = 'cancelled',
++    closed_at = now()
++WHERE competing_exchange.id <> $1
++  AND competing_exchange.status = 'proposed'
++  AND EXISTS (
++      SELECT 1
++      FROM chain_participants AS competing_participant
++      JOIN current_items
++        ON current_items.item_id = competing_participant.gives_item_id
++        OR current_items.item_id = competing_participant.receives_item_id
++      WHERE competing_participant.chain_id = competing_exchange.id
++  )
++`
++
++// После победы одного обмена все ещё открытые предложения с любым общим
++// объявлением больше не выполнимы и сразу закрываются для frontend.
++func (q *Queries) CancelCompetingProposedExchanges(ctx context.Context, exchangeID pgtype.UUID) (int64, error) {
++	result, err := q.db.Exec(ctx, cancelCompetingProposedExchanges, exchangeID)
++	if err != nil {
++		return 0, err
++	}
++	return result.RowsAffected(), nil
++}
++
+ const cancelExchange = `-- name: CancelExchange :exec
+ UPDATE chains
+ SET status = 'cancelled',
+@@ -100,6 +135,29 @@ func (q *Queries) LockExchange(ctx context.Context, exchangeID pgtype.UUID) (Cha
+ 	return status, err
+ }
+ 
++const lockExchangeDecisionItems = `-- name: LockExchangeDecisionItems :exec
++SELECT pg_advisory_xact_lock(hashtextextended(exchange_item.item_id::text, 0))
++FROM (
++    SELECT participant.gives_item_id AS item_id
++    FROM chain_participants AS participant
++    WHERE participant.chain_id = $1
++    UNION
++    SELECT participant.receives_item_id AS item_id
++    FROM chain_participants AS participant
++    WHERE participant.chain_id = $1
++) AS exchange_item
++ORDER BY exchange_item.item_id
++`
++
++// Все операции принятия решения сначала блокируют объявления обмена в одном и том
++// же порядке. Advisory-lock не меняет строку, но сериализует два обмена, которые
++// используют хотя бы одно общее объявление. Коллизия хэша безопасна: она только
++// заставит два независимых запроса ненадолго выполняться последовательно.
++func (q *Queries) LockExchangeDecisionItems(ctx context.Context, exchangeID pgtype.UUID) error {
++	_, err := q.db.Exec(ctx, lockExchangeDecisionItems, exchangeID)
++	return err
++}
++
+ const lockExchangeItems = `-- name: LockExchangeItems :many
+ SELECT item.id, item.status
+ FROM items AS item
+diff --git a/internal/exchange/handler/decision_integration_test.go b/internal/exchange/handler/decision_integration_test.go
+index 2e104e2..8aea59e 100644
+--- a/internal/exchange/handler/decision_integration_test.go
++++ b/internal/exchange/handler/decision_integration_test.go
+@@ -126,22 +126,22 @@ func TestExchangeDecisionsIntegration(t *testing.T) {
+ 	close(results)
+ 
+ 	var confirmedExchangeID uuid.UUID
+-	var conflictingExchangeID uuid.UUID
++	var cancelledExchangeID uuid.UUID
+ 	for result := range results {
+ 		switch {
+ 		case result.err == nil:
+ 			confirmedExchangeID = result.exchangeID
+ 		case errors.Is(result.err, exchangeservice.ErrConflict):
+-			conflictingExchangeID = result.exchangeID
++			cancelledExchangeID = result.exchangeID
+ 		default:
+ 			t.Fatalf("concurrent confirmation returned unexpected error: %v", result.err)
+ 		}
+ 	}
+-	if confirmedExchangeID == uuid.Nil || conflictingExchangeID == uuid.Nil {
++	if confirmedExchangeID == uuid.Nil || cancelledExchangeID == uuid.Nil {
+ 		t.Fatalf(
+-			"concurrent result = confirmed %s, conflicting %s; want one of each",
++			"concurrent result = confirmed %s, cancelled %s; want one of each",
+ 			confirmedExchangeID,
+-			conflictingExchangeID,
++			cancelledExchangeID,
+ 		)
+ 	}
+ 
+@@ -172,23 +172,16 @@ func TestExchangeDecisionsIntegration(t *testing.T) {
+ 		t.Fatalf("repeat confirm status = %d, want %d", repeatResponse.Code, http.StatusConflict)
+ 	}
+ 
+-	declineResponse := performRequest(
+-		service,
+-		http.MethodPost,
+-		"/exchanges/"+conflictingExchangeID.String()+"/decline",
+-		authenticateAs(participants[len(participants)-1].UserID),
+-	)
+-	if declineResponse.Code != http.StatusNoContent {
+-		t.Fatalf("decline status = %d; body = %s", declineResponse.Code, declineResponse.Body.String())
+-	}
+-
+-	cancelled, err := service.GetForUser(ctx, conflictingExchangeID, users[0])
++	cancelled, err := service.GetForUser(ctx, cancelledExchangeID, users[0])
+ 	if err != nil {
+ 		t.Fatalf("get cancelled exchange: %v", err)
+ 	}
+ 	if cancelled.Status != "cancelled" {
+ 		t.Fatalf("competing exchange status = %q, want cancelled", cancelled.Status)
+ 	}
++	if cancelled.ClosedAt == nil {
++		t.Fatal("competing exchange closed_at is nil")
++	}
+ 	for _, participant := range cancelled.Participants {
+ 		if participant.GivesItem.Status != "reserved" {
+ 			t.Fatalf(
+diff --git a/internal/exchange/repository/decision.go b/internal/exchange/repository/decision.go
+index d40e36f..615e1bb 100644
+--- a/internal/exchange/repository/decision.go
++++ b/internal/exchange/repository/decision.go
+@@ -39,6 +39,10 @@ func (r *Repository) decideParticipation(
+ 	decision db.ParticipantStatus,
+ ) error {
+ 	err := r.transactions.WithinTransaction(ctx, func(queries exchangeWriteQueries) error {
++		if err := queries.LockExchangeDecisionItems(ctx, pgUUID(exchangeID)); err != nil {
++			return fmt.Errorf("lock exchange decision items: %w", err)
++		}
++
+ 		status, err := queries.LockExchange(ctx, pgUUID(exchangeID))
+ 		if errors.Is(err, pgx.ErrNoRows) {
+ 			return ErrNotFound
+@@ -128,6 +132,10 @@ func confirmParticipation(
+ 		return fmt.Errorf("confirm exchange: %w", err)
+ 	}
+ 
++	if _, err := queries.CancelCompetingProposedExchanges(ctx, pgUUID(exchangeID)); err != nil {
++		return fmt.Errorf("cancel competing proposed exchanges: %w", err)
++	}
++
+ 	return nil
+ }
+ 
+diff --git a/internal/exchange/repository/decision_test.go b/internal/exchange/repository/decision_test.go
+index 0f807f5..304ae70 100644
+--- a/internal/exchange/repository/decision_test.go
++++ b/internal/exchange/repository/decision_test.go
+@@ -26,6 +26,9 @@ func TestConfirmParticipationWaitsForOtherParticipants(t *testing.T) {
+ 	if !queries.accepted {
+ 		t.Fatal("participant was not accepted")
+ 	}
++	if !queries.decisionItemsLocked {
++		t.Fatal("exchange items were not locked before the decision")
++	}
+ 	if queries.confirmed {
+ 		t.Fatal("exchange was confirmed before all participants accepted")
+ 	}
+@@ -43,6 +46,7 @@ func TestConfirmParticipationReservesItemsAfterLastAcceptance(t *testing.T) {
+ 		{ID: pgUUID(uuid.New()), Status: db.ItemStatusAvailable},
+ 	}
+ 	queries.reserved = 2
++	queries.competingCancelled = 1
+ 	transactions := &fakeTransactionManager{queries: queries}
+ 	repository := newRepository(&fakeNeighborQueries{}, transactions)
+ 
+@@ -53,6 +57,9 @@ func TestConfirmParticipationReservesItemsAfterLastAcceptance(t *testing.T) {
+ 	if !queries.confirmed {
+ 		t.Fatal("exchange was not confirmed")
+ 	}
++	if !queries.cancelCompetingCalled {
++		t.Fatal("competing proposed exchanges were not cancelled")
++	}
+ 	if !transactions.committed {
+ 		t.Fatal("decision transaction was not committed")
+ 	}
+@@ -77,6 +84,28 @@ func TestConfirmParticipationRejectsUnavailableItem(t *testing.T) {
+ 	}
+ }
+ 
++func TestConfirmParticipationRollsBackWhenCompetitorsCannotBeCancelled(t *testing.T) {
++	t.Parallel()
++
++	databaseError := errors.New("cancel competitors failed")
++	queries := pendingDecisionQueries()
++	queries.items = []db.LockExchangeItemsRow{
++		{ID: pgUUID(uuid.New()), Status: db.ItemStatusAvailable},
++	}
++	queries.reserved = 1
++	queries.cancelCompetingErr = databaseError
++	transactions := &fakeTransactionManager{queries: queries}
++	repository := newRepository(&fakeNeighborQueries{}, transactions)
++
++	err := repository.ConfirmParticipation(context.Background(), uuid.New(), uuid.New())
++	if !errors.Is(err, databaseError) {
++		t.Fatalf("ConfirmParticipation() error = %v, want wrapped %v", err, databaseError)
++	}
++	if transactions.committed {
++		t.Fatal("transaction was committed without cancelling competing exchanges")
++	}
++}
++
+ func TestDeclineParticipationCancelsExchange(t *testing.T) {
+ 	t.Parallel()
+ 
+@@ -103,11 +132,19 @@ func TestDeclineParticipationCancelsExchange(t *testing.T) {
+ func TestDecisionErrors(t *testing.T) {
+ 	t.Parallel()
+ 
++	lockError := errors.New("advisory lock failed")
+ 	tests := []struct {
+ 		name    string
+ 		prepare func(*fakeExchangeWriteQueries)
+ 		want    error
+ 	}{
++		{
++			name: "cannot lock decision items",
++			prepare: func(queries *fakeExchangeWriteQueries) {
++				queries.lockDecisionItemsErr = lockError
++			},
++			want: lockError,
++		},
+ 		{
+ 			name: "exchange not found",
+ 			prepare: func(queries *fakeExchangeWriteQueries) {
+diff --git a/internal/exchange/repository/repository_test.go b/internal/exchange/repository/repository_test.go
+index 3b408af..67163b3 100644
+--- a/internal/exchange/repository/repository_test.go
++++ b/internal/exchange/repository/repository_test.go
+@@ -217,24 +217,29 @@ type fakeExchangeWriteQueries struct {
+ 	participantErr error
+ 	participants   []db.CreateExchangeParticipantParams
+ 
+-	chainStatus        db.ChainStatus
+-	lockExchangeErr    error
+-	participantStatus  db.ParticipantStatus
+-	lockParticipantErr error
+-	accepted           bool
+-	acceptErr          error
+-	declined           bool
+-	declineErr         error
+-	pending            int64
+-	pendingErr         error
+-	items              []db.LockExchangeItemsRow
+-	lockItemsErr       error
+-	reserved           int64
+-	reserveErr         error
+-	confirmed          bool
+-	confirmErr         error
+-	cancelled          bool
+-	cancelErr          error
++	chainStatus           db.ChainStatus
++	lockExchangeErr       error
++	participantStatus     db.ParticipantStatus
++	lockParticipantErr    error
++	decisionItemsLocked   bool
++	lockDecisionItemsErr  error
++	accepted              bool
++	acceptErr             error
++	declined              bool
++	declineErr            error
++	pending               int64
++	pendingErr            error
++	items                 []db.LockExchangeItemsRow
++	lockItemsErr          error
++	reserved              int64
++	reserveErr            error
++	confirmed             bool
++	confirmErr            error
++	cancelled             bool
++	cancelErr             error
++	competingCancelled    int64
++	cancelCompetingErr    error
++	cancelCompetingCalled bool
+ }
+ 
+ func (f *fakeExchangeWriteQueries) CreateExchange(context.Context) (pgtype.UUID, error) {
+@@ -256,6 +261,14 @@ func (f *fakeExchangeWriteQueries) LockExchange(
+ 	return f.chainStatus, f.lockExchangeErr
+ }
+ 
++func (f *fakeExchangeWriteQueries) LockExchangeDecisionItems(
++	context.Context,
++	pgtype.UUID,
++) error {
++	f.decisionItemsLocked = true
++	return f.lockDecisionItemsErr
++}
++
+ func (f *fakeExchangeWriteQueries) LockExchangeParticipant(
+ 	context.Context,
+ 	db.LockExchangeParticipantParams,
+@@ -305,6 +318,14 @@ func (f *fakeExchangeWriteQueries) ConfirmExchange(context.Context, pgtype.UUID)
+ 	return f.confirmErr
+ }
+ 
++func (f *fakeExchangeWriteQueries) CancelCompetingProposedExchanges(
++	context.Context,
++	pgtype.UUID,
++) (int64, error) {
++	f.cancelCompetingCalled = true
++	return f.competingCancelled, f.cancelCompetingErr
++}
++
+ func (f *fakeExchangeWriteQueries) CancelExchange(context.Context, pgtype.UUID) error {
+ 	f.cancelled = true
+ 	return f.cancelErr
+diff --git a/internal/exchange/repository/transaction.go b/internal/exchange/repository/transaction.go
+index 24763b9..bed18ff 100644
+--- a/internal/exchange/repository/transaction.go
++++ b/internal/exchange/repository/transaction.go
+@@ -13,6 +13,7 @@ import (
+ type exchangeWriteQueries interface {
+ 	CreateExchange(context.Context) (pgtype.UUID, error)
+ 	CreateExchangeParticipant(context.Context, db.CreateExchangeParticipantParams) error
++	LockExchangeDecisionItems(context.Context, pgtype.UUID) error
+ 	LockExchange(context.Context, pgtype.UUID) (db.ChainStatus, error)
+ 	LockExchangeParticipant(
+ 		context.Context,
+@@ -24,6 +25,7 @@ type exchangeWriteQueries interface {
+ 	LockExchangeItems(context.Context, pgtype.UUID) ([]db.LockExchangeItemsRow, error)
+ 	ReserveExchangeItems(context.Context, pgtype.UUID) (int64, error)
+ 	ConfirmExchange(context.Context, pgtype.UUID) error
++	CancelCompetingProposedExchanges(context.Context, pgtype.UUID) (int64, error)
+ 	CancelExchange(context.Context, pgtype.UUID) error
+ }
+ 
+diff --git a/queries/exchange_decision.sql b/queries/exchange_decision.sql
+index 2aa0b60..ae05963 100644
+--- a/queries/exchange_decision.sql
++++ b/queries/exchange_decision.sql
+@@ -1,3 +1,20 @@
++-- Все операции принятия решения сначала блокируют объявления обмена в одном и том
++-- же порядке. Advisory-lock не меняет строку, но сериализует два обмена, которые
++-- используют хотя бы одно общее объявление. Коллизия хэша безопасна: она только
++-- заставит два независимых запроса ненадолго выполняться последовательно.
++-- name: LockExchangeDecisionItems :exec
++SELECT pg_advisory_xact_lock(hashtextextended(exchange_item.item_id::text, 0))
++FROM (
++    SELECT participant.gives_item_id AS item_id
++    FROM chain_participants AS participant
++    WHERE participant.chain_id = sqlc.arg(exchange_id)
++    UNION
++    SELECT participant.receives_item_id AS item_id
++    FROM chain_participants AS participant
++    WHERE participant.chain_id = sqlc.arg(exchange_id)
++) AS exchange_item
++ORDER BY exchange_item.item_id;
++
+ -- Строка обмена блокируется первой. Поэтому два одновременных решения по одному
+ -- обмену выполняются последовательно и не могут потерять обновления друг друга.
+ -- name: LockExchange :one
+@@ -59,6 +76,32 @@ UPDATE chains
+ SET status = 'confirmed'
+ WHERE id = sqlc.arg(exchange_id);
+ 
++-- После победы одного обмена все ещё открытые предложения с любым общим
++-- объявлением больше не выполнимы и сразу закрываются для frontend.
++-- name: CancelCompetingProposedExchanges :execrows
++WITH current_items AS (
++    SELECT participant.gives_item_id AS item_id
++    FROM chain_participants AS participant
++    WHERE participant.chain_id = sqlc.arg(exchange_id)
++    UNION
++    SELECT participant.receives_item_id AS item_id
++    FROM chain_participants AS participant
++    WHERE participant.chain_id = sqlc.arg(exchange_id)
++)
++UPDATE chains AS competing_exchange
++SET status = 'cancelled',
++    closed_at = now()
++WHERE competing_exchange.id <> sqlc.arg(exchange_id)
++  AND competing_exchange.status = 'proposed'
++  AND EXISTS (
++      SELECT 1
++      FROM chain_participants AS competing_participant
++      JOIN current_items
++        ON current_items.item_id = competing_participant.gives_item_id
++        OR current_items.item_id = competing_participant.receives_item_id
++      WHERE competing_participant.chain_id = competing_exchange.id
++  );
++
+ -- name: CancelExchange :exec
+ UPDATE chains
+ SET status = 'cancelled',

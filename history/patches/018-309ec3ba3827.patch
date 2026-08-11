@@ -1,0 +1,1511 @@
+From 309ec3ba38274ed1b4c4db417dc42592108c9dd6 Mon Sep 17 00:00:00 2001
+From: tresfour707 <businessqq34@outlook.com>
+Date: Thu, 6 Aug 2026 13:32:57 +0300
+Subject: [PATCH] feat(users): add user blocks and DFS filtering
+
+
+diff --git a/Makefile b/Makefile
+index 10118a6..931659c 100644
+--- a/Makefile
++++ b/Makefile
+@@ -1,7 +1,7 @@
+ -include .env
+ export
+ 
+-.PHONY: run up down reset migrate-up migrate-down migrate-status sqlc smoke swagger test-exchange-integration
++.PHONY: run up down reset migrate-up migrate-down migrate-status sqlc smoke swagger test-exchange-integration test-user-blocks-integration
+ 
+ run:
+ 	go run ./cmd/api
+@@ -47,3 +47,8 @@ smoke:
+ test-exchange-integration:
+ 	go test -tags=integration ./internal/exchange/handler \
+ 		-run 'Test(ThreeUserExchange|ExchangeDecisions)Integration' -count=1
++
++# Живой сценарий блокировок: API, отмена proposed-обмена и фильтрация DFS.
++test-user-blocks-integration:
++	go test -tags=integration ./internal/user/handler \
++		-run TestUserBlocksIntegration -count=1
+diff --git a/docs/exchange-search.md b/docs/exchange-search.md
+index b9ea171..ff13ac1 100644
+--- a/docs/exchange-search.md
++++ b/docs/exchange-search.md
+@@ -93,6 +93,7 @@ DFS — поиск в глубину. Алгоритм берёт одного 
+ - в обмене от 2 до 5 участников;
+ - одно объявление нельзя использовать дважды;
+ - один пользователь не может участвовать в одном обмене дважды;
++- пользователи с блокировкой в любом направлении не попадают в один обмен;
+ - шестой участник не добавляется;
+ - возвращение в стартовое объявление завершает поиск;
+ - из нескольких вариантов сохраняется первый найденный обмен.
+@@ -100,6 +101,11 @@ DFS — поиск в глубину. Алгоритм берёт одного 
+ Во время обхода service хранит текущий путь и два набора посещённых значений: объявления и
+ владельцев. Поэтому повторения проверяются до углубления в следующую вершину.
+ 
++Перед углублением DFS также проверяет нового владельца против всех пользователей текущего
++пути через таблицу `user_blocks`. Если найдена блокировка в любом направлении, эта ветка
++пропускается, а поиск продолжается со следующего соседа. Подробнее — в
++[документации блокировок](user-blocks.md).
++
+ ## Как найденный путь становится обменом
+ 
+ DFS возвращает последовательность объявлений. Service преобразует её в участников:
+diff --git a/docs/user-blocks.md b/docs/user-blocks.md
+new file mode 100644
+index 0000000..a6669e0
+--- /dev/null
++++ b/docs/user-blocks.md
+@@ -0,0 +1,62 @@
++# Блокировка пользователей
++
++Блокировка нужна, чтобы два пользователя больше не попадали в один новый обмен. Она
++направленная: Алиса может заблокировать Боба, даже если Боб не блокировал Алису. Для
++поиска этого достаточно — DFS считает такую пару несовместимой в обе стороны.
++
++## API
++
++Все маршруты требуют авторизацию через cookie `access_token`.
++
++| Метод и путь | Что делает | Успешный ответ |
++|---|---|---|
++| `GET /users/me/blocks` | Возвращает личный список блокировок | `200 OK` и массив |
++| `POST /users/me/blocks/{user_id}` | Блокирует пользователя | `204 No Content` |
++| `DELETE /users/me/blocks/{user_id}` | Удаляет блокировку | `204 No Content` |
++
++Повторная блокировка и повторная разблокировка безопасны. Заблокировать самого себя
++нельзя — API вернёт `400 Bad Request`. Неизвестный `user_id` при блокировке даёт
++`404 Not Found`.
++
++Заблокированный пользователь не получает уведомление и не видит, кто его заблокировал.
++Список доступен только владельцу блокировок.
++
++## Влияние на обмены
++
++При блокировке система:
++
++1. сохраняет связь в `user_blocks`;
++2. отменяет общие обмены этих пользователей, которые ещё находятся в состоянии
++   `proposed`;
++3. не меняет `confirmed`, `completed` и уже отменённые обмены.
++
++Сохранение блокировки и отмена предложений выполняются одним SQL-выражением. Поэтому не
++возникает состояния, в котором предложение отменилось, а блокировка не сохранилась, или
++наоборот.
++
++## Влияние на DFS
++
++Перед добавлением кандидата DFS сравнивает его владельца со всеми владельцами в текущем
++пути. Кандидат пропускается, если существует блокировка в любом направлении хотя бы с
++одним участником.
++
++Блокировка не останавливает поиск полностью. После пропуска нежелательного кандидата DFS
++продолжает обход и может найти обмен с другими пользователями. После разблокировки пара
++снова может участвовать в будущих поисках.
++
++## Основные файлы
++
++| Файл | Назначение |
++|---|---|
++| `migrations/00005_user_blocks.sql` | таблица блокировок и индексы |
++| `queries/user_blocks.sql` | добавить, получить и удалить блокировки |
++| `queries/exchange_search.sql` | проверка блокировки текущего пути DFS |
++| `internal/user` | HTTP API и бизнес-логика списка блокировок |
++| `internal/exchange/service/service.go` | исключение заблокированных кандидатов из DFS |
++
++## Проверка
++
++```bash
++go test ./...
++make test-user-blocks-integration
++```
+diff --git a/internal/db/exchange_search.sql.go b/internal/db/exchange_search.sql.go
+index d31d139..cf39460 100644
+--- a/internal/db/exchange_search.sql.go
++++ b/internal/db/exchange_search.sql.go
+@@ -55,3 +55,31 @@ func (q *Queries) FindExchangeNeighbors(ctx context.Context, itemID pgtype.UUID)
+ 	}
+ 	return items, nil
+ }
++
++const hasUserBlockConflict = `-- name: HasUserBlockConflict :one
++SELECT EXISTS (
++    SELECT 1
++    FROM user_blocks AS block
++    WHERE (
++        block.blocker_id = $1
++        AND block.blocked_id = ANY($2::uuid[])
++    ) OR (
++        block.blocked_id = $1
++        AND block.blocker_id = ANY($2::uuid[])
++    )
++)
++`
++
++type HasUserBlockConflictParams struct {
++	CandidateUserID pgtype.UUID
++	PathUserIds     []pgtype.UUID
++}
++
++// Кандидат несовместим с текущим путём, если он заблокировал хотя бы одного
++// уже выбранного владельца или кто-то из них заблокировал кандидата.
++func (q *Queries) HasUserBlockConflict(ctx context.Context, arg HasUserBlockConflictParams) (bool, error) {
++	row := q.db.QueryRow(ctx, hasUserBlockConflict, arg.CandidateUserID, arg.PathUserIds)
++	var exists bool
++	err := row.Scan(&exists)
++	return exists, err
++}
+diff --git a/internal/db/models.go b/internal/db/models.go
+index 422f465..be54e98 100644
+--- a/internal/db/models.go
++++ b/internal/db/models.go
+@@ -198,3 +198,9 @@ type User struct {
+ 	CreatedAt      pgtype.Timestamptz
+ 	UpdatedAt      pgtype.Timestamptz
+ }
++
++type UserBlock struct {
++	BlockerID pgtype.UUID
++	BlockedID pgtype.UUID
++	CreatedAt pgtype.Timestamptz
++}
+diff --git a/internal/db/user_blocks.sql.go b/internal/db/user_blocks.sql.go
+new file mode 100644
+index 0000000..b475969
+--- /dev/null
++++ b/internal/db/user_blocks.sql.go
+@@ -0,0 +1,114 @@
++// Code generated by sqlc. DO NOT EDIT.
++// versions:
++//   sqlc v1.31.1
++// source: user_blocks.sql
++
++package db
++
++import (
++	"context"
++
++	"github.com/jackc/pgx/v5/pgtype"
++)
++
++const addUserBlockAndCancelProposals = `-- name: AddUserBlockAndCancelProposals :execrows
++WITH inserted_block AS (
++    INSERT INTO user_blocks (blocker_id, blocked_id)
++    VALUES ($1, $2)
++    ON CONFLICT (blocker_id, blocked_id) DO NOTHING
++    RETURNING blocker_id
++)
++UPDATE chains AS exchange
++SET status = 'cancelled',
++    closed_at = now()
++WHERE exchange.status = 'proposed'
++  AND EXISTS (
++      SELECT 1
++      FROM chain_participants AS participant
++      WHERE participant.chain_id = exchange.id
++        AND participant.user_id = $1
++  )
++  AND EXISTS (
++      SELECT 1
++      FROM chain_participants AS participant
++      WHERE participant.chain_id = exchange.id
++        AND participant.user_id = $2
++  )
++`
++
++type AddUserBlockAndCancelProposalsParams struct {
++	BlockerID pgtype.UUID
++	BlockedID pgtype.UUID
++}
++
++// Блокировка и отмена ещё не подтверждённых совместных обменов выполняются одним
++// SQL-выражением, то есть атомарно. Подтверждённые и завершённые обмены не меняются.
++func (q *Queries) AddUserBlockAndCancelProposals(ctx context.Context, arg AddUserBlockAndCancelProposalsParams) (int64, error) {
++	result, err := q.db.Exec(ctx, addUserBlockAndCancelProposals, arg.BlockerID, arg.BlockedID)
++	if err != nil {
++		return 0, err
++	}
++	return result.RowsAffected(), nil
++}
++
++const deleteUserBlock = `-- name: DeleteUserBlock :exec
++DELETE FROM user_blocks
++WHERE blocker_id = $1
++  AND blocked_id = $2
++`
++
++type DeleteUserBlockParams struct {
++	BlockerID pgtype.UUID
++	BlockedID pgtype.UUID
++}
++
++// Повторное удаление безопасно: отсутствие строки не считается ошибкой.
++func (q *Queries) DeleteUserBlock(ctx context.Context, arg DeleteUserBlockParams) error {
++	_, err := q.db.Exec(ctx, deleteUserBlock, arg.BlockerID, arg.BlockedID)
++	return err
++}
++
++const listUserBlocks = `-- name: ListUserBlocks :many
++SELECT
++    blocked_user.id,
++    blocked_user.nickname,
++    blocked_user.photo_url,
++    block.created_at AS blocked_at
++FROM user_blocks AS block
++JOIN users AS blocked_user
++  ON blocked_user.id = block.blocked_id
++WHERE block.blocker_id = $1
++ORDER BY block.created_at DESC, blocked_user.id
++`
++
++type ListUserBlocksRow struct {
++	ID        pgtype.UUID
++	Nickname  string
++	PhotoUrl  pgtype.Text
++	BlockedAt pgtype.Timestamptz
++}
++
++func (q *Queries) ListUserBlocks(ctx context.Context, blockerID pgtype.UUID) ([]ListUserBlocksRow, error) {
++	rows, err := q.db.Query(ctx, listUserBlocks, blockerID)
++	if err != nil {
++		return nil, err
++	}
++	defer rows.Close()
++	var items []ListUserBlocksRow
++	for rows.Next() {
++		var i ListUserBlocksRow
++		if err := rows.Scan(
++			&i.ID,
++			&i.Nickname,
++			&i.PhotoUrl,
++			&i.BlockedAt,
++		); err != nil {
++			return nil, err
++		}
++		items = append(items, i)
++	}
++	if err := rows.Err(); err != nil {
++		return nil, err
++	}
++	return items, nil
++}
+diff --git a/internal/exchange/handler/decision_integration_test.go b/internal/exchange/handler/decision_integration_test.go
+index a524606..8f0d5fa 100644
+--- a/internal/exchange/handler/decision_integration_test.go
++++ b/internal/exchange/handler/decision_integration_test.go
+@@ -29,12 +29,12 @@ func TestExchangeDecisionsIntegration(t *testing.T) {
+ 	if err != nil {
+ 		t.Fatalf("open database: %v", err)
+ 	}
+-	defer pool.Close()
+ 
+ 	users := []uuid.UUID{uuid.New(), uuid.New(), uuid.New()}
+ 	items := []uuid.UUID{uuid.New(), uuid.New(), uuid.New()}
+ 	t.Cleanup(func() {
+ 		cleanupIntegrationData(context.Background(), pool, users, items)
++		pool.Close()
+ 	})
+ 
+ 	for index, userID := range users {
+diff --git a/internal/exchange/handler/integration_test.go b/internal/exchange/handler/integration_test.go
+index 1b69262..7ee3bbe 100644
+--- a/internal/exchange/handler/integration_test.go
++++ b/internal/exchange/handler/integration_test.go
+@@ -29,12 +29,12 @@ func TestThreeUserExchangeIntegration(t *testing.T) {
+ 	if err != nil {
+ 		t.Fatalf("open database: %v", err)
+ 	}
+-	defer pool.Close()
+ 
+ 	users := []uuid.UUID{uuid.New(), uuid.New(), uuid.New()}
+ 	items := make([]uuid.UUID, 0, 3)
+ 	t.Cleanup(func() {
+ 		cleanupIntegrationData(context.Background(), pool, users, items)
++		pool.Close()
+ 	})
+ 
+ 	for index, userID := range users {
+diff --git a/internal/exchange/repository/repository.go b/internal/exchange/repository/repository.go
+index 5360859..dd36a66 100644
+--- a/internal/exchange/repository/repository.go
++++ b/internal/exchange/repository/repository.go
+@@ -14,6 +14,7 @@ import (
+ 
+ type neighborQueries interface {
+ 	FindExchangeNeighbors(context.Context, pgtype.UUID) ([]db.FindExchangeNeighborsRow, error)
++	HasUserBlockConflict(context.Context, db.HasUserBlockConflictParams) (bool, error)
+ }
+ 
+ type Repository struct {
+@@ -59,6 +60,27 @@ func (r *Repository) FindNeighbors(ctx context.Context, itemID uuid.UUID) ([]exc
+ 	return neighbors, nil
+ }
+ 
++func (r *Repository) HasUserBlockConflict(
++	ctx context.Context,
++	candidateUserID uuid.UUID,
++	pathUserIDs []uuid.UUID,
++) (bool, error) {
++	path := make([]pgtype.UUID, len(pathUserIDs))
++	for index, id := range pathUserIDs {
++		path[index] = pgUUID(id)
++	}
++
++	conflict, err := r.queries.HasUserBlockConflict(ctx, db.HasUserBlockConflictParams{
++		CandidateUserID: pgUUID(candidateUserID),
++		PathUserIds:     path,
++	})
++	if err != nil {
++		return false, fmt.Errorf("check user block conflict: %w", err)
++	}
++
++	return conflict, nil
++}
++
+ func (r *Repository) SaveExchange(
+ 	ctx context.Context,
+ 	exchange exchangemodel.Exchange,
+diff --git a/internal/exchange/repository/repository_test.go b/internal/exchange/repository/repository_test.go
+index b33b1ef..a76c942 100644
+--- a/internal/exchange/repository/repository_test.go
++++ b/internal/exchange/repository/repository_test.go
+@@ -82,6 +82,46 @@ func TestFindNeighborsError(t *testing.T) {
+ 	}
+ }
+ 
++func TestHasUserBlockConflict(t *testing.T) {
++	t.Parallel()
++
++	candidateID := uuid.New()
++	pathIDs := []uuid.UUID{uuid.New(), uuid.New()}
++	queries := &fakeNeighborQueries{blockConflict: true}
++	repository := newRepository(queries, nil)
++
++	conflict, err := repository.HasUserBlockConflict(context.Background(), candidateID, pathIDs)
++	if err != nil {
++		t.Fatalf("HasUserBlockConflict() error = %v", err)
++	}
++	if !conflict {
++		t.Fatal("HasUserBlockConflict() = false, want true")
++	}
++	if queries.blockConflictParams.CandidateUserID != pgUUID(candidateID) {
++		t.Fatalf("candidate ID = %v, want %v", queries.blockConflictParams.CandidateUserID, pgUUID(candidateID))
++	}
++	if len(queries.blockConflictParams.PathUserIds) != len(pathIDs) {
++		t.Fatalf("path length = %d, want %d", len(queries.blockConflictParams.PathUserIds), len(pathIDs))
++	}
++	for index, id := range pathIDs {
++		if queries.blockConflictParams.PathUserIds[index] != pgUUID(id) {
++			t.Fatalf("path[%d] = %v, want %v", index, queries.blockConflictParams.PathUserIds[index], pgUUID(id))
++		}
++	}
++}
++
++func TestHasUserBlockConflictError(t *testing.T) {
++	t.Parallel()
++
++	databaseError := errors.New("database unavailable")
++	repository := newRepository(&fakeNeighborQueries{blockConflictErr: databaseError}, nil)
++
++	_, err := repository.HasUserBlockConflict(context.Background(), uuid.New(), []uuid.UUID{uuid.New()})
++	if !errors.Is(err, databaseError) {
++		t.Fatalf("HasUserBlockConflict() error = %v, want wrapped %v", err, databaseError)
++	}
++}
++
+ func TestSaveExchange(t *testing.T) {
+ 	t.Parallel()
+ 
+@@ -206,9 +246,12 @@ func TestSaveExchangeTransactionError(t *testing.T) {
+ }
+ 
+ type fakeNeighborQueries struct {
+-	rows           []db.FindExchangeNeighborsRow
+-	err            error
+-	receivedItemID pgtype.UUID
++	rows                []db.FindExchangeNeighborsRow
++	err                 error
++	receivedItemID      pgtype.UUID
++	blockConflict       bool
++	blockConflictErr    error
++	blockConflictParams db.HasUserBlockConflictParams
+ }
+ 
+ type fakeExchangeWriteQueries struct {
+@@ -413,3 +456,11 @@ func (f *fakeNeighborQueries) FindExchangeNeighbors(
+ 	f.receivedItemID = itemID
+ 	return f.rows, f.err
+ }
++
++func (f *fakeNeighborQueries) HasUserBlockConflict(
++	_ context.Context,
++	params db.HasUserBlockConflictParams,
++) (bool, error) {
++	f.blockConflictParams = params
++	return f.blockConflict, f.blockConflictErr
++}
+diff --git a/internal/exchange/service/service.go b/internal/exchange/service/service.go
+index f50e6b4..0e36780 100644
+--- a/internal/exchange/service/service.go
++++ b/internal/exchange/service/service.go
+@@ -22,6 +22,7 @@ var (
+ 
+ type Repository interface {
+ 	FindNeighbors(context.Context, uuid.UUID) ([]exchangemodel.Node, error)
++	HasUserBlockConflict(context.Context, uuid.UUID, []uuid.UUID) (bool, error)
+ 	SaveExchange(context.Context, exchangemodel.Exchange) (uuid.UUID, error)
+ 	ListByUser(context.Context, uuid.UUID) ([]exchangemodel.Details, error)
+ 	GetByID(context.Context, uuid.UUID) (exchangemodel.Details, error)
+@@ -81,6 +82,19 @@ func (s *Service) FindCycle(ctx context.Context, start exchangemodel.Node) ([]ex
+ 				continue
+ 			}
+ 
++			pathOwnerIDs := make([]uuid.UUID, len(path))
++			for index, node := range path {
++				pathOwnerIDs[index] = node.OwnerID
++			}
++
++			blocked, err := s.repository.HasUserBlockConflict(ctx, next.OwnerID, pathOwnerIDs)
++			if err != nil {
++				return false, fmt.Errorf("check blocks for user %s: %w", next.OwnerID, err)
++			}
++			if blocked {
++				continue
++			}
++
+ 			visitedItems[next.ItemID] = struct{}{}
+ 			visitedOwners[next.OwnerID] = struct{}{}
+ 			path = append(path, next)
+diff --git a/internal/exchange/service/service_test.go b/internal/exchange/service/service_test.go
+index cf6fd81..50e731b 100644
+--- a/internal/exchange/service/service_test.go
++++ b/internal/exchange/service/service_test.go
+@@ -92,6 +92,82 @@ func TestFindCycleReturnsFirstCycle(t *testing.T) {
+ 	assertCycle(t, cycle, []exchangemodel.Node{start, first})
+ }
+ 
++func TestFindCycleSkipsBlockedUserAndUsesAnotherBranch(t *testing.T) {
++	t.Parallel()
++
++	start := testNode(1)
++	blocked := testNode(2)
++	allowed := testNode(3)
++	repository := &fakeRepository{
++		neighbors: map[uuid.UUID][]exchangemodel.Node{
++			start.ItemID:   {blocked, allowed},
++			blocked.ItemID: {start},
++			allowed.ItemID: {start},
++		},
++		blockConflicts: map[uuid.UUID]bool{blocked.OwnerID: true},
++	}
++
++	cycle, err := New(repository).FindCycle(context.Background(), start)
++	if err != nil {
++		t.Fatalf("FindCycle() error = %v", err)
++	}
++
++	assertCycle(t, cycle, []exchangemodel.Node{start, allowed})
++	if !reflect.DeepEqual(repository.blockChecks[blocked.OwnerID], []uuid.UUID{start.OwnerID}) {
++		t.Fatalf(
++			"blocked candidate was checked against %v, want start owner %v",
++			repository.blockChecks[blocked.OwnerID],
++			start.OwnerID,
++		)
++	}
++}
++
++func TestFindCycleChecksCandidateAgainstWholePath(t *testing.T) {
++	t.Parallel()
++
++	start := testNode(1)
++	middle := testNode(2)
++	blockedLast := testNode(3)
++	repository := &fakeRepository{
++		neighbors: map[uuid.UUID][]exchangemodel.Node{
++			start.ItemID:       {middle},
++			middle.ItemID:      {blockedLast},
++			blockedLast.ItemID: {start},
++		},
++		blockConflicts: map[uuid.UUID]bool{blockedLast.OwnerID: true},
++	}
++
++	cycle, err := New(repository).FindCycle(context.Background(), start)
++	if err != nil {
++		t.Fatalf("FindCycle() error = %v", err)
++	}
++	if cycle != nil {
++		t.Fatalf("FindCycle() = %+v, want no cycle", cycle)
++	}
++
++	wantPath := []uuid.UUID{start.OwnerID, middle.OwnerID}
++	if !reflect.DeepEqual(repository.blockChecks[blockedLast.OwnerID], wantPath) {
++		t.Fatalf("block check path = %v, want %v", repository.blockChecks[blockedLast.OwnerID], wantPath)
++	}
++}
++
++func TestFindCycleBlockCheckError(t *testing.T) {
++	t.Parallel()
++
++	start := testNode(1)
++	next := testNode(2)
++	databaseError := errors.New("database unavailable")
++	repository := &fakeRepository{
++		neighbors:           map[uuid.UUID][]exchangemodel.Node{start.ItemID: {next}},
++		blockConflictErrors: map[uuid.UUID]error{next.OwnerID: databaseError},
++	}
++
++	_, err := New(repository).FindCycle(context.Background(), start)
++	if !errors.Is(err, databaseError) {
++		t.Fatalf("FindCycle() error = %v, want wrapped %v", err, databaseError)
++	}
++}
++
+ func TestFindCycleSkipsRepeatedOwner(t *testing.T) {
+ 	t.Parallel()
+ 
+@@ -578,6 +654,9 @@ type fakeRepository struct {
+ 	declinedExchangeID  uuid.UUID
+ 	declinedUserID      uuid.UUID
+ 	declineErr          error
++	blockConflicts      map[uuid.UUID]bool
++	blockConflictErrors map[uuid.UUID]error
++	blockChecks         map[uuid.UUID][]uuid.UUID
+ 	completedExchangeID uuid.UUID
+ 	completedUserID     uuid.UUID
+ 	completeErr         error
+@@ -596,6 +675,21 @@ func (f *fakeRepository) FindNeighbors(
+ 	return append([]exchangemodel.Node(nil), f.neighbors[itemID]...), nil
+ }
+ 
++func (f *fakeRepository) HasUserBlockConflict(
++	_ context.Context,
++	candidateUserID uuid.UUID,
++	pathUserIDs []uuid.UUID,
++) (bool, error) {
++	if f.blockChecks == nil {
++		f.blockChecks = make(map[uuid.UUID][]uuid.UUID)
++	}
++	f.blockChecks[candidateUserID] = append([]uuid.UUID(nil), pathUserIDs...)
++	if err := f.blockConflictErrors[candidateUserID]; err != nil {
++		return false, err
++	}
++	return f.blockConflicts[candidateUserID], nil
++}
++
+ func (f *fakeRepository) SaveExchange(
+ 	_ context.Context,
+ 	exchange exchangemodel.Exchange,
+diff --git a/internal/user/dto/dto.go b/internal/user/dto/dto.go
+index 2f03741..121949a 100644
+--- a/internal/user/dto/dto.go
++++ b/internal/user/dto/dto.go
+@@ -35,6 +35,13 @@ type ErrorResponse struct {
+ 	Error string `json:"error"`
+ }
+ 
++type BlockedUserResponse struct {
++	ID        string    `json:"id"`
++	Nickname  string    `json:"nickname"`
++	PhotoURL  *string   `json:"photo_url"`
++	BlockedAt time.Time `json:"blocked_at"`
++}
++
+ func FromModel(user usermodel.User) UserResponse {
+ 	return UserResponse{
+ 		ID:             user.ID.String(),
+@@ -48,3 +55,17 @@ func FromModel(user usermodel.User) UserResponse {
+ 		UpdatedAt:      user.UpdatedAt,
+ 	}
+ }
++
++func BlockedFromModels(users []usermodel.BlockedUser) []BlockedUserResponse {
++	result := make([]BlockedUserResponse, len(users))
++	for index, user := range users {
++		result[index] = BlockedUserResponse{
++			ID:        user.ID.String(),
++			Nickname:  user.Nickname,
++			PhotoURL:  user.PhotoURL,
++			BlockedAt: user.BlockedAt,
++		}
++	}
++
++	return result
++}
+diff --git a/internal/user/handler/blocks_integration_test.go b/internal/user/handler/blocks_integration_test.go
+new file mode 100644
+index 0000000..3f9e161
+--- /dev/null
++++ b/internal/user/handler/blocks_integration_test.go
+@@ -0,0 +1,251 @@
++//go:build integration
++
++package handler
++
++import (
++	"context"
++	"net/http"
++	"os"
++	"testing"
++
++	"github.com/google/uuid"
++	"github.com/jackc/pgx/v5/pgxpool"
++
++	db "github.com/sweetlife999/chain-of-trades-avito/internal/db"
++	exchangemodel "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/model"
++	exchangerepository "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/repository"
++	exchangeservice "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/service"
++	userrepository "github.com/sweetlife999/chain-of-trades-avito/internal/user/repository"
++	userservice "github.com/sweetlife999/chain-of-trades-avito/internal/user/service"
++)
++
++func TestUserBlocksIntegration(t *testing.T) {
++	databaseURL := os.Getenv("DATABASE_URL")
++	if databaseURL == "" {
++		t.Skip("DATABASE_URL is not set")
++	}
++
++	ctx := context.Background()
++	pool, err := pgxpool.New(ctx, databaseURL)
++	if err != nil {
++		t.Fatalf("open database: %v", err)
++	}
++
++	users := []uuid.UUID{uuid.New(), uuid.New()}
++	items := []uuid.UUID{uuid.New(), uuid.New()}
++	var exchanges []uuid.UUID
++	t.Cleanup(func() {
++		cleanupUserBlocksIntegration(context.Background(), pool, exchanges, items, users)
++		pool.Close()
++	})
++
++	for index, userID := range users {
++		_, err := pool.Exec(
++			ctx,
++			"INSERT INTO users (id, nickname, password_hash) VALUES ($1, $2, $3)",
++			userID,
++			"blocks-"+userID.String()[:8],
++			"not-used-in-integration-test",
++		)
++		if err != nil {
++			t.Fatalf("create user %d: %v", index, err)
++		}
++	}
++
++	categories := []string{"books", "phones"}
++	for index, itemID := range items {
++		_, err := pool.Exec(ctx, `
++			INSERT INTO items (id, owner_id, category_id, title, photo_urls, created_at)
++			VALUES (
++				$1,
++				$2,
++				(SELECT id FROM categories WHERE slug = $3),
++				$4,
++				ARRAY['https://example.com/blocks.jpg'],
++				'2000-01-01 00:00:00+00'::timestamptz + ($5 * interval '1 second')
++			)`,
++			itemID,
++			users[index],
++			categories[index],
++			"Blocks integration item",
++			index,
++		)
++		if err != nil {
++			t.Fatalf("create item %d: %v", index, err)
++		}
++
++		wantedCategory := categories[(index+1)%len(categories)]
++		_, err = pool.Exec(ctx, `
++			INSERT INTO item_wants (item_id, category_id)
++			VALUES ($1, (SELECT id FROM categories WHERE slug = $2))`,
++			itemID,
++			wantedCategory,
++		)
++		if err != nil {
++			t.Fatalf("create item want %d: %v", index, err)
++		}
++	}
++
++	exchangeRepository := exchangerepository.New(pool)
++	exchangeService := exchangeservice.New(exchangeRepository)
++	participants := []exchangemodel.Participant{
++		{UserID: users[0], GivesItemID: items[0], ReceivesItemID: items[1], Position: 0},
++		{UserID: users[1], GivesItemID: items[1], ReceivesItemID: items[0], Position: 1},
++	}
++
++	proposedID, err := exchangeRepository.SaveExchange(ctx, exchangemodel.Exchange{Participants: participants})
++	if err != nil {
++		t.Fatalf("create proposed exchange: %v", err)
++	}
++	exchanges = append(exchanges, proposedID)
++	confirmedID, err := exchangeRepository.SaveExchange(ctx, exchangemodel.Exchange{Participants: participants})
++	if err != nil {
++		t.Fatalf("create confirmed exchange: %v", err)
++	}
++	exchanges = append(exchanges, confirmedID)
++	if _, err := pool.Exec(ctx, "UPDATE chains SET status = 'confirmed' WHERE id = $1", confirmedID); err != nil {
++		t.Fatalf("mark exchange confirmed: %v", err)
++	}
++
++	cycle, err := exchangeService.FindCycle(ctx, exchangemodel.Node{ItemID: items[0], OwnerID: users[0]})
++	if err != nil || len(cycle) != 2 {
++		t.Fatalf("cycle before block = %+v, error = %v; want two participants", cycle, err)
++	}
++
++	userService := userservice.New(userrepository.New(db.New(pool)))
++	for attempt := 0; attempt < 2; attempt++ {
++		response := performRequestWithAuth(
++			userService,
++			http.MethodPost,
++			"/users/me/blocks/"+users[1].String(),
++			"",
++			authenticateAs(users[0]),
++		)
++		if response.Code != http.StatusNoContent {
++			t.Fatalf("block attempt %d status = %d; body = %s", attempt+1, response.Code, response.Body.String())
++		}
++	}
++
++	listResponse := performRequestWithAuth(
++		userService,
++		http.MethodGet,
++		"/users/me/blocks",
++		"",
++		authenticateAs(users[0]),
++	)
++	if listResponse.Code != http.StatusOK {
++		t.Fatalf("list blocks status = %d; body = %s", listResponse.Code, listResponse.Body.String())
++	}
++
++	var blockCount int
++	if err := pool.QueryRow(ctx, `
++		SELECT count(*)
++		FROM user_blocks
++		WHERE blocker_id = $1 AND blocked_id = $2`, users[0], users[1]).Scan(&blockCount); err != nil {
++		t.Fatalf("count blocks: %v", err)
++	}
++	if blockCount != 1 {
++		t.Fatalf("block count = %d, want 1", blockCount)
++	}
++
++	assertExchangeStatus(t, ctx, pool, proposedID, "cancelled")
++	assertExchangeStatus(t, ctx, pool, confirmedID, "confirmed")
++
++	for index, scenario := range []struct {
++		start         exchangemodel.Node
++		forbiddenUser uuid.UUID
++	}{
++		{start: exchangemodel.Node{ItemID: items[0], OwnerID: users[0]}, forbiddenUser: users[1]},
++		{start: exchangemodel.Node{ItemID: items[1], OwnerID: users[1]}, forbiddenUser: users[0]},
++	} {
++		cycle, err := exchangeService.FindCycle(ctx, scenario.start)
++		if err != nil {
++			t.Fatalf("find blocked cycle from side %d: %v", index, err)
++		}
++		for _, node := range cycle {
++			if node.OwnerID == scenario.forbiddenUser {
++				t.Fatalf(
++					"blocked cycle from side %d contains forbidden user %s: %+v",
++					index,
++					scenario.forbiddenUser,
++					cycle,
++				)
++			}
++		}
++	}
++
++	unblockResponse := performRequestWithAuth(
++		userService,
++		http.MethodDelete,
++		"/users/me/blocks/"+users[1].String(),
++		"",
++		authenticateAs(users[0]),
++	)
++	if unblockResponse.Code != http.StatusNoContent {
++		t.Fatalf("unblock status = %d; body = %s", unblockResponse.Code, unblockResponse.Body.String())
++	}
++
++	cycle, err = exchangeService.FindCycle(ctx, exchangemodel.Node{ItemID: items[0], OwnerID: users[0]})
++	if err != nil || len(cycle) != 2 {
++		t.Fatalf("cycle after unblock = %+v, error = %v; want two participants", cycle, err)
++	}
++
++	selfResponse := performRequestWithAuth(
++		userService,
++		http.MethodPost,
++		"/users/me/blocks/"+users[0].String(),
++		"",
++		authenticateAs(users[0]),
++	)
++	if selfResponse.Code != http.StatusBadRequest {
++		t.Fatalf("self block status = %d, want %d", selfResponse.Code, http.StatusBadRequest)
++	}
++
++	missingResponse := performRequestWithAuth(
++		userService,
++		http.MethodPost,
++		"/users/me/blocks/"+uuid.New().String(),
++		"",
++		authenticateAs(users[0]),
++	)
++	if missingResponse.Code != http.StatusNotFound {
++		t.Fatalf("missing user block status = %d, want %d; body = %s", missingResponse.Code, http.StatusNotFound, missingResponse.Body.String())
++	}
++}
++
++func assertExchangeStatus(
++	t *testing.T,
++	ctx context.Context,
++	pool *pgxpool.Pool,
++	exchangeID uuid.UUID,
++	want string,
++) {
++	t.Helper()
++
++	var status string
++	if err := pool.QueryRow(ctx, "SELECT status::text FROM chains WHERE id = $1", exchangeID).Scan(&status); err != nil {
++		t.Fatalf("read exchange %s status: %v", exchangeID, err)
++	}
++	if status != want {
++		t.Fatalf("exchange %s status = %q, want %q", exchangeID, status, want)
++	}
++}
++
++func cleanupUserBlocksIntegration(
++	ctx context.Context,
++	pool *pgxpool.Pool,
++	exchangeIDs []uuid.UUID,
++	itemIDs []uuid.UUID,
++	userIDs []uuid.UUID,
++) {
++	_, _ = pool.Exec(ctx, `
++		DELETE FROM chains
++		WHERE id = ANY($1::uuid[])
++		   OR id IN (
++			SELECT participant.chain_id
++			FROM chain_participants AS participant
++			WHERE participant.user_id = ANY($2::uuid[])
++		)`, exchangeIDs, userIDs)
++	_, _ = pool.Exec(ctx, "DELETE FROM items WHERE id = ANY($1::uuid[])", itemIDs)
++	_, _ = pool.Exec(ctx, "DELETE FROM users WHERE id = ANY($1::uuid[])", userIDs)
++}
+diff --git a/internal/user/handler/handler.go b/internal/user/handler/handler.go
+index 124be4b..892a3ff 100644
+--- a/internal/user/handler/handler.go
++++ b/internal/user/handler/handler.go
+@@ -23,6 +23,9 @@ type Service interface {
+ 	Create(context.Context, userservice.CreateInput) (usermodel.User, error)
+ 	GetByID(context.Context, uuid.UUID) (usermodel.User, error)
+ 	Update(context.Context, uuid.UUID, userservice.UpdateInput) (usermodel.User, error)
++	Block(context.Context, uuid.UUID, uuid.UUID) error
++	ListBlocked(context.Context, uuid.UUID) ([]usermodel.BlockedUser, error)
++	Unblock(context.Context, uuid.UUID, uuid.UUID) error
+ }
+ 
+ type Handler struct {
+@@ -37,6 +40,9 @@ func (h *Handler) RegisterRoutes(router chi.Router, requireAuth func(http.Handle
+ 	router.Post("/users", h.create)
+ 	router.Get("/users/{id}", h.getByID)
+ 	router.With(requireAuth).Patch("/users/{id}", h.update)
++	router.With(requireAuth).Get("/users/me/blocks", h.listBlocked)
++	router.With(requireAuth).Post("/users/me/blocks/{user_id}", h.block)
++	router.With(requireAuth).Delete("/users/me/blocks/{user_id}", h.unblock)
+ }
+ 
+ // @Summary     Создать пользователя
+@@ -147,6 +153,90 @@ func (h *Handler) update(w http.ResponseWriter, r *http.Request) {
+ 	writeJSON(w, http.StatusOK, userdto.FromModel(user))
+ }
+ 
++// @Summary     Получить список заблокированных пользователей
++// @Description Возвращает личный список блокировок текущего пользователя. Заблокированные пользователи об этом не уведомляются.
++// @Tags        users
++// @Produce     json
++// @Success     200 {array}  userdto.BlockedUserResponse "Список блокировок; если он пуст, возвращается []"
++// @Failure     401 {object} userdto.ErrorResponse       "Пользователь не авторизован"
++// @Failure     500 {object} userdto.ErrorResponse       "Внутренняя ошибка"
++// @Router      /users/me/blocks [get]
++func (h *Handler) listBlocked(w http.ResponseWriter, r *http.Request) {
++	currentUserID, ok := authenticatedUserID(w, r)
++	if !ok {
++		return
++	}
++
++	blocked, err := h.service.ListBlocked(r.Context(), currentUserID)
++	if err != nil {
++		handleServiceError(w, err)
++		return
++	}
++
++	writeJSON(w, http.StatusOK, userdto.BlockedFromModels(blocked))
++}
++
++// @Summary     Заблокировать пользователя
++// @Description Исключает пользователя из будущих совместных обменов и отменяет общие неподтверждённые предложения. Повторный запрос безопасен.
++// @Tags        users
++// @Param       user_id path string true "UUID блокируемого пользователя"
++// @Success     204 "Пользователь заблокирован"
++// @Failure     400 {object} userdto.ErrorResponse "ID не является UUID или пользователь блокирует себя"
++// @Failure     401 {object} userdto.ErrorResponse "Пользователь не авторизован"
++// @Failure     404 {object} userdto.ErrorResponse "Блокируемый пользователь не найден"
++// @Failure     500 {object} userdto.ErrorResponse "Внутренняя ошибка"
++// @Router      /users/me/blocks/{user_id} [post]
++func (h *Handler) block(w http.ResponseWriter, r *http.Request) {
++	h.handleBlockChange(w, r, h.service.Block)
++}
++
++// @Summary     Разблокировать пользователя
++// @Description Разрешает попадание пользователя в новые совместные обмены. Существующие обмены не изменяются.
++// @Tags        users
++// @Param       user_id path string true "UUID разблокируемого пользователя"
++// @Success     204 "Пользователь разблокирован"
++// @Failure     400 {object} userdto.ErrorResponse "ID не является UUID или пользователь указывает себя"
++// @Failure     401 {object} userdto.ErrorResponse "Пользователь не авторизован"
++// @Failure     500 {object} userdto.ErrorResponse "Внутренняя ошибка"
++// @Router      /users/me/blocks/{user_id} [delete]
++func (h *Handler) unblock(w http.ResponseWriter, r *http.Request) {
++	h.handleBlockChange(w, r, h.service.Unblock)
++}
++
++func (h *Handler) handleBlockChange(
++	w http.ResponseWriter,
++	r *http.Request,
++	change func(context.Context, uuid.UUID, uuid.UUID) error,
++) {
++	currentUserID, ok := authenticatedUserID(w, r)
++	if !ok {
++		return
++	}
++
++	blockedID, err := uuid.Parse(chi.URLParam(r, "user_id"))
++	if err != nil {
++		writeError(w, http.StatusBadRequest, "invalid user id")
++		return
++	}
++
++	if err := change(r.Context(), currentUserID, blockedID); err != nil {
++		handleServiceError(w, err)
++		return
++	}
++
++	w.WriteHeader(http.StatusNoContent)
++}
++
++func authenticatedUserID(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
++	userID, ok := authcontext.UserID(r.Context())
++	if !ok {
++		writeError(w, http.StatusUnauthorized, "unauthorized")
++		return uuid.Nil, false
++	}
++
++	return userID, true
++}
++
+ func parseID(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
+ 	id, err := uuid.Parse(chi.URLParam(r, "id"))
+ 	if err != nil {
+diff --git a/internal/user/handler/handler_test.go b/internal/user/handler/handler_test.go
+index 0c5ee46..44bc2b5 100644
+--- a/internal/user/handler/handler_test.go
++++ b/internal/user/handler/handler_test.go
+@@ -18,9 +18,12 @@ import (
+ )
+ 
+ type fakeService struct {
+-	create func(context.Context, userservice.CreateInput) (usermodel.User, error)
+-	get    func(context.Context, uuid.UUID) (usermodel.User, error)
+-	update func(context.Context, uuid.UUID, userservice.UpdateInput) (usermodel.User, error)
++	create      func(context.Context, userservice.CreateInput) (usermodel.User, error)
++	get         func(context.Context, uuid.UUID) (usermodel.User, error)
++	update      func(context.Context, uuid.UUID, userservice.UpdateInput) (usermodel.User, error)
++	block       func(context.Context, uuid.UUID, uuid.UUID) error
++	listBlocked func(context.Context, uuid.UUID) ([]usermodel.BlockedUser, error)
++	unblock     func(context.Context, uuid.UUID, uuid.UUID) error
+ }
+ 
+ func (f *fakeService) Create(ctx context.Context, input userservice.CreateInput) (usermodel.User, error) {
+@@ -35,6 +38,27 @@ func (f *fakeService) Update(ctx context.Context, id uuid.UUID, input userservic
+ 	return f.update(ctx, id, input)
+ }
+ 
++func (f *fakeService) Block(ctx context.Context, blockerID, blockedID uuid.UUID) error {
++	if f.block == nil {
++		return nil
++	}
++	return f.block(ctx, blockerID, blockedID)
++}
++
++func (f *fakeService) ListBlocked(ctx context.Context, blockerID uuid.UUID) ([]usermodel.BlockedUser, error) {
++	if f.listBlocked == nil {
++		return nil, nil
++	}
++	return f.listBlocked(ctx, blockerID)
++}
++
++func (f *fakeService) Unblock(ctx context.Context, blockerID, blockedID uuid.UUID) error {
++	if f.unblock == nil {
++		return nil
++	}
++	return f.unblock(ctx, blockerID, blockedID)
++}
++
+ func TestCreateReturns201AndSafeUser(t *testing.T) {
+ 	t.Parallel()
+ 
+@@ -147,6 +171,103 @@ func TestUpdateReturns403ForDifferentUser(t *testing.T) {
+ 	}
+ }
+ 
++func TestBlockRoutes(t *testing.T) {
++	t.Parallel()
++
++	currentUserID := uuid.New()
++	otherUserID := uuid.New()
++	blockedAt := time.Date(2026, 8, 6, 10, 0, 0, 0, time.UTC)
++	service := &fakeService{
++		block: func(_ context.Context, blockerID, blockedID uuid.UUID) error {
++			if blockerID != currentUserID || blockedID != otherUserID {
++				t.Fatalf("Block() args = (%s, %s), want (%s, %s)", blockerID, blockedID, currentUserID, otherUserID)
++			}
++			return nil
++		},
++		listBlocked: func(_ context.Context, blockerID uuid.UUID) ([]usermodel.BlockedUser, error) {
++			if blockerID != currentUserID {
++				t.Fatalf("ListBlocked() user = %s, want %s", blockerID, currentUserID)
++			}
++			return []usermodel.BlockedUser{{ID: otherUserID, Nickname: "blocked-user", BlockedAt: blockedAt}}, nil
++		},
++		unblock: func(_ context.Context, blockerID, blockedID uuid.UUID) error {
++			if blockerID != currentUserID || blockedID != otherUserID {
++				t.Fatalf("Unblock() args = (%s, %s), want (%s, %s)", blockerID, blockedID, currentUserID, otherUserID)
++			}
++			return nil
++		},
++	}
++	authenticate := authenticateAs(currentUserID)
++
++	blockResponse := performRequestWithAuth(service, http.MethodPost, "/users/me/blocks/"+otherUserID.String(), "", authenticate)
++	if blockResponse.Code != http.StatusNoContent {
++		t.Fatalf("block status = %d, want %d; body = %s", blockResponse.Code, http.StatusNoContent, blockResponse.Body.String())
++	}
++
++	listResponse := performRequestWithAuth(service, http.MethodGet, "/users/me/blocks", "", authenticate)
++	if listResponse.Code != http.StatusOK {
++		t.Fatalf("list status = %d, want %d; body = %s", listResponse.Code, http.StatusOK, listResponse.Body.String())
++	}
++	if !strings.Contains(listResponse.Body.String(), otherUserID.String()) || !strings.Contains(listResponse.Body.String(), "blocked_at") {
++		t.Fatalf("list response does not contain blocked user: %s", listResponse.Body.String())
++	}
++
++	unblockResponse := performRequestWithAuth(service, http.MethodDelete, "/users/me/blocks/"+otherUserID.String(), "", authenticate)
++	if unblockResponse.Code != http.StatusNoContent {
++		t.Fatalf("unblock status = %d, want %d; body = %s", unblockResponse.Code, http.StatusNoContent, unblockResponse.Body.String())
++	}
++}
++
++func TestBlockRoutesRequireAuthentication(t *testing.T) {
++	t.Parallel()
++
++	service := &fakeService{
++		block: func(context.Context, uuid.UUID, uuid.UUID) error {
++			t.Fatal("Block() must not be called")
++			return nil
++		},
++		listBlocked: func(context.Context, uuid.UUID) ([]usermodel.BlockedUser, error) {
++			t.Fatal("ListBlocked() must not be called")
++			return nil, nil
++		},
++		unblock: func(context.Context, uuid.UUID, uuid.UUID) error {
++			t.Fatal("Unblock() must not be called")
++			return nil
++		},
++	}
++	otherID := uuid.New().String()
++	tests := []struct {
++		method string
++		path   string
++	}{
++		{method: http.MethodGet, path: "/users/me/blocks"},
++		{method: http.MethodPost, path: "/users/me/blocks/" + otherID},
++		{method: http.MethodDelete, path: "/users/me/blocks/" + otherID},
++	}
++
++	for _, test := range tests {
++		response := performRequestWithAuth(service, test.method, test.path, "", passThroughAuth)
++		if response.Code != http.StatusUnauthorized {
++			t.Fatalf("%s %s status = %d, want %d", test.method, test.path, response.Code, http.StatusUnauthorized)
++		}
++	}
++}
++
++func TestBlockRouteRejectsInvalidUserID(t *testing.T) {
++	t.Parallel()
++
++	response := performRequestWithAuth(
++		&fakeService{},
++		http.MethodPost,
++		"/users/me/blocks/not-a-uuid",
++		"",
++		authenticateAs(uuid.New()),
++	)
++	if response.Code != http.StatusBadRequest {
++		t.Fatalf("status = %d, want %d; body = %s", response.Code, http.StatusBadRequest, response.Body.String())
++	}
++}
++
+ func TestHandlerErrorStatuses(t *testing.T) {
+ 	t.Parallel()
+ 
+diff --git a/internal/user/model/user.go b/internal/user/model/user.go
+index 4e6be94..4595b23 100644
+--- a/internal/user/model/user.go
++++ b/internal/user/model/user.go
+@@ -31,3 +31,12 @@ type Changes struct {
+ 	PhotoURL    *string
+ 	Description *string
+ }
++
++// BlockedUser — публичные данные пользователя в личном списке блокировок.
++// Причину блокировки не храним: для MVP достаточно самой связи и времени.
++type BlockedUser struct {
++	ID        uuid.UUID
++	Nickname  string
++	PhotoURL  *string
++	BlockedAt time.Time
++}
+diff --git a/internal/user/repository/repository.go b/internal/user/repository/repository.go
+index 283487f..9fb439d 100644
+--- a/internal/user/repository/repository.go
++++ b/internal/user/repository/repository.go
+@@ -73,6 +73,55 @@ func (r *Repository) Update(ctx context.Context, id uuid.UUID, changes usermodel
+ 	return toModel(updated)
+ }
+ 
++func (r *Repository) Block(ctx context.Context, blockerID, blockedID uuid.UUID) error {
++	_, err := r.queries.AddUserBlockAndCancelProposals(ctx, db.AddUserBlockAndCancelProposalsParams{
++		BlockerID: pgUUID(blockerID),
++		BlockedID: pgUUID(blockedID),
++	})
++	if err != nil {
++		return fmt.Errorf("add user block: %w", translateError(err))
++	}
++
++	return nil
++}
++
++func (r *Repository) ListBlocked(ctx context.Context, blockerID uuid.UUID) ([]usermodel.BlockedUser, error) {
++	rows, err := r.queries.ListUserBlocks(ctx, pgUUID(blockerID))
++	if err != nil {
++		return nil, fmt.Errorf("list user blocks: %w", err)
++	}
++
++	blocked := make([]usermodel.BlockedUser, len(rows))
++	for index, row := range rows {
++		var photoURL *string
++		if row.PhotoUrl.Valid {
++			value := row.PhotoUrl.String
++			photoURL = &value
++		}
++
++		blocked[index] = usermodel.BlockedUser{
++			ID:        uuid.UUID(row.ID.Bytes),
++			Nickname:  row.Nickname,
++			PhotoURL:  photoURL,
++			BlockedAt: row.BlockedAt.Time,
++		}
++	}
++
++	return blocked, nil
++}
++
++func (r *Repository) Unblock(ctx context.Context, blockerID, blockedID uuid.UUID) error {
++	err := r.queries.DeleteUserBlock(ctx, db.DeleteUserBlockParams{
++		BlockerID: pgUUID(blockerID),
++		BlockedID: pgUUID(blockedID),
++	})
++	if err != nil {
++		return fmt.Errorf("delete user block: %w", err)
++	}
++
++	return nil
++}
++
+ func optionalText(value *string) pgtype.Text {
+ 	if value == nil {
+ 		return pgtype.Text{}
+@@ -124,6 +173,9 @@ func translateError(err error) error {
+ 	}
+ 
+ 	var pgErr *pgconn.PgError
++	if errors.As(err, &pgErr) && pgErr.Code == "23503" && pgErr.ConstraintName == "user_blocks_blocked_id_fkey" {
++		return ErrNotFound
++	}
+ 	if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "users_nickname_lower_key" {
+ 		return ErrNicknameTaken
+ 	}
+diff --git a/internal/user/service/service.go b/internal/user/service/service.go
+index 79c97f6..cc97158 100644
+--- a/internal/user/service/service.go
++++ b/internal/user/service/service.go
+@@ -31,6 +31,9 @@ type Repository interface {
+ 	Create(context.Context, usermodel.NewUser) (usermodel.User, error)
+ 	GetByID(context.Context, uuid.UUID) (usermodel.User, error)
+ 	Update(context.Context, uuid.UUID, usermodel.Changes) (usermodel.User, error)
++	Block(context.Context, uuid.UUID, uuid.UUID) error
++	ListBlocked(context.Context, uuid.UUID) ([]usermodel.BlockedUser, error)
++	Unblock(context.Context, uuid.UUID, uuid.UUID) error
+ }
+ 
+ type Service struct {
+@@ -119,6 +122,42 @@ func (s *Service) Update(ctx context.Context, id uuid.UUID, input UpdateInput) (
+ 	return s.repository.Update(ctx, id, changes)
+ }
+ 
++func (s *Service) Block(ctx context.Context, blockerID, blockedID uuid.UUID) error {
++	if blockerID == blockedID {
++		return validationError("user cannot block themselves")
++	}
++
++	if err := s.repository.Block(ctx, blockerID, blockedID); err != nil {
++		return fmt.Errorf("block user: %w", err)
++	}
++
++	return nil
++}
++
++func (s *Service) ListBlocked(ctx context.Context, blockerID uuid.UUID) ([]usermodel.BlockedUser, error) {
++	blocked, err := s.repository.ListBlocked(ctx, blockerID)
++	if err != nil {
++		return nil, fmt.Errorf("list blocked users: %w", err)
++	}
++	if blocked == nil {
++		return []usermodel.BlockedUser{}, nil
++	}
++
++	return blocked, nil
++}
++
++func (s *Service) Unblock(ctx context.Context, blockerID, blockedID uuid.UUID) error {
++	if blockerID == blockedID {
++		return validationError("user cannot unblock themselves")
++	}
++
++	if err := s.repository.Unblock(ctx, blockerID, blockedID); err != nil {
++		return fmt.Errorf("unblock user: %w", err)
++	}
++
++	return nil
++}
++
+ func validateNickname(nickname string) error {
+ 	length := utf8.RuneCountInString(nickname)
+ 	if length < minNicknameLength || length > maxNicknameLength {
+diff --git a/internal/user/service/service_test.go b/internal/user/service/service_test.go
+index e18fd68..5b2bebf 100644
+--- a/internal/user/service/service_test.go
++++ b/internal/user/service/service_test.go
+@@ -12,9 +12,12 @@ import (
+ )
+ 
+ type fakeRepository struct {
+-	create func(context.Context, usermodel.NewUser) (usermodel.User, error)
+-	get    func(context.Context, uuid.UUID) (usermodel.User, error)
+-	update func(context.Context, uuid.UUID, usermodel.Changes) (usermodel.User, error)
++	create      func(context.Context, usermodel.NewUser) (usermodel.User, error)
++	get         func(context.Context, uuid.UUID) (usermodel.User, error)
++	update      func(context.Context, uuid.UUID, usermodel.Changes) (usermodel.User, error)
++	block       func(context.Context, uuid.UUID, uuid.UUID) error
++	listBlocked func(context.Context, uuid.UUID) ([]usermodel.BlockedUser, error)
++	unblock     func(context.Context, uuid.UUID, uuid.UUID) error
+ }
+ 
+ func (f *fakeRepository) Create(ctx context.Context, user usermodel.NewUser) (usermodel.User, error) {
+@@ -29,6 +32,27 @@ func (f *fakeRepository) Update(ctx context.Context, id uuid.UUID, changes userm
+ 	return f.update(ctx, id, changes)
+ }
+ 
++func (f *fakeRepository) Block(ctx context.Context, blockerID, blockedID uuid.UUID) error {
++	if f.block == nil {
++		return nil
++	}
++	return f.block(ctx, blockerID, blockedID)
++}
++
++func (f *fakeRepository) ListBlocked(ctx context.Context, blockerID uuid.UUID) ([]usermodel.BlockedUser, error) {
++	if f.listBlocked == nil {
++		return nil, nil
++	}
++	return f.listBlocked(ctx, blockerID)
++}
++
++func (f *fakeRepository) Unblock(ctx context.Context, blockerID, blockedID uuid.UUID) error {
++	if f.unblock == nil {
++		return nil
++	}
++	return f.unblock(ctx, blockerID, blockedID)
++}
++
+ func TestCreateCleansInputAndHashesPassword(t *testing.T) {
+ 	t.Parallel()
+ 
+@@ -132,3 +156,64 @@ func TestUpdateRejectsEmptyChanges(t *testing.T) {
+ 		t.Fatalf("Update() error = %v, want validation error", err)
+ 	}
+ }
++
++func TestBlockDelegatesToRepository(t *testing.T) {
++	t.Parallel()
++
++	blockerID := uuid.New()
++	blockedID := uuid.New()
++	repository := &fakeRepository{block: func(_ context.Context, actualBlockerID, actualBlockedID uuid.UUID) error {
++		if actualBlockerID != blockerID || actualBlockedID != blockedID {
++			t.Fatalf("Block() args = (%s, %s), want (%s, %s)", actualBlockerID, actualBlockedID, blockerID, blockedID)
++		}
++		return nil
++	}}
++
++	if err := newWithCost(repository, bcrypt.MinCost).Block(context.Background(), blockerID, blockedID); err != nil {
++		t.Fatalf("Block() error = %v", err)
++	}
++}
++
++func TestBlockRejectsSelf(t *testing.T) {
++	t.Parallel()
++
++	userID := uuid.New()
++	repository := &fakeRepository{block: func(context.Context, uuid.UUID, uuid.UUID) error {
++		t.Fatal("repository Block() must not be called")
++		return nil
++	}}
++
++	err := newWithCost(repository, bcrypt.MinCost).Block(context.Background(), userID, userID)
++	if !errors.Is(err, ErrValidation) {
++		t.Fatalf("Block() error = %v, want validation error", err)
++	}
++}
++
++func TestListBlockedReturnsEmptySlice(t *testing.T) {
++	t.Parallel()
++
++	blocked, err := newWithCost(&fakeRepository{}, bcrypt.MinCost).ListBlocked(context.Background(), uuid.New())
++	if err != nil {
++		t.Fatalf("ListBlocked() error = %v", err)
++	}
++	if blocked == nil || len(blocked) != 0 {
++		t.Fatalf("ListBlocked() = %#v, want []", blocked)
++	}
++}
++
++func TestUnblockDelegatesToRepository(t *testing.T) {
++	t.Parallel()
++
++	blockerID := uuid.New()
++	blockedID := uuid.New()
++	repository := &fakeRepository{unblock: func(_ context.Context, actualBlockerID, actualBlockedID uuid.UUID) error {
++		if actualBlockerID != blockerID || actualBlockedID != blockedID {
++			t.Fatalf("Unblock() args = (%s, %s), want (%s, %s)", actualBlockerID, actualBlockedID, blockerID, blockedID)
++		}
++		return nil
++	}}
++
++	if err := newWithCost(repository, bcrypt.MinCost).Unblock(context.Background(), blockerID, blockedID); err != nil {
++		t.Fatalf("Unblock() error = %v", err)
++	}
++}
+diff --git a/migrations/00005_user_blocks.sql b/migrations/00005_user_blocks.sql
+new file mode 100644
+index 0000000..ab19613
+--- /dev/null
++++ b/migrations/00005_user_blocks.sql
+@@ -0,0 +1,20 @@
++-- +goose Up
++
++-- Блокировка направленная: пользователь A может заблокировать B, даже если B
++-- не блокировал A. Для поиска обмена такая связь считается несовместимостью
++-- в обе стороны — эти пользователи больше не попадут в один новый обмен.
++CREATE TABLE user_blocks (
++    blocker_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
++    blocked_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
++    created_at timestamptz NOT NULL DEFAULT now(),
++    PRIMARY KEY (blocker_id, blocked_id),
++    CHECK (blocker_id <> blocked_id)
++);
++
++-- PRIMARY KEY покрывает выборку списка по blocker_id. Обратный индекс нужен
++-- DFS для быстрой проверки «кто заблокировал этого кандидата».
++CREATE INDEX user_blocks_blocked_id_idx ON user_blocks (blocked_id);
++
++-- +goose Down
++
++DROP TABLE user_blocks;
+diff --git a/queries/exchange_search.sql b/queries/exchange_search.sql
+index 639f393..20f0821 100644
+--- a/queries/exchange_search.sql
++++ b/queries/exchange_search.sql
+@@ -16,3 +16,18 @@ WHERE current_item.id = sqlc.arg(item_id)
+   AND candidate.id <> current_item.id
+   AND candidate.owner_id <> current_item.owner_id
+ ORDER BY candidate.created_at, candidate.id;
++
++-- Кандидат несовместим с текущим путём, если он заблокировал хотя бы одного
++-- уже выбранного владельца или кто-то из них заблокировал кандидата.
++-- name: HasUserBlockConflict :one
++SELECT EXISTS (
++    SELECT 1
++    FROM user_blocks AS block
++    WHERE (
++        block.blocker_id = sqlc.arg(candidate_user_id)
++        AND block.blocked_id = ANY(sqlc.arg(path_user_ids)::uuid[])
++    ) OR (
++        block.blocked_id = sqlc.arg(candidate_user_id)
++        AND block.blocker_id = ANY(sqlc.arg(path_user_ids)::uuid[])
++    )
++);
+diff --git a/queries/user_blocks.sql b/queries/user_blocks.sql
+new file mode 100644
+index 0000000..1e68d93
+--- /dev/null
++++ b/queries/user_blocks.sql
+@@ -0,0 +1,43 @@
++-- Блокировка и отмена ещё не подтверждённых совместных обменов выполняются одним
++-- SQL-выражением, то есть атомарно. Подтверждённые и завершённые обмены не меняются.
++-- name: AddUserBlockAndCancelProposals :execrows
++WITH inserted_block AS (
++    INSERT INTO user_blocks (blocker_id, blocked_id)
++    VALUES (sqlc.arg(blocker_id), sqlc.arg(blocked_id))
++    ON CONFLICT (blocker_id, blocked_id) DO NOTHING
++    RETURNING blocker_id
++)
++UPDATE chains AS exchange
++SET status = 'cancelled',
++    closed_at = now()
++WHERE exchange.status = 'proposed'
++  AND EXISTS (
++      SELECT 1
++      FROM chain_participants AS participant
++      WHERE participant.chain_id = exchange.id
++        AND participant.user_id = sqlc.arg(blocker_id)
++  )
++  AND EXISTS (
++      SELECT 1
++      FROM chain_participants AS participant
++      WHERE participant.chain_id = exchange.id
++        AND participant.user_id = sqlc.arg(blocked_id)
++  );
++
++-- name: ListUserBlocks :many
++SELECT
++    blocked_user.id,
++    blocked_user.nickname,
++    blocked_user.photo_url,
++    block.created_at AS blocked_at
++FROM user_blocks AS block
++JOIN users AS blocked_user
++  ON blocked_user.id = block.blocked_id
++WHERE block.blocker_id = sqlc.arg(blocker_id)
++ORDER BY block.created_at DESC, blocked_user.id;
++
++-- Повторное удаление безопасно: отсутствие строки не считается ошибкой.
++-- name: DeleteUserBlock :exec
++DELETE FROM user_blocks
++WHERE blocker_id = sqlc.arg(blocker_id)
++  AND blocked_id = sqlc.arg(blocked_id);

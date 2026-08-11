@@ -1,0 +1,876 @@
+From 7be034c7bda7da644879f418b117922114f0f432 Mon Sep 17 00:00:00 2001
+From: tresfour707 <businessqq34@outlook.com>
+Date: Mon, 10 Aug 2026 02:11:29 +0300
+Subject: [PATCH] feat(exchange): run automatic search asynchronously
+
+
+diff --git a/cmd/api/main.go b/cmd/api/main.go
+index 694ec29..687563c 100644
+--- a/cmd/api/main.go
++++ b/cmd/api/main.go
+@@ -4,6 +4,8 @@ import (
+ 	"context"
+ 	"log"
+ 	"net/http"
++	"os/signal"
++	"syscall"
+ 	"time"
+ 
+ 	"github.com/go-chi/chi/v5"
+@@ -29,6 +31,7 @@ import (
+ 	db "github.com/sweetlife999/chain-of-trades-avito/internal/db"
+ 	exchangehandler "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/handler"
+ 	exchangerepository "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/repository"
++	exchangesearch "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/search"
+ 	exchangeservice "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/service"
+ 	itemhandler "github.com/sweetlife999/chain-of-trades-avito/internal/item/handler"
+ 	itemrepository "github.com/sweetlife999/chain-of-trades-avito/internal/item/repository"
+@@ -44,7 +47,12 @@ import (
+ 	userservice "github.com/sweetlife999/chain-of-trades-avito/internal/user/service"
+ )
+ 
+-const authTokenTTL = 12 * time.Hour
++const (
++	authTokenTTL          = 12 * time.Hour
++	searchQueueCapacity   = 256
++	serverShutdownTimeout = 10 * time.Second
++	workerShutdownTimeout = 35 * time.Second
++)
+ 
+ // @title       Цепочка обмена — API
+ // @version     0.1.0
+@@ -83,7 +91,18 @@ func main() {
+ 	usersRepository := userrepository.New(queries)
+ 	users := userservice.New(usersRepository)
+ 	exchangesRepository := exchangerepository.New(pool)
+-	exchanges := exchangeservice.New(exchangesRepository)
++	searchQueue, err := exchangesearch.NewQueue(searchQueueCapacity)
++	if err != nil {
++		log.Fatal(err)
++	}
++	exchanges := exchangeservice.New(exchangesRepository, searchQueue)
++	searchWorker := exchangesearch.NewWorker(searchQueue, exchanges)
++	workerCtx, stopWorker := context.WithCancel(context.Background())
++	workerDone := make(chan struct{})
++	go func() {
++		searchWorker.Run(workerCtx)
++		close(workerDone)
++	}()
+ 	exchangesHandler := exchangehandler.New(exchanges)
+ 	items := itemservice.New(itemrepository.New(pool), exchanges)
+ 	pickupPoints := pickuppointservice.New(pickuppointrepository.New(queries))
+@@ -138,8 +157,44 @@ func main() {
+ 
+ 	log.Printf("HTTP server started on %s", cfg.HTTPAddress)
+ 
+-	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+-		log.Fatal(err)
++	serverErrors := make(chan error, 1)
++	go func() {
++		err := server.ListenAndServe()
++		if err == http.ErrServerClosed {
++			err = nil
++		}
++		serverErrors <- err
++	}()
++
++	signalCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
++	var serverErr error
++	select {
++	case <-signalCtx.Done():
++		log.Print("shutdown signal received")
++	case serverErr = <-serverErrors:
++	}
++	stopSignals()
++
++	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), serverShutdownTimeout)
++	if err := server.Shutdown(shutdownCtx); err != nil {
++		log.Printf("graceful HTTP shutdown failed: %v", err)
++		_ = server.Close()
++	}
++	cancelShutdown()
++
++	// Новые HTTP-задачи уже не появятся. Закрытие канала даёт worker дочитать буфер.
++	searchQueue.Close()
++	select {
++	case <-workerDone:
++	case <-time.After(workerShutdownTimeout):
++		log.Print("search worker drain timed out, forcing shutdown")
++		stopWorker()
++		<-workerDone
++	}
++	stopWorker()
++
++	if serverErr != nil {
++		log.Printf("HTTP server stopped with error: %v", serverErr)
+ 	}
+ }
+ 
+diff --git a/internal/exchange/search/queue.go b/internal/exchange/search/queue.go
+index df19b5a..4cba317 100644
+--- a/internal/exchange/search/queue.go
++++ b/internal/exchange/search/queue.go
+@@ -2,6 +2,8 @@ package search
+ 
+ import (
+ 	"errors"
++	"sort"
++	"strings"
+ 	"sync"
+ 
+ 	"github.com/google/uuid"
+@@ -11,12 +13,41 @@ import (
+ 
+ var (
+ 	ErrInvalidCapacity = errors.New("search queue capacity must be positive")
++	ErrInvalidJob      = errors.New("search job must contain at least one valid node")
+ 	ErrQueueFull       = errors.New("search queue is full")
+ 	ErrQueueClosed     = errors.New("search queue is closed")
+ )
+ 
+ type Job struct {
+-	Node exchangemodel.Node
++	Nodes                []exchangemodel.Node
++	ExcludedCompositions []string
++	key                  string
++}
++
++func NewItemJob(node exchangemodel.Node) Job {
++	return Job{
++		Nodes: []exchangemodel.Node{node},
++		key:   "item:" + node.ItemID.String(),
++	}
++}
++
++func NewRecoveryJob(nodes []exchangemodel.Node, excludedComposition string) Job {
++	itemIDs := make([]string, len(nodes))
++	for index, node := range nodes {
++		itemIDs[index] = node.ItemID.String()
++	}
++	sort.Strings(itemIDs)
++
++	excluded := make([]string, 0, 1)
++	if excludedComposition != "" {
++		excluded = append(excluded, excludedComposition)
++	}
++
++	return Job{
++		Nodes:                append([]exchangemodel.Node(nil), nodes...),
++		ExcludedCompositions: excluded,
++		key:                  "recovery:" + excludedComposition + ":" + strings.Join(itemIDs, ","),
++	}
+ }
+ 
+ // Queue хранит только идентификаторы стартового объявления и владельца. Сам граф worker
+@@ -25,7 +56,7 @@ type Job struct {
+ type Queue struct {
+ 	mu       sync.Mutex
+ 	jobs     chan Job
+-	inFlight map[uuid.UUID]struct{}
++	inFlight map[string]struct{}
+ 	closed   bool
+ }
+ 
+@@ -36,27 +67,32 @@ func NewQueue(capacity int) (*Queue, error) {
+ 
+ 	return &Queue{
+ 		jobs:     make(chan Job, capacity),
+-		inFlight: make(map[uuid.UUID]struct{}, capacity),
++		inFlight: make(map[string]struct{}, capacity),
+ 	}, nil
+ }
+ 
+ // Enqueue не блокирует HTTP-запрос. Если буфер исчерпан, вызывающий код получает явную
+ // ошибку и может записать её в лог, не откатывая уже сохранённое объявление.
+-// false без ошибки означает, что задача для этого объявления уже есть.
+-func (q *Queue) Enqueue(node exchangemodel.Node) (bool, error) {
++// false без ошибки означает, что эквивалентная задача уже ожидает или выполняется.
++func (q *Queue) Enqueue(job Job) (bool, error) {
++	if !validJob(job) {
++		return false, ErrInvalidJob
++	}
++
+ 	q.mu.Lock()
+ 	defer q.mu.Unlock()
+ 
+ 	if q.closed {
+ 		return false, ErrQueueClosed
+ 	}
+-	if _, exists := q.inFlight[node.ItemID]; exists {
++	if _, exists := q.inFlight[job.key]; exists {
+ 		return false, nil
+ 	}
+ 
++	job = cloneJob(job)
+ 	select {
+-	case q.jobs <- Job{Node: node}:
+-		q.inFlight[node.ItemID] = struct{}{}
++	case q.jobs <- job:
++		q.inFlight[job.key] = struct{}{}
+ 		return true, nil
+ 	default:
+ 		return false, ErrQueueFull
+@@ -69,9 +105,9 @@ func (q *Queue) Jobs() <-chan Job {
+ 
+ // Complete разрешает поставить объявление в очередь повторно после окончания поиска.
+ // Вызов безопасен и после Close: worker может завершать уже полученную задачу при остановке.
+-func (q *Queue) Complete(itemID uuid.UUID) {
++func (q *Queue) Complete(job Job) {
+ 	q.mu.Lock()
+-	delete(q.inFlight, itemID)
++	delete(q.inFlight, job.key)
+ 	q.mu.Unlock()
+ }
+ 
+@@ -88,3 +124,22 @@ func (q *Queue) Close() {
+ 	q.closed = true
+ 	close(q.jobs)
+ }
++
++func validJob(job Job) bool {
++	if job.key == "" || len(job.Nodes) == 0 {
++		return false
++	}
++	for _, node := range job.Nodes {
++		if node.ItemID == uuid.Nil || node.OwnerID == uuid.Nil {
++			return false
++		}
++	}
++
++	return true
++}
++
++func cloneJob(job Job) Job {
++	job.Nodes = append([]exchangemodel.Node(nil), job.Nodes...)
++	job.ExcludedCompositions = append([]string(nil), job.ExcludedCompositions...)
++	return job
++}
+diff --git a/internal/exchange/search/queue_test.go b/internal/exchange/search/queue_test.go
+index 47d292e..789a136 100644
+--- a/internal/exchange/search/queue_test.go
++++ b/internal/exchange/search/queue_test.go
+@@ -25,23 +25,24 @@ func TestQueueDeduplicatesItemUntilCompletion(t *testing.T) {
+ 
+ 	queue := newTestQueue(t, 2)
+ 	node := testNode()
++	itemJob := NewItemJob(node)
+ 
+-	added, err := queue.Enqueue(node)
++	added, err := queue.Enqueue(itemJob)
+ 	if err != nil || !added {
+ 		t.Fatalf("first Enqueue() = (%t, %v), want (true, nil)", added, err)
+ 	}
+-	added, err = queue.Enqueue(node)
++	added, err = queue.Enqueue(itemJob)
+ 	if err != nil || added {
+ 		t.Fatalf("duplicate Enqueue() = (%t, %v), want (false, nil)", added, err)
+ 	}
+ 
+ 	job := <-queue.Jobs()
+-	if job.Node != node {
+-		t.Fatalf("job node = %+v, want %+v", job.Node, node)
++	if len(job.Nodes) != 1 || job.Nodes[0] != node {
++		t.Fatalf("job nodes = %+v, want [%+v]", job.Nodes, node)
+ 	}
+-	queue.Complete(node.ItemID)
++	queue.Complete(job)
+ 
+-	added, err = queue.Enqueue(node)
++	added, err = queue.Enqueue(itemJob)
+ 	if err != nil || !added {
+ 		t.Fatalf("Enqueue() after Complete = (%t, %v), want (true, nil)", added, err)
+ 	}
+@@ -54,15 +55,15 @@ func TestQueueFullDoesNotPoisonDeduplication(t *testing.T) {
+ 	first := testNode()
+ 	second := testNode()
+ 
+-	if added, err := queue.Enqueue(first); err != nil || !added {
++	if added, err := queue.Enqueue(NewItemJob(first)); err != nil || !added {
+ 		t.Fatalf("first Enqueue() = (%t, %v)", added, err)
+ 	}
+-	if added, err := queue.Enqueue(second); !errors.Is(err, ErrQueueFull) || added {
++	if added, err := queue.Enqueue(NewItemJob(second)); !errors.Is(err, ErrQueueFull) || added {
+ 		t.Fatalf("full Enqueue() = (%t, %v), want (false, %v)", added, err, ErrQueueFull)
+ 	}
+ 
+ 	<-queue.Jobs()
+-	if added, err := queue.Enqueue(second); err != nil || !added {
++	if added, err := queue.Enqueue(NewItemJob(second)); err != nil || !added {
+ 		t.Fatalf("second Enqueue() after free slot = (%t, %v), want (true, nil)", added, err)
+ 	}
+ }
+@@ -74,7 +75,7 @@ func TestQueueCloseIsIdempotentAndRejectsNewJobs(t *testing.T) {
+ 	queue.Close()
+ 	queue.Close()
+ 
+-	if added, err := queue.Enqueue(testNode()); !errors.Is(err, ErrQueueClosed) || added {
++	if added, err := queue.Enqueue(NewItemJob(testNode())); !errors.Is(err, ErrQueueClosed) || added {
+ 		t.Fatalf("Enqueue() after Close = (%t, %v), want (false, %v)", added, err, ErrQueueClosed)
+ 	}
+ 	if _, open := <-queue.Jobs(); open {
+@@ -87,6 +88,7 @@ func TestQueueConcurrentDuplicateEnqueue(t *testing.T) {
+ 
+ 	queue := newTestQueue(t, 32)
+ 	node := testNode()
++	job := NewItemJob(node)
+ 	const attempts = 32
+ 
+ 	var waitGroup sync.WaitGroup
+@@ -96,7 +98,7 @@ func TestQueueConcurrentDuplicateEnqueue(t *testing.T) {
+ 		waitGroup.Add(1)
+ 		go func() {
+ 			defer waitGroup.Done()
+-			added, err := queue.Enqueue(node)
++			added, err := queue.Enqueue(job)
+ 			results <- added
+ 			errorsCh <- err
+ 		}()
+@@ -121,6 +123,43 @@ func TestQueueConcurrentDuplicateEnqueue(t *testing.T) {
+ 	}
+ }
+ 
++func TestQueueRejectsInvalidJob(t *testing.T) {
++	t.Parallel()
++
++	queue := newTestQueue(t, 1)
++	for _, job := range []Job{
++		{},
++		NewItemJob(exchangemodel.Node{ItemID: uuid.New()}),
++		NewItemJob(exchangemodel.Node{OwnerID: uuid.New()}),
++	} {
++		if added, err := queue.Enqueue(job); !errors.Is(err, ErrInvalidJob) || added {
++			t.Fatalf("Enqueue(%+v) = (%t, %v), want (false, %v)", job, added, err, ErrInvalidJob)
++		}
++	}
++}
++
++func TestQueueCopiesRecoveryJob(t *testing.T) {
++	t.Parallel()
++
++	queue := newTestQueue(t, 1)
++	nodes := []exchangemodel.Node{testNode(), testNode()}
++	job := NewRecoveryJob(nodes, "cancelled-composition")
++	if added, err := queue.Enqueue(job); err != nil || !added {
++		t.Fatalf("Enqueue() = (%t, %v)", added, err)
++	}
++
++	nodes[0] = testNode()
++	job.Nodes[1] = testNode()
++	job.ExcludedCompositions[0] = "mutated"
++	queued := <-queue.Jobs()
++	if queued.Nodes[0] == nodes[0] || queued.Nodes[1] == job.Nodes[1] {
++		t.Fatal("queued nodes changed through caller slice")
++	}
++	if queued.ExcludedCompositions[0] != "cancelled-composition" {
++		t.Fatalf("excluded compositions = %v", queued.ExcludedCompositions)
++	}
++}
++
+ func newTestQueue(t *testing.T, capacity int) *Queue {
+ 	t.Helper()
+ 
+diff --git a/internal/exchange/search/worker.go b/internal/exchange/search/worker.go
+index 6ed1fe9..873c6f3 100644
+--- a/internal/exchange/search/worker.go
++++ b/internal/exchange/search/worker.go
+@@ -4,8 +4,6 @@ import (
+ 	"context"
+ 	"log"
+ 	"time"
+-
+-	exchangemodel "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/model"
+ )
+ 
+ const (
+@@ -15,7 +13,7 @@ const (
+ )
+ 
+ type Finder interface {
+-	FindAndSaveAll(context.Context, exchangemodel.Node) (exchangemodel.SearchResults, error)
++	ProcessSearchJob(context.Context, Job) error
+ }
+ 
+ type workerLogger interface {
+@@ -79,12 +77,12 @@ func (w *Worker) Run(ctx context.Context) {
+ }
+ 
+ func (w *Worker) process(ctx context.Context, job Job) {
+-	defer w.queue.Complete(job.Node.ItemID)
++	defer w.queue.Complete(job)
+ 
+ 	var lastErr error
+ 	for attempt := 1; attempt <= w.maxAttempts; attempt++ {
+ 		searchCtx, cancel := context.WithTimeout(ctx, w.searchTimeout)
+-		_, lastErr = w.finder.FindAndSaveAll(searchCtx, job.Node)
++		lastErr = w.finder.ProcessSearchJob(searchCtx, job)
+ 		cancel()
+ 		if lastErr == nil {
+ 			return
+@@ -111,8 +109,8 @@ func (w *Worker) process(ctx context.Context, job Job) {
+ 	}
+ 
+ 	w.logger.Printf(
+-		"asynchronous exchange search for item %s failed after %d attempts: %v",
+-		job.Node.ItemID,
++		"asynchronous exchange search job %s failed after %d attempts: %v",
++		job.key,
+ 		w.maxAttempts,
+ 		lastErr,
+ 	)
+diff --git a/internal/exchange/search/worker_test.go b/internal/exchange/search/worker_test.go
+index 4973282..5002aaa 100644
+--- a/internal/exchange/search/worker_test.go
++++ b/internal/exchange/search/worker_test.go
+@@ -20,7 +20,8 @@ func TestWorkerProcessesJobAndReleasesDeduplication(t *testing.T) {
+ 	finder := newFakeFinder()
+ 	worker := testWorker(queue, finder, log.Default())
+ 	node := testNode()
+-	if added, err := queue.Enqueue(node); err != nil || !added {
++	job := NewItemJob(node)
++	if added, err := queue.Enqueue(job); err != nil || !added {
+ 		t.Fatalf("Enqueue() = (%t, %v)", added, err)
+ 	}
+ 
+@@ -30,10 +31,10 @@ func TestWorkerProcessesJobAndReleasesDeduplication(t *testing.T) {
+ 		close(runDone)
+ 	}()
+ 
+-	waitNode(t, finder.called, node)
+-	waitEnqueue(t, queue, node)
++	waitJob(t, finder.called, job)
++	waitEnqueue(t, queue, job)
+ 	queue.Close()
+-	waitNode(t, finder.called, node)
++	waitJob(t, finder.called, job)
+ 	waitSignal(t, runDone, "worker did not drain closed queue")
+ }
+ 
+@@ -43,7 +44,7 @@ func TestWorkerRetriesAndEventuallySucceeds(t *testing.T) {
+ 	queue := newTestQueue(t, 1)
+ 	finder := newFakeFinder(errors.New("temporary one"), errors.New("temporary two"), nil)
+ 	worker := testWorker(queue, finder, log.Default())
+-	if added, err := queue.Enqueue(testNode()); err != nil || !added {
++	if added, err := queue.Enqueue(NewItemJob(testNode())); err != nil || !added {
+ 		t.Fatalf("Enqueue() = (%t, %v)", added, err)
+ 	}
+ 	queue.Close()
+@@ -68,7 +69,7 @@ func TestWorkerLogsFinalErrorAndContinues(t *testing.T) {
+ 	worker := testWorker(queue, finder, log.New(&logs, "", 0))
+ 	first, second := testNode(), testNode()
+ 	for _, node := range []exchangemodel.Node{first, second} {
+-		if added, err := queue.Enqueue(node); err != nil || !added {
++		if added, err := queue.Enqueue(NewItemJob(node)); err != nil || !added {
+ 			t.Fatalf("Enqueue() = (%t, %v)", added, err)
+ 		}
+ 	}
+@@ -78,7 +79,7 @@ func TestWorkerLogsFinalErrorAndContinues(t *testing.T) {
+ 	if calls := finder.callCount(); calls != 4 {
+ 		t.Fatalf("FindAndSaveAll() calls = %d, want 4", calls)
+ 	}
+-	if !strings.Contains(logs.String(), first.ItemID.String()) ||
++	if !strings.Contains(logs.String(), NewItemJob(first).key) ||
+ 		!strings.Contains(logs.String(), "failed after 3 attempts") {
+ 		t.Fatalf("worker log = %q", logs.String())
+ 	}
+@@ -90,7 +91,7 @@ func TestWorkerCancellationInterruptsRetryDelay(t *testing.T) {
+ 	queue := newTestQueue(t, 1)
+ 	finder := newFakeFinder(errors.New("temporary"))
+ 	worker := newWorker(queue, finder, log.Default(), time.Second, 3, time.Hour)
+-	if added, err := queue.Enqueue(testNode()); err != nil || !added {
++	if added, err := queue.Enqueue(NewItemJob(testNode())); err != nil || !added {
+ 		t.Fatalf("Enqueue() = (%t, %v)", added, err)
+ 	}
+ 
+@@ -112,7 +113,7 @@ func TestWorkerAppliesSearchTimeout(t *testing.T) {
+ 	queue := newTestQueue(t, 1)
+ 	finder := &blockingFinder{contexts: make(chan context.Context, 1)}
+ 	worker := newWorker(queue, finder, log.Default(), 10*time.Millisecond, 1, time.Millisecond)
+-	if added, err := queue.Enqueue(testNode()); err != nil || !added {
++	if added, err := queue.Enqueue(NewItemJob(testNode())); err != nil || !added {
+ 		t.Fatalf("Enqueue() = (%t, %v)", added, err)
+ 	}
+ 	queue.Close()
+@@ -128,20 +129,20 @@ type fakeFinder struct {
+ 	mu     sync.Mutex
+ 	errors []error
+ 	calls  int
+-	called chan exchangemodel.Node
++	called chan Job
+ }
+ 
+ func newFakeFinder(results ...error) *fakeFinder {
+ 	return &fakeFinder{
+ 		errors: results,
+-		called: make(chan exchangemodel.Node, 16),
++		called: make(chan Job, 16),
+ 	}
+ }
+ 
+-func (f *fakeFinder) FindAndSaveAll(
++func (f *fakeFinder) ProcessSearchJob(
+ 	_ context.Context,
+-	node exchangemodel.Node,
+-) (exchangemodel.SearchResults, error) {
++	job Job,
++) error {
+ 	f.mu.Lock()
+ 	index := f.calls
+ 	f.calls++
+@@ -151,8 +152,8 @@ func (f *fakeFinder) FindAndSaveAll(
+ 	}
+ 	f.mu.Unlock()
+ 
+-	f.called <- node
+-	return exchangemodel.SearchResults{}, err
++	f.called <- job
++	return err
+ }
+ 
+ func (f *fakeFinder) callCount() int {
+@@ -165,26 +166,26 @@ type blockingFinder struct {
+ 	contexts chan context.Context
+ }
+ 
+-func (f *blockingFinder) FindAndSaveAll(
++func (f *blockingFinder) ProcessSearchJob(
+ 	ctx context.Context,
+-	_ exchangemodel.Node,
+-) (exchangemodel.SearchResults, error) {
++	_ Job,
++) error {
+ 	f.contexts <- ctx
+ 	<-ctx.Done()
+-	return exchangemodel.SearchResults{}, ctx.Err()
++	return ctx.Err()
+ }
+ 
+ func testWorker(queue *Queue, finder Finder, logger workerLogger) *Worker {
+ 	return newWorker(queue, finder, logger, time.Second, 3, time.Millisecond)
+ }
+ 
+-func waitNode(t *testing.T, nodes <-chan exchangemodel.Node, want exchangemodel.Node) {
++func waitJob(t *testing.T, jobs <-chan Job, want Job) {
+ 	t.Helper()
+ 
+ 	select {
+-	case got := <-nodes:
+-		if got != want {
+-			t.Fatalf("processed node = %+v, want %+v", got, want)
++	case got := <-jobs:
++		if got.key != want.key {
++			t.Fatalf("processed job = %+v, want %+v", got, want)
+ 		}
+ 	case <-time.After(time.Second):
+ 		t.Fatal("worker did not process job")
+@@ -201,12 +202,12 @@ func waitSignal(t *testing.T, signal <-chan struct{}, failure string) {
+ 	}
+ }
+ 
+-func waitEnqueue(t *testing.T, queue *Queue, node exchangemodel.Node) {
++func waitEnqueue(t *testing.T, queue *Queue, job Job) {
+ 	t.Helper()
+ 
+ 	deadline := time.Now().Add(time.Second)
+ 	for time.Now().Before(deadline) {
+-		added, err := queue.Enqueue(node)
++		added, err := queue.Enqueue(job)
+ 		if err != nil {
+ 			t.Fatalf("Enqueue() after processing error = %v", err)
+ 		}
+diff --git a/internal/exchange/service/service.go b/internal/exchange/service/service.go
+index 6e9e501..57a6866 100644
+--- a/internal/exchange/service/service.go
++++ b/internal/exchange/service/service.go
+@@ -13,6 +13,7 @@ import (
+ 
+ 	exchangemodel "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/model"
+ 	exchangerepository "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/repository"
++	exchangesearch "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/search"
+ )
+ 
+ const (
+@@ -52,20 +53,30 @@ type Repository interface {
+ }
+ 
+ type Service struct {
+-	repository Repository
+-	logger     errorLogger
++	repository  Repository
++	searchQueue SearchQueue
++	logger      errorLogger
+ }
+ 
+ type errorLogger interface {
+ 	Printf(string, ...any)
+ }
+ 
+-func New(repository Repository) *Service {
+-	return newWithDependencies(repository, log.Default())
++type SearchQueue interface {
++	Enqueue(exchangesearch.Job) (bool, error)
+ }
+ 
+-func newWithDependencies(repository Repository, logger errorLogger) *Service {
+-	return &Service{repository: repository, logger: logger}
++func New(repository Repository, searchQueues ...SearchQueue) *Service {
++	var searchQueue SearchQueue
++	if len(searchQueues) > 0 {
++		searchQueue = searchQueues[0]
++	}
++
++	return newWithDependencies(repository, searchQueue, log.Default())
++}
++
++func newWithDependencies(repository Repository, searchQueue SearchQueue, logger errorLogger) *Service {
++	return &Service{repository: repository, searchQueue: searchQueue, logger: logger}
+ }
+ 
+ // FindCycle is the backwards-compatible single-result search. New automatic
+@@ -249,6 +260,34 @@ func (s *Service) FindAndSaveAll(
+ 	return exchangemodel.SearchResults{ExchangeIDs: ids, Found: len(ids) > 0}, nil
+ }
+ 
++// ScheduleSearch ставит обычный поиск в фоновую очередь. Отсутствие очереди оставлено как
++// синхронный fallback для изолированных сервисов и интеграционных тестов.
++func (s *Service) ScheduleSearch(ctx context.Context, start exchangemodel.Node) error {
++	if s.searchQueue == nil {
++		_, err := s.FindAndSaveAll(ctx, start)
++		return err
++	}
++
++	_, err := s.searchQueue.Enqueue(exchangesearch.NewItemJob(start))
++	if err != nil {
++		return fmt.Errorf("enqueue exchange search: %w", err)
++	}
++
++	return nil
++}
++
++// ProcessSearchJob реализует контракт фонового worker. Исключения передаются внутри job,
++// поэтому recovery не может немедленно собрать только что отменённый состав.
++func (s *Service) ProcessSearchJob(ctx context.Context, job exchangesearch.Job) error {
++	excludedCompositions := make(map[string]struct{}, len(job.ExcludedCompositions))
++	for _, composition := range job.ExcludedCompositions {
++		excludedCompositions[composition] = struct{}{}
++	}
++
++	_, err := s.findAndSave(ctx, job.Nodes, maxSearchResults, excludedCompositions)
++	return err
++}
++
+ func (s *Service) findAndSave(
+ 	ctx context.Context,
+ 	starts []exchangemodel.Node,
+@@ -394,11 +433,15 @@ func (s *Service) recoverExchanges(
+ 		return
+ 	}
+ 
+-	// Ключ берётся из БД: он описывает набор вещей без привязки к направлению DFS.
+-	// Поэтому отменённый состав нельзя тут же пересобрать другой перестановкой.
+-	excludedCompositions := map[string]struct{}{cancelledComposition: {}}
++	job := exchangesearch.NewRecoveryJob(nodes, cancelledComposition)
++	if s.searchQueue != nil {
++		if _, err := s.searchQueue.Enqueue(job); err != nil {
++			s.logger.Printf("enqueue exchange recovery after cancellation: %v", err)
++		}
++		return
++	}
+ 
+-	if _, err := s.findAndSave(ctx, nodes, maxSearchResults, excludedCompositions); err != nil {
++	if err := s.ProcessSearchJob(ctx, job); err != nil {
+ 		s.logger.Printf("recover exchanges after cancellation: %v", err)
+ 	}
+ }
+diff --git a/internal/exchange/service/service_test.go b/internal/exchange/service/service_test.go
+index ed4ed29..bf010eb 100644
+--- a/internal/exchange/service/service_test.go
++++ b/internal/exchange/service/service_test.go
+@@ -10,6 +10,7 @@ import (
+ 	"github.com/google/uuid"
+ 
+ 	exchangemodel "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/model"
++	exchangesearch "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/search"
+ )
+ 
+ func TestFindCycleSupportedLengths(t *testing.T) {
+@@ -641,6 +642,61 @@ func TestFindAndSaveAllStopsAtMaximumResults(t *testing.T) {
+ 	}
+ }
+ 
++func TestScheduleSearchEnqueuesItemJob(t *testing.T) {
++	t.Parallel()
++
++	queue := &fakeSearchQueue{}
++	start := testNode(1)
++	service := newWithDependencies(&fakeRepository{}, queue, &fakeLogger{})
++
++	if err := service.ScheduleSearch(context.Background(), start); err != nil {
++		t.Fatalf("ScheduleSearch() error = %v", err)
++	}
++	if queue.calls != 1 || len(queue.job.Nodes) != 1 || queue.job.Nodes[0] != start {
++		t.Fatalf("queued job = %+v, calls = %d", queue.job, queue.calls)
++	}
++}
++
++func TestScheduleSearchWrapsQueueError(t *testing.T) {
++	t.Parallel()
++
++	queueError := errors.New("queue full")
++	queue := &fakeSearchQueue{err: queueError}
++	service := newWithDependencies(&fakeRepository{}, queue, &fakeLogger{})
++
++	if err := service.ScheduleSearch(context.Background(), testNode(1)); !errors.Is(err, queueError) {
++		t.Fatalf("ScheduleSearch() error = %v, want wrapped %v", err, queueError)
++	}
++}
++
++func TestProcessRecoveryJobExcludesCancelledComposition(t *testing.T) {
++	t.Parallel()
++
++	start := testNode(1)
++	refused := testNode(2)
++	alternative := testNode(3)
++	repository := &fakeRepository{
++		neighbors: map[uuid.UUID][]exchangemodel.Node{
++			start.ItemID:       {refused, alternative},
++			refused.ItemID:     {start},
++			alternative.ItemID: {start},
++		},
++		savedExchangeID: uuid.New(),
++	}
++	job := exchangesearch.NewRecoveryJob(
++		[]exchangemodel.Node{start},
++		compositionKey([]exchangemodel.Node{start, refused}),
++	)
++
++	if err := New(repository).ProcessSearchJob(context.Background(), job); err != nil {
++		t.Fatalf("ProcessSearchJob() error = %v", err)
++	}
++	if len(repository.savedExchanges) != 1 ||
++		repository.savedExchanges[0].Participants[1].GivesItemID != alternative.ItemID {
++		t.Fatalf("saved exchanges = %+v, want only alternative composition", repository.savedExchanges)
++	}
++}
++
+ func TestListForUser(t *testing.T) {
+ 	t.Parallel()
+ 
+@@ -859,7 +915,7 @@ func TestDeclineParticipationKeepsSuccessWhenRecoveryFails(t *testing.T) {
+ 		errors:          map[uuid.UUID]error{nodes[0].ItemID: databaseError},
+ 	}
+ 
+-	err := newWithDependencies(repository, logger).
++	err := newWithDependencies(repository, nil, logger).
+ 		DeclineParticipation(context.Background(), uuid.New(), nodes[0].OwnerID)
+ 	if err != nil {
+ 		t.Fatalf("DeclineParticipation() error = %v, want successful decline", err)
+@@ -869,6 +925,33 @@ func TestDeclineParticipationKeepsSuccessWhenRecoveryFails(t *testing.T) {
+ 	}
+ }
+ 
++func TestDeclineParticipationSchedulesRecoveryJob(t *testing.T) {
++	t.Parallel()
++
++	nodes := makeNodes(3)
++	cancelledComposition := compositionKey(nodes)
++	repository := &fakeRepository{
++		declineRecovery:    nodes,
++		declineComposition: cancelledComposition,
++	}
++	queue := &fakeSearchQueue{}
++	service := newWithDependencies(repository, queue, &fakeLogger{})
++
++	if err := service.DeclineParticipation(context.Background(), uuid.New(), nodes[0].OwnerID); err != nil {
++		t.Fatalf("DeclineParticipation() error = %v", err)
++	}
++	if queue.calls != 1 || len(queue.job.Nodes) != len(nodes) {
++		t.Fatalf("recovery queue calls = %d, job = %+v", queue.calls, queue.job)
++	}
++	if len(queue.job.ExcludedCompositions) != 1 ||
++		queue.job.ExcludedCompositions[0] != cancelledComposition {
++		t.Fatalf("excluded compositions = %v, want [%s]", queue.job.ExcludedCompositions, cancelledComposition)
++	}
++	if repository.saveCalls != 0 {
++		t.Fatalf("synchronous SaveExchange() calls = %d, want 0", repository.saveCalls)
++	}
++}
++
+ func TestCompleteParticipation(t *testing.T) {
+ 	t.Parallel()
+ 
+@@ -1216,6 +1299,18 @@ type fakeRepository struct {
+ 	readErr             error
+ }
+ 
++type fakeSearchQueue struct {
++	job   exchangesearch.Job
++	calls int
++	err   error
++}
++
++func (f *fakeSearchQueue) Enqueue(job exchangesearch.Job) (bool, error) {
++	f.job = job
++	f.calls++
++	return f.err == nil, f.err
++}
++
+ func (f *fakeRepository) ExchangeAccess(
+ 	_ context.Context,
+ 	exchangeID uuid.UUID,
+diff --git a/internal/item/service/service.go b/internal/item/service/service.go
+index 9251d37..6f6bd08 100644
+--- a/internal/item/service/service.go
++++ b/internal/item/service/service.go
+@@ -48,7 +48,7 @@ type Repository interface {
+ }
+ 
+ type ExchangeFinder interface {
+-	FindAndSaveAll(context.Context, exchangemodel.Node) (exchangemodel.SearchResults, error)
++	ScheduleSearch(context.Context, exchangemodel.Node) error
+ 	RecordItemPickup(context.Context, uuid.UUID, uuid.UUID, uuid.UUID) error
+ }
+ 
+@@ -312,7 +312,7 @@ func (s *Service) findExchange(ctx context.Context, item itemmodel.Item) {
+ 		return
+ 	}
+ 
+-	_, err := s.exchanges.FindAndSaveAll(ctx, exchangemodel.Node{
++	err := s.exchanges.ScheduleSearch(ctx, exchangemodel.Node{
+ 		ItemID:  item.ID,
+ 		OwnerID: item.OwnerID,
+ 	})
+diff --git a/internal/item/service/service_test.go b/internal/item/service/service_test.go
+index 9041ebd..78a3bd2 100644
+--- a/internal/item/service/service_test.go
++++ b/internal/item/service/service_test.go
+@@ -545,10 +545,9 @@ func TestCompatibilityUpdateCheckError(t *testing.T) {
+ }
+ 
+ type fakeExchangeFinder struct {
+-	result exchangemodel.SearchResults
+-	err    error
+-	node   exchangemodel.Node
+-	calls  int
++	err   error
++	node  exchangemodel.Node
++	calls int
+ 
+ 	pickupItem  uuid.UUID
+ 	pickupOwner uuid.UUID
+@@ -569,13 +568,13 @@ func (f *fakeExchangeFinder) RecordItemPickup(
+ 	return f.pickupErr
+ }
+ 
+-func (f *fakeExchangeFinder) FindAndSaveAll(
++func (f *fakeExchangeFinder) ScheduleSearch(
+ 	_ context.Context,
+ 	node exchangemodel.Node,
+-) (exchangemodel.SearchResults, error) {
++) error {
+ 	f.calls++
+ 	f.node = node
+-	return f.result, f.err
++	return f.err
+ }
+ 
+ func stringPointer(value string) *string {

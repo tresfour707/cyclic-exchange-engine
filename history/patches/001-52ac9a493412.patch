@@ -1,0 +1,1032 @@
+From 52ac9a493412fec337ff6b467c8611e99191500a Mon Sep 17 00:00:00 2001
+From: Samir Shaidullin <srshaydullin@edu.hse.ru>
+Date: Tue, 4 Aug 2026 16:37:46 +0300
+Subject: [PATCH] feat: add user create read update API
+
+
+diff --git a/.env.example b/.env.example
+index 4123f85..2a04252 100644
+--- a/.env.example
++++ b/.env.example
+@@ -7,3 +7,5 @@ POSTGRES_PORT=5432
+ 
+ # Для запуска с хоста (make migrate-up). Внутри compose адрес другой — см. docker-compose.yml.
+ DATABASE_URL=postgres://app:app@localhost:5432/chain_of_trades?sslmode=disable
++
++HTTP_ADDR=:8080
+diff --git a/Makefile b/Makefile
+index 58ceb6b..d5259f9 100644
+--- a/Makefile
++++ b/Makefile
+@@ -1,7 +1,10 @@
+ -include .env
+ export
+ 
+-.PHONY: up down reset migrate-up migrate-down migrate-status sqlc smoke
++.PHONY: run up down reset migrate-up migrate-down migrate-status sqlc smoke
++
++run:
++	go run ./cmd/api
+ 
+ # Поднять БД и накатить миграции (сервис migrate отработает и выйдет)
+ up:
+diff --git a/cmd/api/main.go b/cmd/api/main.go
+new file mode 100644
+index 0000000..a294892
+--- /dev/null
++++ b/cmd/api/main.go
+@@ -0,0 +1,59 @@
++package main
++
++import (
++	"context"
++	"log"
++	"net/http"
++	"time"
++
++	"github.com/go-chi/chi/v5"
++	"github.com/go-chi/chi/v5/middleware"
++
++	"github.com/sweetlife999/chain-of-trades-avito/internal/config"
++	"github.com/sweetlife999/chain-of-trades-avito/internal/database"
++	db "github.com/sweetlife999/chain-of-trades-avito/internal/db"
++	userhandler "github.com/sweetlife999/chain-of-trades-avito/internal/user/handler"
++	userrepository "github.com/sweetlife999/chain-of-trades-avito/internal/user/repository"
++	userservice "github.com/sweetlife999/chain-of-trades-avito/internal/user/service"
++)
++
++func main() {
++	cfg, err := config.Load()
++	if err != nil {
++		log.Fatal(err)
++	}
++
++	pool, err := database.Open(context.Background(), cfg.DatabaseURL)
++	if err != nil {
++		log.Fatal(err)
++	}
++	defer pool.Close()
++
++	router := chi.NewRouter()
++
++	router.Use(middleware.RequestID)
++	router.Use(middleware.Logger)
++	router.Use(middleware.Recoverer)
++
++	queries := db.New(pool)
++	users := userservice.New(userrepository.New(queries))
++	userhandler.New(users).RegisterRoutes(router)
++
++	router.Get("/health", func(w http.ResponseWriter, _ *http.Request) {
++		w.Header().Set("Content-Type", "application/json")
++		w.WriteHeader(http.StatusOK)
++		_, _ = w.Write([]byte(`{"status":"ok"}`))
++	})
++
++	server := &http.Server{
++		Addr:              cfg.HTTPAddress,
++		Handler:           router,
++		ReadHeaderTimeout: 5 * time.Second,
++	}
++
++	log.Printf("HTTP server started on %s", cfg.HTTPAddress)
++
++	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
++		log.Fatal(err)
++	}
++}
+diff --git a/go.mod b/go.mod
+index ce8fb4f..675307b 100644
+--- a/go.mod
++++ b/go.mod
+@@ -3,8 +3,11 @@ module github.com/sweetlife999/chain-of-trades-avito
+ go 1.25.7
+ 
+ require (
++	github.com/go-chi/chi/v5 v5.3.1
++	github.com/google/uuid v1.6.0
+ 	github.com/jackc/pgx/v5 v5.10.0
+ 	github.com/pressly/goose/v3 v3.27.3
++	golang.org/x/crypto v0.54.0
+ )
+ 
+ require (
+diff --git a/go.sum b/go.sum
+index 62dfbd7..38b585c 100644
+--- a/go.sum
++++ b/go.sum
+@@ -3,6 +3,8 @@ github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c
+ github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
+ github.com/dustin/go-humanize v1.0.1 h1:GzkhY7T5VNhEkwH0PVJgjz+fX1rhBrR7pRT3mDkpeCY=
+ github.com/dustin/go-humanize v1.0.1/go.mod h1:Mu1zIs6XwVuF/gI1OepvI0qD18qycQx+mFykh5fBlto=
++github.com/go-chi/chi/v5 v5.3.1 h1:3j4HZLGZQ3JpMCrPJF/Jl3mYJfWLKBfNJ6quurUGCf8=
++github.com/go-chi/chi/v5 v5.3.1/go.mod h1:R+tYY2hNuVUUjxoPtqUdgBqevM9s9njzkTLutVsOCto=
+ github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
+ github.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=
+ github.com/jackc/pgpassfile v1.0.0 h1:/6Hmqy13Ss2zCq62VdNG8tM1wchn8zjSGOBJ6icpsIM=
+@@ -34,6 +36,8 @@ github.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu
+ github.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=
+ go.uber.org/multierr v1.11.0 h1:blXXJkSxSSfBVBlC76pxqeO+LN3aDfLQo+309xJstO0=
+ go.uber.org/multierr v1.11.0/go.mod h1:20+QtiLqy0Nd6FdQB9TLXag12DsQkrbs3htMFfDN80Y=
++golang.org/x/crypto v0.54.0 h1:YLIA59K4fiNzHzjnZt2tUJQjQtUWfWbeHBqKtk3eScw=
++golang.org/x/crypto v0.54.0/go.mod h1:KWL8ny2AZdGR2cWmzeHrp2azQPGogOv+HeQaVEXC2dk=
+ golang.org/x/sync v0.22.0 h1:SZjpbeLmrCk4xhRSZFNZW5gFUeCeFgjekvI/+gfScek=
+ golang.org/x/sync v0.22.0/go.mod h1:9xrNwdLfx4jkKbNva9FpL6vEN7evnE43NNNJQ2LF3+0=
+ golang.org/x/sys v0.47.0 h1:o7XGOvZQCADBQQ4Y7VNq2dRWQR7JmOUW8Kxx4ZsNgWs=
+diff --git a/internal/config/config.go b/internal/config/config.go
+new file mode 100644
+index 0000000..5d21487
+--- /dev/null
++++ b/internal/config/config.go
+@@ -0,0 +1,30 @@
++package config
++
++import (
++	"errors"
++	"os"
++)
++
++const defaultHTTPAddress = ":8080"
++
++type Config struct {
++	HTTPAddress string
++	DatabaseURL string
++}
++
++func Load() (Config, error) {
++	httpAddress := os.Getenv("HTTP_ADDR")
++	if httpAddress == "" {
++		httpAddress = defaultHTTPAddress
++	}
++
++	databaseURL := os.Getenv("DATABASE_URL")
++	if databaseURL == "" {
++		return Config{}, errors.New("DATABASE_URL is not set")
++	}
++
++	return Config{
++		HTTPAddress: httpAddress,
++		DatabaseURL: databaseURL,
++	}, nil
++}
+diff --git a/internal/database/postgres.go b/internal/database/postgres.go
+new file mode 100644
+index 0000000..c0c7624
+--- /dev/null
++++ b/internal/database/postgres.go
+@@ -0,0 +1,22 @@
++package database
++
++import (
++	"context"
++	"fmt"
++
++	"github.com/jackc/pgx/v5/pgxpool"
++)
++
++func Open(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
++	pool, err := pgxpool.New(ctx, databaseURL)
++	if err != nil {
++		return nil, fmt.Errorf("create PostgreSQL pool: %w", err)
++	}
++
++	if err := pool.Ping(ctx); err != nil {
++		pool.Close()
++		return nil, fmt.Errorf("ping PostgreSQL: %w", err)
++	}
++
++	return pool, nil
++}
+diff --git a/internal/user/dto/dto.go b/internal/user/dto/dto.go
+new file mode 100644
+index 0000000..2f03741
+--- /dev/null
++++ b/internal/user/dto/dto.go
+@@ -0,0 +1,50 @@
++package dto
++
++import (
++	"time"
++
++	usermodel "github.com/sweetlife999/chain-of-trades-avito/internal/user/model"
++)
++
++type CreateUserRequest struct {
++	Nickname    string  `json:"nickname"`
++	Password    string  `json:"password"`
++	PhotoURL    *string `json:"photo_url"`
++	Description string  `json:"description"`
++}
++
++type UpdateUserRequest struct {
++	Nickname    *string `json:"nickname"`
++	PhotoURL    *string `json:"photo_url"`
++	Description *string `json:"description"`
++}
++
++type UserResponse struct {
++	ID             string    `json:"id"`
++	Nickname       string    `json:"nickname"`
++	PhotoURL       *string   `json:"photo_url"`
++	Description    string    `json:"description"`
++	DealsCompleted int32     `json:"deals_completed"`
++	DealsBroken    int32     `json:"deals_broken"`
++	Rating         *float64  `json:"rating"`
++	CreatedAt      time.Time `json:"created_at"`
++	UpdatedAt      time.Time `json:"updated_at"`
++}
++
++type ErrorResponse struct {
++	Error string `json:"error"`
++}
++
++func FromModel(user usermodel.User) UserResponse {
++	return UserResponse{
++		ID:             user.ID.String(),
++		Nickname:       user.Nickname,
++		PhotoURL:       user.PhotoURL,
++		Description:    user.Description,
++		DealsCompleted: user.DealsCompleted,
++		DealsBroken:    user.DealsBroken,
++		Rating:         user.Rating,
++		CreatedAt:      user.CreatedAt,
++		UpdatedAt:      user.UpdatedAt,
++	}
++}
+diff --git a/internal/user/handler/handler.go b/internal/user/handler/handler.go
+new file mode 100644
+index 0000000..2bbe967
+--- /dev/null
++++ b/internal/user/handler/handler.go
+@@ -0,0 +1,153 @@
++package handler
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"io"
++	"log"
++	"net/http"
++
++	"github.com/go-chi/chi/v5"
++	"github.com/google/uuid"
++
++	userdto "github.com/sweetlife999/chain-of-trades-avito/internal/user/dto"
++	usermodel "github.com/sweetlife999/chain-of-trades-avito/internal/user/model"
++	userservice "github.com/sweetlife999/chain-of-trades-avito/internal/user/service"
++)
++
++const maxRequestBodyBytes = 1 << 20
++
++type Service interface {
++	Create(context.Context, userservice.CreateInput) (usermodel.User, error)
++	GetByID(context.Context, uuid.UUID) (usermodel.User, error)
++	Update(context.Context, uuid.UUID, userservice.UpdateInput) (usermodel.User, error)
++}
++
++type Handler struct {
++	service Service
++}
++
++func New(service Service) *Handler {
++	return &Handler{service: service}
++}
++
++func (h *Handler) RegisterRoutes(router chi.Router) {
++	router.Post("/users", h.create)
++	router.Get("/users/{id}", h.getByID)
++	router.Patch("/users/{id}", h.update)
++}
++
++func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
++	var request userdto.CreateUserRequest
++	if err := decodeJSON(w, r, &request); err != nil {
++		writeError(w, http.StatusBadRequest, "invalid request body")
++		return
++	}
++
++	user, err := h.service.Create(r.Context(), userservice.CreateInput{
++		Nickname:    request.Nickname,
++		Password:    request.Password,
++		PhotoURL:    request.PhotoURL,
++		Description: request.Description,
++	})
++	if err != nil {
++		handleServiceError(w, err)
++		return
++	}
++
++	w.Header().Set("Location", "/users/"+user.ID.String())
++	writeJSON(w, http.StatusCreated, userdto.FromModel(user))
++}
++
++func (h *Handler) getByID(w http.ResponseWriter, r *http.Request) {
++	id, ok := parseID(w, r)
++	if !ok {
++		return
++	}
++
++	user, err := h.service.GetByID(r.Context(), id)
++	if err != nil {
++		handleServiceError(w, err)
++		return
++	}
++
++	writeJSON(w, http.StatusOK, userdto.FromModel(user))
++}
++
++func (h *Handler) update(w http.ResponseWriter, r *http.Request) {
++	id, ok := parseID(w, r)
++	if !ok {
++		return
++	}
++
++	var request userdto.UpdateUserRequest
++	if err := decodeJSON(w, r, &request); err != nil {
++		writeError(w, http.StatusBadRequest, "invalid request body")
++		return
++	}
++
++	user, err := h.service.Update(r.Context(), id, userservice.UpdateInput{
++		Nickname:    request.Nickname,
++		PhotoURL:    request.PhotoURL,
++		Description: request.Description,
++	})
++	if err != nil {
++		handleServiceError(w, err)
++		return
++	}
++
++	writeJSON(w, http.StatusOK, userdto.FromModel(user))
++}
++
++func parseID(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
++	id, err := uuid.Parse(chi.URLParam(r, "id"))
++	if err != nil {
++		writeError(w, http.StatusBadRequest, "invalid user id")
++		return uuid.Nil, false
++	}
++
++	return id, true
++}
++
++func decodeJSON(w http.ResponseWriter, r *http.Request, destination any) error {
++	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
++	decoder := json.NewDecoder(r.Body)
++	decoder.DisallowUnknownFields()
++
++	if err := decoder.Decode(destination); err != nil {
++		return err
++	}
++
++	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
++		return errors.New("request body must contain one JSON object")
++	}
++
++	return nil
++}
++
++func handleServiceError(w http.ResponseWriter, err error) {
++	switch {
++	case errors.Is(err, userservice.ErrValidation):
++		writeError(w, http.StatusBadRequest, err.Error())
++	case errors.Is(err, userservice.ErrNotFound):
++		writeError(w, http.StatusNotFound, "user not found")
++	case errors.Is(err, userservice.ErrNicknameTaken):
++		writeError(w, http.StatusConflict, "nickname is already taken")
++	default:
++		log.Printf("user handler: %v", err)
++		writeError(w, http.StatusInternalServerError, "internal server error")
++	}
++}
++
++func writeError(w http.ResponseWriter, status int, message string) {
++	writeJSON(w, status, userdto.ErrorResponse{Error: message})
++}
++
++func writeJSON(w http.ResponseWriter, status int, value any) {
++	w.Header().Set("Content-Type", "application/json")
++	w.WriteHeader(status)
++	if err := json.NewEncoder(w).Encode(value); err != nil {
++		log.Printf("encode JSON response: %v", err)
++	}
++}
+diff --git a/internal/user/handler/handler_test.go b/internal/user/handler/handler_test.go
+new file mode 100644
+index 0000000..9daf1e9
+--- /dev/null
++++ b/internal/user/handler/handler_test.go
+@@ -0,0 +1,158 @@
++package handler
++
++import (
++	"context"
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/go-chi/chi/v5"
++	"github.com/google/uuid"
++
++	usermodel "github.com/sweetlife999/chain-of-trades-avito/internal/user/model"
++	userservice "github.com/sweetlife999/chain-of-trades-avito/internal/user/service"
++)
++
++type fakeService struct {
++	create func(context.Context, userservice.CreateInput) (usermodel.User, error)
++	get    func(context.Context, uuid.UUID) (usermodel.User, error)
++	update func(context.Context, uuid.UUID, userservice.UpdateInput) (usermodel.User, error)
++}
++
++func (f *fakeService) Create(ctx context.Context, input userservice.CreateInput) (usermodel.User, error) {
++	return f.create(ctx, input)
++}
++
++func (f *fakeService) GetByID(ctx context.Context, id uuid.UUID) (usermodel.User, error) {
++	return f.get(ctx, id)
++}
++
++func (f *fakeService) Update(ctx context.Context, id uuid.UUID, input userservice.UpdateInput) (usermodel.User, error) {
++	return f.update(ctx, id, input)
++}
++
++func TestCreateReturns201AndSafeUser(t *testing.T) {
++	t.Parallel()
++
++	id := uuid.New()
++	service := &fakeService{
++		create: func(_ context.Context, input userservice.CreateInput) (usermodel.User, error) {
++			return usermodel.User{
++				ID:          id,
++				Nickname:    input.Nickname,
++				Description: input.Description,
++				CreatedAt:   time.Date(2026, 8, 4, 13, 0, 0, 0, time.UTC),
++				UpdatedAt:   time.Date(2026, 8, 4, 13, 0, 0, 0, time.UTC),
++			}, nil
++		},
++	}
++
++	response := performRequest(service, http.MethodPost, "/users", `{
++		"nickname":"Samir",
++		"password":"password123",
++		"description":"hello"
++	}`)
++
++	if response.Code != http.StatusCreated {
++		t.Fatalf("status = %d, want %d; body = %s", response.Code, http.StatusCreated, response.Body.String())
++	}
++	if response.Header().Get("Location") != "/users/"+id.String() {
++		t.Fatalf("Location = %q", response.Header().Get("Location"))
++	}
++	if strings.Contains(response.Body.String(), "password") {
++		t.Fatalf("response exposes password data: %s", response.Body.String())
++	}
++}
++
++func TestGetReturns200(t *testing.T) {
++	t.Parallel()
++
++	id := uuid.New()
++	service := &fakeService{
++		get: func(_ context.Context, actualID uuid.UUID) (usermodel.User, error) {
++			if actualID != id {
++				t.Fatalf("GetByID() id = %v, want %v", actualID, id)
++			}
++			return usermodel.User{ID: id, Nickname: "Samir"}, nil
++		},
++	}
++
++	response := performRequest(service, http.MethodGet, "/users/"+id.String(), "")
++	if response.Code != http.StatusOK {
++		t.Fatalf("status = %d, want %d; body = %s", response.Code, http.StatusOK, response.Body.String())
++	}
++}
++
++func TestUpdateReturns200(t *testing.T) {
++	t.Parallel()
++
++	id := uuid.New()
++	service := &fakeService{
++		update: func(_ context.Context, actualID uuid.UUID, input userservice.UpdateInput) (usermodel.User, error) {
++			return usermodel.User{ID: actualID, Nickname: *input.Nickname}, nil
++		},
++	}
++
++	response := performRequest(service, http.MethodPatch, "/users/"+id.String(), `{"nickname":"NewName"}`)
++	if response.Code != http.StatusOK {
++		t.Fatalf("status = %d, want %d; body = %s", response.Code, http.StatusOK, response.Body.String())
++	}
++}
++
++func TestHandlerErrorStatuses(t *testing.T) {
++	t.Parallel()
++
++	id := uuid.New()
++	tests := []struct {
++		name       string
++		method     string
++		path       string
++		body       string
++		serviceErr error
++		wantStatus int
++	}{
++		{name: "invalid JSON", method: http.MethodPost, path: "/users", body: `{`, wantStatus: http.StatusBadRequest},
++		{name: "unknown JSON field", method: http.MethodPost, path: "/users", body: `{"unknown":true}`, wantStatus: http.StatusBadRequest},
++		{name: "invalid UUID", method: http.MethodGet, path: "/users/not-a-uuid", wantStatus: http.StatusBadRequest},
++		{name: "not found", method: http.MethodGet, path: "/users/" + id.String(), serviceErr: userservice.ErrNotFound, wantStatus: http.StatusNotFound},
++		{name: "nickname conflict", method: http.MethodPost, path: "/users", body: `{"nickname":"Samir","password":"password123"}`, serviceErr: userservice.ErrNicknameTaken, wantStatus: http.StatusConflict},
++		{name: "internal error", method: http.MethodGet, path: "/users/" + id.String(), serviceErr: errors.New("database unavailable"), wantStatus: http.StatusInternalServerError},
++	}
++
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			t.Parallel()
++
++			service := &fakeService{
++				create: func(context.Context, userservice.CreateInput) (usermodel.User, error) {
++					return usermodel.User{}, test.serviceErr
++				},
++				get: func(context.Context, uuid.UUID) (usermodel.User, error) {
++					return usermodel.User{}, test.serviceErr
++				},
++				update: func(context.Context, uuid.UUID, userservice.UpdateInput) (usermodel.User, error) {
++					return usermodel.User{}, test.serviceErr
++				},
++			}
++
++			response := performRequest(service, test.method, test.path, test.body)
++			if response.Code != test.wantStatus {
++				t.Fatalf("status = %d, want %d; body = %s", response.Code, test.wantStatus, response.Body.String())
++			}
++		})
++	}
++}
++
++func performRequest(service Service, method, path, body string) *httptest.ResponseRecorder {
++	router := chi.NewRouter()
++	New(service).RegisterRoutes(router)
++
++	request := httptest.NewRequest(method, path, strings.NewReader(body))
++	request.Header.Set("Content-Type", "application/json")
++	response := httptest.NewRecorder()
++	router.ServeHTTP(response, request)
++	return response
++}
+diff --git a/internal/user/model/user.go b/internal/user/model/user.go
+new file mode 100644
+index 0000000..a554034
+--- /dev/null
++++ b/internal/user/model/user.go
+@@ -0,0 +1,32 @@
++package model
++
++import (
++	"time"
++
++	"github.com/google/uuid"
++)
++
++type User struct {
++	ID             uuid.UUID
++	Nickname       string
++	PhotoURL       *string
++	Description    string
++	DealsCompleted int32
++	DealsBroken    int32
++	Rating         *float64
++	CreatedAt      time.Time
++	UpdatedAt      time.Time
++}
++
++type NewUser struct {
++	Nickname     string
++	PasswordHash string
++	PhotoURL     *string
++	Description  string
++}
++
++type Changes struct {
++	Nickname    *string
++	PhotoURL    *string
++	Description *string
++}
+diff --git a/internal/user/repository/repository.go b/internal/user/repository/repository.go
+new file mode 100644
+index 0000000..f40614c
+--- /dev/null
++++ b/internal/user/repository/repository.go
+@@ -0,0 +1,122 @@
++package repository
++
++import (
++	"context"
++	"errors"
++	"fmt"
++
++	"github.com/google/uuid"
++	"github.com/jackc/pgx/v5"
++	"github.com/jackc/pgx/v5/pgconn"
++	"github.com/jackc/pgx/v5/pgtype"
++
++	db "github.com/sweetlife999/chain-of-trades-avito/internal/db"
++	usermodel "github.com/sweetlife999/chain-of-trades-avito/internal/user/model"
++)
++
++var (
++	ErrNotFound      = errors.New("user not found")
++	ErrNicknameTaken = errors.New("nickname is already taken")
++)
++
++type Repository struct {
++	queries *db.Queries
++}
++
++func New(queries *db.Queries) *Repository {
++	return &Repository{queries: queries}
++}
++
++func (r *Repository) Create(ctx context.Context, user usermodel.NewUser) (usermodel.User, error) {
++	created, err := r.queries.CreateUser(ctx, db.CreateUserParams{
++		Nickname:     user.Nickname,
++		PasswordHash: user.PasswordHash,
++		PhotoUrl:     optionalText(user.PhotoURL),
++		Description:  user.Description,
++	})
++	if err != nil {
++		return usermodel.User{}, fmt.Errorf("create user: %w", translateError(err))
++	}
++
++	return toModel(created)
++}
++
++func (r *Repository) GetByID(ctx context.Context, id uuid.UUID) (usermodel.User, error) {
++	found, err := r.queries.GetUserByID(ctx, pgUUID(id))
++	if err != nil {
++		return usermodel.User{}, fmt.Errorf("get user by id: %w", translateError(err))
++	}
++
++	return toModel(found)
++}
++
++func (r *Repository) Update(ctx context.Context, id uuid.UUID, changes usermodel.Changes) (usermodel.User, error) {
++	updated, err := r.queries.UpdateUserProfile(ctx, db.UpdateUserProfileParams{
++		Nickname:    optionalText(changes.Nickname),
++		PhotoUrl:    optionalText(changes.PhotoURL),
++		Description: optionalText(changes.Description),
++		ID:          pgUUID(id),
++	})
++	if err != nil {
++		return usermodel.User{}, fmt.Errorf("update user: %w", translateError(err))
++	}
++
++	return toModel(updated)
++}
++
++func optionalText(value *string) pgtype.Text {
++	if value == nil {
++		return pgtype.Text{}
++	}
++
++	return pgtype.Text{String: *value, Valid: true}
++}
++
++func pgUUID(id uuid.UUID) pgtype.UUID {
++	return pgtype.UUID{Bytes: [16]byte(id), Valid: true}
++}
++
++func toModel(user db.User) (usermodel.User, error) {
++	var photoURL *string
++	if user.PhotoUrl.Valid {
++		value := user.PhotoUrl.String
++		photoURL = &value
++	}
++
++	var rating *float64
++	if user.Rating.Valid {
++		value, err := user.Rating.Float64Value()
++		if err != nil {
++			return usermodel.User{}, fmt.Errorf("convert user rating: %w", err)
++		}
++		if value.Valid {
++			ratingValue := value.Float64
++			rating = &ratingValue
++		}
++	}
++
++	return usermodel.User{
++		ID:             uuid.UUID(user.ID.Bytes),
++		Nickname:       user.Nickname,
++		PhotoURL:       photoURL,
++		Description:    user.Description,
++		DealsCompleted: user.DealsCompleted,
++		DealsBroken:    user.DealsBroken,
++		Rating:         rating,
++		CreatedAt:      user.CreatedAt.Time,
++		UpdatedAt:      user.UpdatedAt.Time,
++	}, nil
++}
++
++func translateError(err error) error {
++	if errors.Is(err, pgx.ErrNoRows) {
++		return ErrNotFound
++	}
++
++	var pgErr *pgconn.PgError
++	if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "users_nickname_lower_key" {
++		return ErrNicknameTaken
++	}
++
++	return err
++}
+diff --git a/internal/user/service/service.go b/internal/user/service/service.go
+new file mode 100644
+index 0000000..79c97f6
+--- /dev/null
++++ b/internal/user/service/service.go
+@@ -0,0 +1,142 @@
++package service
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"strings"
++	"unicode/utf8"
++
++	"github.com/google/uuid"
++	"golang.org/x/crypto/bcrypt"
++
++	usermodel "github.com/sweetlife999/chain-of-trades-avito/internal/user/model"
++	userrepository "github.com/sweetlife999/chain-of-trades-avito/internal/user/repository"
++)
++
++const (
++	minNicknameLength = 3
++	maxNicknameLength = 32
++	minPasswordLength = 8
++	maxPasswordLength = 72
++)
++
++var (
++	ErrValidation    = errors.New("validation error")
++	ErrNotFound      = userrepository.ErrNotFound
++	ErrNicknameTaken = userrepository.ErrNicknameTaken
++)
++
++type Repository interface {
++	Create(context.Context, usermodel.NewUser) (usermodel.User, error)
++	GetByID(context.Context, uuid.UUID) (usermodel.User, error)
++	Update(context.Context, uuid.UUID, usermodel.Changes) (usermodel.User, error)
++}
++
++type Service struct {
++	repository Repository
++	bcryptCost int
++}
++
++type CreateInput struct {
++	Nickname    string
++	Password    string
++	PhotoURL    *string
++	Description string
++}
++
++type UpdateInput struct {
++	Nickname    *string
++	PhotoURL    *string
++	Description *string
++}
++
++type ValidationError struct {
++	message string
++}
++
++func (e *ValidationError) Error() string {
++	return e.message
++}
++
++func (e *ValidationError) Unwrap() error {
++	return ErrValidation
++}
++
++func New(repository Repository) *Service {
++	return newWithCost(repository, bcrypt.DefaultCost)
++}
++
++func newWithCost(repository Repository, bcryptCost int) *Service {
++	return &Service{repository: repository, bcryptCost: bcryptCost}
++}
++
++func (s *Service) Create(ctx context.Context, input CreateInput) (usermodel.User, error) {
++	nickname := strings.TrimSpace(input.Nickname)
++	if err := validateNickname(nickname); err != nil {
++		return usermodel.User{}, err
++	}
++
++	if len(input.Password) < minPasswordLength || len(input.Password) > maxPasswordLength {
++		return usermodel.User{}, validationError("password must contain from 8 to 72 bytes")
++	}
++
++	passwordHash, err := bcrypt.GenerateFromPassword([]byte(input.Password), s.bcryptCost)
++	if err != nil {
++		return usermodel.User{}, fmt.Errorf("hash password: %w", err)
++	}
++
++	return s.repository.Create(ctx, usermodel.NewUser{
++		Nickname:     nickname,
++		PasswordHash: string(passwordHash),
++		PhotoURL:     cleanOptional(input.PhotoURL),
++		Description:  strings.TrimSpace(input.Description),
++	})
++}
++
++func (s *Service) GetByID(ctx context.Context, id uuid.UUID) (usermodel.User, error) {
++	return s.repository.GetByID(ctx, id)
++}
++
++func (s *Service) Update(ctx context.Context, id uuid.UUID, input UpdateInput) (usermodel.User, error) {
++	if input.Nickname == nil && input.PhotoURL == nil && input.Description == nil {
++		return usermodel.User{}, validationError("at least one field must be provided")
++	}
++
++	changes := usermodel.Changes{
++		PhotoURL:    cleanOptional(input.PhotoURL),
++		Description: cleanOptional(input.Description),
++	}
++
++	if input.Nickname != nil {
++		nickname := strings.TrimSpace(*input.Nickname)
++		if err := validateNickname(nickname); err != nil {
++			return usermodel.User{}, err
++		}
++		changes.Nickname = &nickname
++	}
++
++	return s.repository.Update(ctx, id, changes)
++}
++
++func validateNickname(nickname string) error {
++	length := utf8.RuneCountInString(nickname)
++	if length < minNicknameLength || length > maxNicknameLength {
++		return validationError("nickname must contain from 3 to 32 characters")
++	}
++
++	return nil
++}
++
++func cleanOptional(value *string) *string {
++	if value == nil {
++		return nil
++	}
++
++	cleaned := strings.TrimSpace(*value)
++	return &cleaned
++}
++
++func validationError(message string) error {
++	return &ValidationError{message: message}
++}
+diff --git a/internal/user/service/service_test.go b/internal/user/service/service_test.go
+new file mode 100644
+index 0000000..e18fd68
+--- /dev/null
++++ b/internal/user/service/service_test.go
+@@ -0,0 +1,134 @@
++package service
++
++import (
++	"context"
++	"errors"
++	"testing"
++
++	"github.com/google/uuid"
++	"golang.org/x/crypto/bcrypt"
++
++	usermodel "github.com/sweetlife999/chain-of-trades-avito/internal/user/model"
++)
++
++type fakeRepository struct {
++	create func(context.Context, usermodel.NewUser) (usermodel.User, error)
++	get    func(context.Context, uuid.UUID) (usermodel.User, error)
++	update func(context.Context, uuid.UUID, usermodel.Changes) (usermodel.User, error)
++}
++
++func (f *fakeRepository) Create(ctx context.Context, user usermodel.NewUser) (usermodel.User, error) {
++	return f.create(ctx, user)
++}
++
++func (f *fakeRepository) GetByID(ctx context.Context, id uuid.UUID) (usermodel.User, error) {
++	return f.get(ctx, id)
++}
++
++func (f *fakeRepository) Update(ctx context.Context, id uuid.UUID, changes usermodel.Changes) (usermodel.User, error) {
++	return f.update(ctx, id, changes)
++}
++
++func TestCreateCleansInputAndHashesPassword(t *testing.T) {
++	t.Parallel()
++
++	photoURL := "  https://example.com/photo.png  "
++	repository := &fakeRepository{
++		create: func(_ context.Context, user usermodel.NewUser) (usermodel.User, error) {
++			if user.Nickname != "Samir" {
++				t.Fatalf("nickname was not cleaned: %q", user.Nickname)
++			}
++			if user.Description != "description" {
++				t.Fatalf("description was not cleaned: %q", user.Description)
++			}
++			if user.PhotoURL == nil || *user.PhotoURL != "https://example.com/photo.png" {
++				t.Fatalf("photo URL was not cleaned: %#v", user.PhotoURL)
++			}
++			if user.PasswordHash == "password123" {
++				t.Fatal("plain password was passed to repository")
++			}
++			if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte("password123")); err != nil {
++				t.Fatalf("password hash does not match password: %v", err)
++			}
++			return usermodel.User{Nickname: user.Nickname}, nil
++		},
++	}
++
++	service := newWithCost(repository, bcrypt.MinCost)
++	_, err := service.Create(context.Background(), CreateInput{
++		Nickname:    "  Samir  ",
++		Password:    "password123",
++		PhotoURL:    &photoURL,
++		Description: "  description  ",
++	})
++	if err != nil {
++		t.Fatalf("Create() error = %v", err)
++	}
++}
++
++func TestCreateRejectsInvalidInput(t *testing.T) {
++	t.Parallel()
++
++	tests := []struct {
++		name  string
++		input CreateInput
++	}{
++		{name: "short nickname", input: CreateInput{Nickname: "ab", Password: "password123"}},
++		{name: "short password", input: CreateInput{Nickname: "Samir", Password: "short"}},
++		{name: "long password", input: CreateInput{Nickname: "Samir", Password: string(make([]byte, 73))}},
++	}
++
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			t.Parallel()
++
++			service := newWithCost(&fakeRepository{}, bcrypt.MinCost)
++			_, err := service.Create(context.Background(), test.input)
++			if !errors.Is(err, ErrValidation) {
++				t.Fatalf("Create() error = %v, want validation error", err)
++			}
++		})
++	}
++}
++
++func TestUpdateCleansFields(t *testing.T) {
++	t.Parallel()
++
++	nickname := "  NewName  "
++	description := "  new description  "
++	id := uuid.New()
++
++	repository := &fakeRepository{
++		update: func(_ context.Context, actualID uuid.UUID, changes usermodel.Changes) (usermodel.User, error) {
++			if actualID != id {
++				t.Fatalf("Update() id = %v, want %v", actualID, id)
++			}
++			if changes.Nickname == nil || *changes.Nickname != "NewName" {
++				t.Fatalf("nickname was not cleaned: %#v", changes.Nickname)
++			}
++			if changes.Description == nil || *changes.Description != "new description" {
++				t.Fatalf("description was not cleaned: %#v", changes.Description)
++			}
++			return usermodel.User{ID: id, Nickname: *changes.Nickname}, nil
++		},
++	}
++
++	service := newWithCost(repository, bcrypt.MinCost)
++	_, err := service.Update(context.Background(), id, UpdateInput{
++		Nickname:    &nickname,
++		Description: &description,
++	})
++	if err != nil {
++		t.Fatalf("Update() error = %v", err)
++	}
++}
++
++func TestUpdateRejectsEmptyChanges(t *testing.T) {
++	t.Parallel()
++
++	service := newWithCost(&fakeRepository{}, bcrypt.MinCost)
++	_, err := service.Update(context.Background(), uuid.New(), UpdateInput{})
++	if !errors.Is(err, ErrValidation) {
++		t.Fatalf("Update() error = %v, want validation error", err)
++	}
++}

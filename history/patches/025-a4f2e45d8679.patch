@@ -1,0 +1,389 @@
+From a4f2e45d8679d3430b61cdff928f099bed8adfd2 Mon Sep 17 00:00:00 2001
+From: tresfour707 <businessqq34@outlook.com>
+Date: Fri, 7 Aug 2026 23:23:12 +0300
+Subject: [PATCH] feat(admin): add dashboard statistics
+
+
+diff --git a/internal/admindashboard/model/dashboard.go b/internal/admindashboard/model/dashboard.go
+new file mode 100644
+index 0000000..e311882
+--- /dev/null
++++ b/internal/admindashboard/model/dashboard.go
+@@ -0,0 +1,24 @@
++package model
++
++type Dashboard struct {
++	UsersTotal        int64
++	PickupPointsTotal int64
++	Items             ItemStatistics
++	Exchanges         ExchangeStatistics
++}
++
++type ItemStatistics struct {
++	Total     int64
++	Available int64
++	Reserved  int64
++	Traded    int64
++	Withdrawn int64
++}
++
++type ExchangeStatistics struct {
++	Total     int64
++	Proposed  int64
++	Confirmed int64
++	Completed int64
++	Cancelled int64
++}
+diff --git a/internal/admindashboard/repository/repository.go b/internal/admindashboard/repository/repository.go
+new file mode 100644
+index 0000000..c6559c4
+--- /dev/null
++++ b/internal/admindashboard/repository/repository.go
+@@ -0,0 +1,51 @@
++package repository
++
++import (
++	"context"
++	"fmt"
++
++	admindashboardmodel "github.com/sweetlife999/chain-of-trades-avito/internal/admindashboard/model"
++	db "github.com/sweetlife999/chain-of-trades-avito/internal/db"
++)
++
++type Querier interface {
++	GetAdminDashboard(context.Context) (db.GetAdminDashboardRow, error)
++}
++
++type Repository struct {
++	queries Querier
++}
++
++func New(queries Querier) *Repository {
++	return &Repository{queries: queries}
++}
++
++func (r *Repository) Get(ctx context.Context) (admindashboardmodel.Dashboard, error) {
++	row, err := r.queries.GetAdminDashboard(ctx)
++	if err != nil {
++		return admindashboardmodel.Dashboard{}, fmt.Errorf("get admin dashboard: %w", err)
++	}
++
++	return toModel(row), nil
++}
++
++func toModel(row db.GetAdminDashboardRow) admindashboardmodel.Dashboard {
++	return admindashboardmodel.Dashboard{
++		UsersTotal:        row.UsersTotal,
++		PickupPointsTotal: row.PickupPointsTotal,
++		Items: admindashboardmodel.ItemStatistics{
++			Total:     row.ItemsTotal,
++			Available: row.ItemsAvailable,
++			Reserved:  row.ItemsReserved,
++			Traded:    row.ItemsTraded,
++			Withdrawn: row.ItemsWithdrawn,
++		},
++		Exchanges: admindashboardmodel.ExchangeStatistics{
++			Total:     row.ExchangesTotal,
++			Proposed:  row.ExchangesProposed,
++			Confirmed: row.ExchangesConfirmed,
++			Completed: row.ExchangesCompleted,
++			Cancelled: row.ExchangesCancelled,
++		},
++	}
++}
+diff --git a/internal/admindashboard/repository/repository_test.go b/internal/admindashboard/repository/repository_test.go
+new file mode 100644
+index 0000000..7b8a35c
+--- /dev/null
++++ b/internal/admindashboard/repository/repository_test.go
+@@ -0,0 +1,61 @@
++package repository
++
++import (
++	"context"
++	"errors"
++	"testing"
++
++	db "github.com/sweetlife999/chain-of-trades-avito/internal/db"
++)
++
++type fakeQuerier struct {
++	row db.GetAdminDashboardRow
++	err error
++}
++
++func (f fakeQuerier) GetAdminDashboard(context.Context) (db.GetAdminDashboardRow, error) {
++	return f.row, f.err
++}
++
++func TestGetMapsDashboardStatistics(t *testing.T) {
++	t.Parallel()
++
++	want := db.GetAdminDashboardRow{
++		UsersTotal:         10,
++		PickupPointsTotal:  2,
++		ItemsTotal:         20,
++		ItemsAvailable:     11,
++		ItemsReserved:      3,
++		ItemsTraded:        4,
++		ItemsWithdrawn:     2,
++		ExchangesTotal:     8,
++		ExchangesProposed:  3,
++		ExchangesConfirmed: 2,
++		ExchangesCompleted: 2,
++		ExchangesCancelled: 1,
++	}
++
++	dashboard, err := New(fakeQuerier{row: want}).Get(context.Background())
++	if err != nil {
++		t.Fatalf("Get() error = %v", err)
++	}
++	if dashboard.UsersTotal != want.UsersTotal || dashboard.PickupPointsTotal != want.PickupPointsTotal {
++		t.Fatalf("top-level statistics = %+v, want users=%d pickup_points=%d", dashboard, want.UsersTotal, want.PickupPointsTotal)
++	}
++	if dashboard.Items.Available != want.ItemsAvailable || dashboard.Items.Withdrawn != want.ItemsWithdrawn {
++		t.Fatalf("item statistics = %+v", dashboard.Items)
++	}
++	if dashboard.Exchanges.Completed != want.ExchangesCompleted || dashboard.Exchanges.Cancelled != want.ExchangesCancelled {
++		t.Fatalf("exchange statistics = %+v", dashboard.Exchanges)
++	}
++}
++
++func TestGetWrapsQueryError(t *testing.T) {
++	t.Parallel()
++
++	want := errors.New("database unavailable")
++	_, err := New(fakeQuerier{err: want}).Get(context.Background())
++	if !errors.Is(err, want) {
++		t.Fatalf("Get() error = %v, want wrapped query error", err)
++	}
++}
+diff --git a/internal/admindashboard/service/service.go b/internal/admindashboard/service/service.go
+new file mode 100644
+index 0000000..a605087
+--- /dev/null
++++ b/internal/admindashboard/service/service.go
+@@ -0,0 +1,29 @@
++package service
++
++import (
++	"context"
++	"fmt"
++
++	admindashboardmodel "github.com/sweetlife999/chain-of-trades-avito/internal/admindashboard/model"
++)
++
++type Repository interface {
++	Get(context.Context) (admindashboardmodel.Dashboard, error)
++}
++
++type Service struct {
++	repository Repository
++}
++
++func New(repository Repository) *Service {
++	return &Service{repository: repository}
++}
++
++func (s *Service) Get(ctx context.Context) (admindashboardmodel.Dashboard, error) {
++	dashboard, err := s.repository.Get(ctx)
++	if err != nil {
++		return admindashboardmodel.Dashboard{}, fmt.Errorf("get dashboard statistics: %w", err)
++	}
++
++	return dashboard, nil
++}
+diff --git a/internal/admindashboard/service/service_test.go b/internal/admindashboard/service/service_test.go
+new file mode 100644
+index 0000000..aad4924
+--- /dev/null
++++ b/internal/admindashboard/service/service_test.go
+@@ -0,0 +1,41 @@
++package service
++
++import (
++	"context"
++	"errors"
++	"testing"
++
++	admindashboardmodel "github.com/sweetlife999/chain-of-trades-avito/internal/admindashboard/model"
++)
++
++type fakeRepository struct {
++	dashboard admindashboardmodel.Dashboard
++	err       error
++}
++
++func (f fakeRepository) Get(context.Context) (admindashboardmodel.Dashboard, error) {
++	return f.dashboard, f.err
++}
++
++func TestGetReturnsRepositoryDashboard(t *testing.T) {
++	t.Parallel()
++
++	want := admindashboardmodel.Dashboard{UsersTotal: 7, PickupPointsTotal: 3}
++	got, err := New(fakeRepository{dashboard: want}).Get(context.Background())
++	if err != nil {
++		t.Fatalf("Get() error = %v", err)
++	}
++	if got != want {
++		t.Fatalf("Get() = %+v, want %+v", got, want)
++	}
++}
++
++func TestGetWrapsRepositoryError(t *testing.T) {
++	t.Parallel()
++
++	want := errors.New("database unavailable")
++	_, err := New(fakeRepository{err: want}).Get(context.Background())
++	if !errors.Is(err, want) {
++		t.Fatalf("Get() error = %v, want wrapped repository error", err)
++	}
++}
+diff --git a/internal/db/admin_dashboard.sql.go b/internal/db/admin_dashboard.sql.go
+new file mode 100644
+index 0000000..cb1b490
+--- /dev/null
++++ b/internal/db/admin_dashboard.sql.go
+@@ -0,0 +1,91 @@
++// Code generated by sqlc. DO NOT EDIT.
++// versions:
++//   sqlc v1.31.1
++// source: admin_dashboard.sql
++
++package db
++
++import (
++	"context"
++)
++
++const getAdminDashboard = `-- name: GetAdminDashboard :one
++WITH user_stats AS (
++    SELECT count(*)::bigint AS total
++    FROM users
++),
++pickup_point_stats AS (
++    SELECT count(*)::bigint AS total
++    FROM pickup_points
++),
++item_stats AS (
++    SELECT
++        count(*)::bigint AS total,
++        count(*) FILTER (WHERE status = 'available')::bigint AS available,
++        count(*) FILTER (WHERE status = 'reserved')::bigint AS reserved,
++        count(*) FILTER (WHERE status = 'traded')::bigint AS traded,
++        count(*) FILTER (WHERE status = 'withdrawn')::bigint AS withdrawn
++    FROM items
++),
++exchange_stats AS (
++    SELECT
++        count(*)::bigint AS total,
++        count(*) FILTER (WHERE status = 'proposed')::bigint AS proposed,
++        count(*) FILTER (WHERE status = 'confirmed')::bigint AS confirmed,
++        count(*) FILTER (WHERE status = 'completed')::bigint AS completed,
++        count(*) FILTER (WHERE status = 'cancelled')::bigint AS cancelled
++    FROM chains
++)
++SELECT
++    user_stats.total AS users_total,
++    pickup_point_stats.total AS pickup_points_total,
++    item_stats.total AS items_total,
++    item_stats.available AS items_available,
++    item_stats.reserved AS items_reserved,
++    item_stats.traded AS items_traded,
++    item_stats.withdrawn AS items_withdrawn,
++    exchange_stats.total AS exchanges_total,
++    exchange_stats.proposed AS exchanges_proposed,
++    exchange_stats.confirmed AS exchanges_confirmed,
++    exchange_stats.completed AS exchanges_completed,
++    exchange_stats.cancelled AS exchanges_cancelled
++FROM user_stats
++CROSS JOIN pickup_point_stats
++CROSS JOIN item_stats
++CROSS JOIN exchange_stats
++`
++
++type GetAdminDashboardRow struct {
++	UsersTotal         int64
++	PickupPointsTotal  int64
++	ItemsTotal         int64
++	ItemsAvailable     int64
++	ItemsReserved      int64
++	ItemsTraded        int64
++	ItemsWithdrawn     int64
++	ExchangesTotal     int64
++	ExchangesProposed  int64
++	ExchangesConfirmed int64
++	ExchangesCompleted int64
++	ExchangesCancelled int64
++}
++
++func (q *Queries) GetAdminDashboard(ctx context.Context) (GetAdminDashboardRow, error) {
++	row := q.db.QueryRow(ctx, getAdminDashboard)
++	var i GetAdminDashboardRow
++	err := row.Scan(
++		&i.UsersTotal,
++		&i.PickupPointsTotal,
++		&i.ItemsTotal,
++		&i.ItemsAvailable,
++		&i.ItemsReserved,
++		&i.ItemsTraded,
++		&i.ItemsWithdrawn,
++		&i.ExchangesTotal,
++		&i.ExchangesProposed,
++		&i.ExchangesConfirmed,
++		&i.ExchangesCompleted,
++		&i.ExchangesCancelled,
++	)
++	return i, err
++}
+diff --git a/queries/admin_dashboard.sql b/queries/admin_dashboard.sql
+new file mode 100644
+index 0000000..0b1af8b
+--- /dev/null
++++ b/queries/admin_dashboard.sql
+@@ -0,0 +1,44 @@
++-- name: GetAdminDashboard :one
++WITH user_stats AS (
++    SELECT count(*)::bigint AS total
++    FROM users
++),
++pickup_point_stats AS (
++    SELECT count(*)::bigint AS total
++    FROM pickup_points
++),
++item_stats AS (
++    SELECT
++        count(*)::bigint AS total,
++        count(*) FILTER (WHERE status = 'available')::bigint AS available,
++        count(*) FILTER (WHERE status = 'reserved')::bigint AS reserved,
++        count(*) FILTER (WHERE status = 'traded')::bigint AS traded,
++        count(*) FILTER (WHERE status = 'withdrawn')::bigint AS withdrawn
++    FROM items
++),
++exchange_stats AS (
++    SELECT
++        count(*)::bigint AS total,
++        count(*) FILTER (WHERE status = 'proposed')::bigint AS proposed,
++        count(*) FILTER (WHERE status = 'confirmed')::bigint AS confirmed,
++        count(*) FILTER (WHERE status = 'completed')::bigint AS completed,
++        count(*) FILTER (WHERE status = 'cancelled')::bigint AS cancelled
++    FROM chains
++)
++SELECT
++    user_stats.total AS users_total,
++    pickup_point_stats.total AS pickup_points_total,
++    item_stats.total AS items_total,
++    item_stats.available AS items_available,
++    item_stats.reserved AS items_reserved,
++    item_stats.traded AS items_traded,
++    item_stats.withdrawn AS items_withdrawn,
++    exchange_stats.total AS exchanges_total,
++    exchange_stats.proposed AS exchanges_proposed,
++    exchange_stats.confirmed AS exchanges_confirmed,
++    exchange_stats.completed AS exchanges_completed,
++    exchange_stats.cancelled AS exchanges_cancelled
++FROM user_stats
++CROSS JOIN pickup_point_stats
++CROSS JOIN item_stats
++CROSS JOIN exchange_stats;

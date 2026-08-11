@@ -1,0 +1,215 @@
+From 05cafe8906d770e5f52a4cdef125bfe99515820d Mon Sep 17 00:00:00 2001
+From: tresfour707 <businessqq34@outlook.com>
+Date: Mon, 10 Aug 2026 02:36:32 +0300
+Subject: [PATCH] feat(exchange): load user stats for ranking
+
+
+diff --git a/internal/db/exchange_search.sql.go b/internal/db/exchange_search.sql.go
+index 8fc5682..14eaa0f 100644
+--- a/internal/db/exchange_search.sql.go
++++ b/internal/db/exchange_search.sql.go
+@@ -90,3 +90,48 @@ func (q *Queries) HasUserBlockConflict(ctx context.Context, arg HasUserBlockConf
+ 	err := row.Scan(&exists)
+ 	return exists, err
+ }
++
++const listExchangeSearchUserStats = `-- name: ListExchangeSearchUserStats :many
++SELECT
++    id,
++    deals_completed,
++    deals_broken,
++    COALESCE(rating::double precision, 3.0)::double precision AS rating
++FROM users
++WHERE id = ANY($1::uuid[])
++`
++
++type ListExchangeSearchUserStatsRow struct {
++	ID             pgtype.UUID
++	DealsCompleted int32
++	DealsBroken    int32
++	Rating         float64
++}
++
++// Статистика читается одним запросом для всех владельцев найденных циклов. Пользователь
++// без рейтинга получает нейтральные 3.0, чтобы новый аккаунт не оказался автоматически
++// хуже аккаунта с одной оценкой.
++func (q *Queries) ListExchangeSearchUserStats(ctx context.Context, userIds []pgtype.UUID) ([]ListExchangeSearchUserStatsRow, error) {
++	rows, err := q.db.Query(ctx, listExchangeSearchUserStats, userIds)
++	if err != nil {
++		return nil, err
++	}
++	defer rows.Close()
++	var items []ListExchangeSearchUserStatsRow
++	for rows.Next() {
++		var i ListExchangeSearchUserStatsRow
++		if err := rows.Scan(
++			&i.ID,
++			&i.DealsCompleted,
++			&i.DealsBroken,
++			&i.Rating,
++		); err != nil {
++			return nil, err
++		}
++		items = append(items, i)
++	}
++	if err := rows.Err(); err != nil {
++		return nil, err
++	}
++	return items, nil
++}
+diff --git a/internal/exchange/model/exchange.go b/internal/exchange/model/exchange.go
+index f2649d3..52a605d 100644
+--- a/internal/exchange/model/exchange.go
++++ b/internal/exchange/model/exchange.go
+@@ -21,6 +21,13 @@ type SearchResults struct {
+ 	Found       bool
+ }
+ 
++type SearchUserStats struct {
++	UserID         uuid.UUID
++	DealsCompleted int32
++	DealsBroken    int32
++	Rating         float64
++}
++
+ type Participant struct {
+ 	UserID         uuid.UUID
+ 	GivesItemID    uuid.UUID
+diff --git a/internal/exchange/repository/repository.go b/internal/exchange/repository/repository.go
+index b4d65b2..cf8d079 100644
+--- a/internal/exchange/repository/repository.go
++++ b/internal/exchange/repository/repository.go
+@@ -22,6 +22,7 @@ var (
+ type neighborQueries interface {
+ 	FindExchangeNeighbors(context.Context, pgtype.UUID) ([]db.FindExchangeNeighborsRow, error)
+ 	HasUserBlockConflict(context.Context, db.HasUserBlockConflictParams) (bool, error)
++	ListExchangeSearchUserStats(context.Context, []pgtype.UUID) ([]db.ListExchangeSearchUserStatsRow, error)
+ }
+ 
+ type Repository struct {
+@@ -94,6 +95,34 @@ func (r *Repository) HasUserBlockConflict(
+ 	return conflict, nil
+ }
+ 
++func (r *Repository) GetSearchUserStats(
++	ctx context.Context,
++	userIDs []uuid.UUID,
++) (map[uuid.UUID]exchangemodel.SearchUserStats, error) {
++	queryIDs := make([]pgtype.UUID, len(userIDs))
++	for index, userID := range userIDs {
++		queryIDs[index] = pgUUID(userID)
++	}
++
++	rows, err := r.queries.ListExchangeSearchUserStats(ctx, queryIDs)
++	if err != nil {
++		return nil, fmt.Errorf("list exchange search user stats: %w", err)
++	}
++
++	stats := make(map[uuid.UUID]exchangemodel.SearchUserStats, len(rows))
++	for _, row := range rows {
++		userID := uuid.UUID(row.ID.Bytes)
++		stats[userID] = exchangemodel.SearchUserStats{
++			UserID:         userID,
++			DealsCompleted: row.DealsCompleted,
++			DealsBroken:    row.DealsBroken,
++			Rating:         row.Rating,
++		}
++	}
++
++	return stats, nil
++}
++
+ func (r *Repository) SaveExchange(
+ 	ctx context.Context,
+ 	exchange exchangemodel.Exchange,
+diff --git a/internal/exchange/repository/repository_test.go b/internal/exchange/repository/repository_test.go
+index 3b2097d..e113484 100644
+--- a/internal/exchange/repository/repository_test.go
++++ b/internal/exchange/repository/repository_test.go
+@@ -123,6 +123,44 @@ func TestHasUserBlockConflictError(t *testing.T) {
+ 	}
+ }
+ 
++func TestGetSearchUserStats(t *testing.T) {
++	t.Parallel()
++
++	firstID, secondID := uuid.New(), uuid.New()
++	queries := &fakeNeighborQueries{statsRows: []db.ListExchangeSearchUserStatsRow{
++		{ID: pgUUID(firstID), DealsCompleted: 12, DealsBroken: 1, Rating: 4.8},
++		{ID: pgUUID(secondID), DealsCompleted: 2, DealsBroken: 3, Rating: 3.0},
++	}}
++	repository := newRepository(queries, nil)
++
++	stats, err := repository.GetSearchUserStats(context.Background(), []uuid.UUID{firstID, secondID})
++	if err != nil {
++		t.Fatalf("GetSearchUserStats() error = %v", err)
++	}
++	if len(queries.statsUserIDs) != 2 || queries.statsUserIDs[0] != pgUUID(firstID) ||
++		queries.statsUserIDs[1] != pgUUID(secondID) {
++		t.Fatalf("query user IDs = %v", queries.statsUserIDs)
++	}
++	if stats[firstID].DealsCompleted != 12 || stats[firstID].DealsBroken != 1 || stats[firstID].Rating != 4.8 {
++		t.Fatalf("first user stats = %+v", stats[firstID])
++	}
++	if stats[secondID].DealsCompleted != 2 || stats[secondID].DealsBroken != 3 || stats[secondID].Rating != 3.0 {
++		t.Fatalf("second user stats = %+v", stats[secondID])
++	}
++}
++
++func TestGetSearchUserStatsError(t *testing.T) {
++	t.Parallel()
++
++	databaseError := errors.New("database unavailable")
++	repository := newRepository(&fakeNeighborQueries{statsErr: databaseError}, nil)
++
++	_, err := repository.GetSearchUserStats(context.Background(), []uuid.UUID{uuid.New()})
++	if !errors.Is(err, databaseError) {
++		t.Fatalf("GetSearchUserStats() error = %v, want wrapped %v", err, databaseError)
++	}
++}
++
+ func TestSaveExchange(t *testing.T) {
+ 	t.Parallel()
+ 
+@@ -354,6 +392,9 @@ type fakeNeighborQueries struct {
+ 	blockConflict       bool
+ 	blockConflictErr    error
+ 	blockConflictParams db.HasUserBlockConflictParams
++	statsRows           []db.ListExchangeSearchUserStatsRow
++	statsUserIDs        []pgtype.UUID
++	statsErr            error
+ }
+ 
+ type fakeExchangeWriteQueries struct {
+@@ -721,3 +762,11 @@ func (f *fakeNeighborQueries) HasUserBlockConflict(
+ 	f.blockConflictParams = params
+ 	return f.blockConflict, f.blockConflictErr
+ }
++
++func (f *fakeNeighborQueries) ListExchangeSearchUserStats(
++	_ context.Context,
++	userIDs []pgtype.UUID,
++) ([]db.ListExchangeSearchUserStatsRow, error) {
++	f.statsUserIDs = userIDs
++	return f.statsRows, f.statsErr
++}
+diff --git a/queries/exchange_search.sql b/queries/exchange_search.sql
+index 82edcdb..ec9d1e5 100644
+--- a/queries/exchange_search.sql
++++ b/queries/exchange_search.sql
+@@ -38,3 +38,15 @@ SELECT EXISTS (
+         AND block.blocker_id = ANY(sqlc.arg(path_user_ids)::uuid[])
+     )
+ );
++
++-- Статистика читается одним запросом для всех владельцев найденных циклов. Пользователь
++-- без рейтинга получает нейтральные 3.0, чтобы новый аккаунт не оказался автоматически
++-- хуже аккаунта с одной оценкой.
++-- name: ListExchangeSearchUserStats :many
++SELECT
++    id,
++    deals_completed,
++    deals_broken,
++    COALESCE(rating::double precision, 3.0)::double precision AS rating
++FROM users
++WHERE id = ANY(sqlc.arg(user_ids)::uuid[]);

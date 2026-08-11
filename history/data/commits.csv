@@ -1,0 +1,66 @@
+sequence,sha,date,author,email,subject,additions,deletions,files_changed,patch
+1,52ac9a493412fec337ff6b467c8611e99191500a,2026-08-04,Samir Shaidullin,srshaydullin@edu.hse.ru,feat: add user create read update API,915,1,14,patches/001-52ac9a493412.patch
+2,f911643b0033cd53139db7b2c4b0ca2564cd7206,2026-08-04,Samir Shaidullin,srshaydullin@edu.hse.ru,docs: add users CRU documentation,171,0,1,patches/002-f911643b0033.patch
+3,9a47434885e08f54a825ff231ed1c5b19d6eff02,2026-08-04,Samir Shaidullin,srshaydullin@edu.hse.ru,feat: add user authentication and authorization,1340,13,22,patches/003-9a47434885e0.patch
+4,711df3964007f1218fdcdf73d53061c07e39167d,2026-08-05,Samir Shaidullin,srshaydullin@edu.hse.ru,feat(exchange): add compatible item query,75,0,2,patches/004-711df3964007.patch
+5,163ae2c85b3c76ce47d4aaf10c0ab9781a164344,2026-08-05,Samir Shaidullin,srshaydullin@edu.hse.ru,feat(exchange): add neighbor repository,55,0,2,patches/005-163ae2c85b3c.patch
+6,0e69ce272778cabfc2ec3778e64ffc9e202ea95f,2026-08-05,Samir Shaidullin,srshaydullin@edu.hse.ru,test(exchange): cover neighbor repository,95,0,1,patches/006-0e69ce272778.patch
+7,2fa02306fd9df46fc93f86af3063a77e28bd1742,2026-08-05,Samir Shaidullin,srshaydullin@edu.hse.ru,feat(exchange): add DFS cycle search,364,0,2,patches/007-2fa02306fd9d.patch
+8,c31b17eadb1d5542daa2a743967ea91a4d896a0b,2026-08-05,Samir Shaidullin,srshaydullin@edu.hse.ru,feat(exchange): save exchanges transactionally,651,9,9,patches/008-c31b17eadb1d.patch
+9,657010ab9d6c030857a8d2ca2f0548d507e7d70a,2026-08-05,Samir Shaidullin,srshaydullin@edu.hse.ru,feat(exchange): orchestrate search and persistence,116,0,2,patches/009-657010ab9d6c.patch
+10,7b448c810880c801724b06ffb5123088d51a8039,2026-08-05,Samir Shaidullin,srshaydullin@edu.hse.ru,feat(exchange): add exchange read API,1770,10,15,patches/010-7b448c810880.patch
+11,902211217410ca2b46a2f9de95ec2149cf9ac889,2026-08-05,Samir Shaidullin,srshaydullin@edu.hse.ru,fix(db): migrate existing item photos safely,23,4,1,patches/011-902211217410.patch
+12,fef46fa423ec82a9019a851a9aa880f281765daf,2026-08-05,Samir Shaidullin,srshaydullin@edu.hse.ru,feat(items): trigger automatic exchange search,1053,218,15,patches/012-fef46fa423ec.patch
+13,023f8f0d25c58f2b5c48a34683622370bf2859c9,2026-08-05,Samir Shaidullin,srshaydullin@edu.hse.ru,docs: explain automatic exchange search,203,0,2,patches/013-023f8f0d25c5.patch
+14,65d707f3d5e333b5ee914bf3c564fb917a637d3d,2026-08-05,Samir Shaidullin,srshaydullin@edu.hse.ru,chore(swagger): revert generated files,101,641,3,patches/014-65d707f3d5e3.patch
+15,ef20f42d0d142b9f4e671c0fdd6d950ab1c74b04,2026-08-05,tresfour707,businessqq34@outlook.com,feat(exchange): add confirmation and decline flow,1184,5,12,patches/015-ef20f42d0d14.patch
+16,a83bf92514f989d7eb0896f48be03043d1fa92b1,2026-08-05,tresfour707,businessqq34@outlook.com,fix(exchange): cancel competing proposals after confirmation,196,34,7,patches/016-a83bf92514f9.patch
+17,c471390ae6b2d531257ce0a6404d992277cc6332,2026-08-06,tresfour707,businessqq34@outlook.com,feat(exchange): add participant completion flow,761,58,18,patches/017-c471390ae6b2.patch
+18,309ec3ba38274ed1b4c4db417dc42592108c9dd6,2026-08-06,tresfour707,businessqq34@outlook.com,feat(users): add user blocks and DFS filtering,1160,12,23,patches/018-309ec3ba3827.patch
+19,8d0e59255665369aeb09e6205052f24f6ae4776b,2026-08-06,tresfour707,businessqq34@outlook.com,feat(exchange): recover search after cancellation,659,31,13,patches/019-8d0e59255665.patch
+20,30f5f004d9301b10831494ad40acd9cb94b6e7ec,2026-08-06,tresfour707,businessqq34@outlook.com,feat(frontend): configure API proxy,62,76,3,patches/020-30f5f004d930.patch
+21,64dd491eb5d7651651e025bca2ff8eae29a9c431,2026-08-06,tresfour707,businessqq34@outlook.com,исправил надеюсь,12,11,4,patches/021-64dd491eb5d7.patch
+22,e09bd99a41470c265868ee2fb8c03ca56b5c7cd3,2026-08-06,tresfour707,businessqq34@outlook.com,feat(admin): add admin access control,413,24,20,patches/022-e09bd99a4147.patch
+23,7f94f0d938177cb31409e157ad531393fad1cedb,2026-08-07,tresfour707,businessqq34@outlook.com,пофиксил дубликаты в обменах,362,94,20,patches/023-7f94f0d93817.patch
+24,4df110fe17062053b9b8e358ee9a05e74cc50a2f,2026-08-07,tresfour707,businessqq34@outlook.com,feat(admin): add pickup points CRUD,2334,0,19,patches/024-4df110fe1706.patch
+25,a4f2e45d8679d3430b61cdff928f099bed8adfd2,2026-08-07,tresfour707,businessqq34@outlook.com,feat(admin): add dashboard statistics,341,0,7,patches/025-a4f2e45d8679.patch
+26,d1eb650f64446adf6ecf8607f96ec51cdb49f25e,2026-08-07,tresfour707,businessqq34@outlook.com,feat(admin): expose dashboard endpoint,608,0,9,patches/026-d1eb650f6444.patch
+27,60b6104dd8385836de8f14248c9826589721677b,2026-08-08,tresfour707,businessqq34@outlook.com,feat(admin): add user active exchanges view,1462,83,15,patches/027-60b6104dd838.patch
+28,b762148b0d6e8ea58a3882bfcfcc8a1322abd727,2026-08-08,tresfour707,businessqq34@outlook.com,feat(admin): add exchange cancellation,686,1,14,patches/028-b762148b0d6e.patch
+29,832fbe640a488be31a798170271ad786ddfb8cd2,2026-08-09,tresfour707,businessqq34@outlook.com,feat(admin): add report review API,984,1,8,patches/029-832fbe640a48.patch
+30,9d71ea0c48607a135e10573136fc8403f065aec0,2026-08-09,tresfour707,businessqq34@outlook.com,test(admin): cover report review API,480,1,3,patches/030-9d71ea0c4860.patch
+31,d6dcf5854f10ab6dc67b264b98af432794bd55db,2026-08-09,tresfour707,businessqq34@outlook.com,docs(admin): document report review API,998,54,4,patches/031-d6dcf5854f10.patch
+32,ae14f3fa020613266bf8394a9631e19c5966155b,2026-08-09,tresfour707,businessqq34@outlook.com,feat(admin): add report processing workflow,1625,104,17,patches/032-ae14f3fa0206.patch
+33,5e572022208ad94f1bd71c76cb91f76c3ff69f51,2026-08-09,tresfour707,businessqq34@outlook.com,feat(admin): add global user blocks and audit log,2460,78,49,patches/033-5e572022208a.patch
+34,28e93933d91ca7bd778573aa212c757e8d896cf5,2026-08-09,tresfour707,businessqq34@outlook.com,feat(admin): add exchange delivery completion,620,26,21,patches/034-28e93933d91c.patch
+35,ff1511af0cae8f83ebb23c3f167ba45fac69f7d4,2026-08-09,tresfour707,businessqq34@outlook.com,feat(admin): add exchange delivery queue,675,67,12,patches/035-ff1511af0cae.patch
+36,9a4f74d06e5529e2c896cbed958db81a7f486f44,2026-08-10,tresfour707,businessqq34@outlook.com,fix(exchange): prevent duplicate active compositions,387,134,26,patches/036-9a4f74d06e55.patch
+37,c94da4ec514a572150c3210fa46968a0b2b215bc,2026-08-10,tresfour707,businessqq34@outlook.com,feat(exchange): add multiple cycle search,470,102,11,patches/037-c94da4ec514a.patch
+38,ed6515ca2640329194fc382a91e6a7265ee6aa47,2026-08-10,tresfour707,businessqq34@outlook.com,feat(exchange): add async search queue,227,0,2,patches/038-ed6515ca2640.patch
+39,bd62e60ba4c85b01e79b2023079d0df618a78192,2026-08-10,tresfour707,businessqq34@outlook.com,feat(exchange): add async search worker,339,0,2,patches/039-bd62e60ba4c8.patch
+40,7be034c7bda7da644879f418b117922114f0f432,2026-08-10,tresfour707,businessqq34@outlook.com,feat(exchange): run automatic search asynchronously,363,78,9,patches/040-7be034c7bda7.patch
+41,ebbed1bfa716bde5b245d3259ccf21fdd4d2baf9,2026-08-10,tresfour707,businessqq34@outlook.com,test(exchange): cover asynchronous search flow,125,16,4,patches/041-ebbed1bfa716.patch
+42,05cafe8906d770e5f52a4cdef125bfe99515820d,2026-08-10,tresfour707,businessqq34@outlook.com,feat(exchange): load user stats for ranking,142,0,5,patches/042-05cafe8906d7.patch
+43,a26e89c9201e05baf571c8b376db03371b1e7259,2026-08-10,tresfour707,businessqq34@outlook.com,feat(exchange): rank exchange cycles,259,0,2,patches/043-a26e89c9201e.patch
+44,b1a0bb63097bbef3bfa7b16149eb2c72b375df65,2026-08-10,tresfour707,businessqq34@outlook.com,feat(exchange): persist best ranked cycles,180,29,2,patches/044-b1a0bb63097b.patch
+45,435d9b45aefe66807276bd576f430cd0c005c5dd,2026-08-10,tresfour707,businessqq34@outlook.com,test(exchange): verify ranked search integration,89,4,3,patches/045-435d9b45aefe.patch
+46,21bcfd9f9e4608cd876f92391d37305001b3f26a,2026-08-10,tresfour707,businessqq34@outlook.com,feat(items): add search visibility database contract,235,0,5,patches/046-21bcfd9f9e46.patch
+47,c3919bbcae19607449c6f55af4fc43ac888497ae,2026-08-10,tresfour707,businessqq34@outlook.com,feat(items): add atomic search visibility repository,447,6,4,patches/047-c3919bbcae19.patch
+48,df87b9569af0b27c2147864caea2e384fe82556e,2026-08-10,tresfour707,businessqq34@outlook.com,feat(items): manage item search visibility,207,16,2,patches/048-df87b9569af0.patch
+49,8c427950e66ea264f84ed76a21739fdc062a2274,2026-08-10,tresfour707,businessqq34@outlook.com,feat(items): expose search visibility API,539,3,6,patches/049-8c427950e66e.patch
+50,53bb434626f43da91a539a2173be575f99c20676,2026-08-10,tresfour707,businessqq34@outlook.com,test(items): cover item search visibility flow,227,2,5,patches/050-53bb434626f4.patch
+51,5524138134ae25f0f849ecad662f0115bf801e3b,2026-08-10,tresfour707,businessqq34@outlook.com,feat(exchanges): persist cancellation policy,352,33,18,patches/051-5524138134ae.patch
+52,1b107fbf83179d4483f98c40b6030ee516096a13,2026-08-10,tresfour707,businessqq34@outlook.com,feat(exchanges): expose cancellation reasons,117,0,10,patches/052-1b107fbf8317.patch
+53,be3aeac5943669990c1ab2e3090c7110eb13b71b,2026-08-10,tresfour707,businessqq34@outlook.com,test(exchanges): cover cancellation policy,162,28,11,patches/053-be3aeac59436.patch
+54,b9322ac8e009129d09807a609881d268996bd236,2026-08-10,tresfour707,businessqq34@outlook.com,feat(notifications): add notification storage,305,0,4,patches/054-b9322ac8e009.patch
+55,1c1bb14a1ffb0f6d2a24525a5047e66663431330,2026-08-10,tresfour707,businessqq34@outlook.com,feat(notifications): add notification API,841,0,8,patches/055-1c1bb14a1ffb.patch
+56,3bbd6b95ccb722e9e395655ae8470ce7f0897eba,2026-08-10,tresfour707,businessqq34@outlook.com,test(notifications): cover notification lifecycle,882,39,5,patches/056-3bbd6b95ccb7.patch
+57,ad000d74c9b54e76b358a5d07d17ac696ec2f7ac,2026-08-10,tresfour707,businessqq34@outlook.com,feat(frontend): add notifications page,636,0,6,patches/057-ad000d74c9b5.patch
+58,e7d94a75cb3b269ff5639e745a8ba77f80d17710,2026-08-10,tresfour707,businessqq34@outlook.com,feat(frontend): connect notification bell,167,120,2,patches/058-e7d94a75cb3b.patch
+59,bd06b94fdac4a61324ba94ff52586e66fb034a72,2026-08-10,tresfour707,businessqq34@outlook.com,feat(support): add support chat storage,1072,7,4,patches/059-bd06b94fdac4.patch
+60,1a9a024d88cc92e51fc98a4cb348e78a8486f1e6,2026-08-10,tresfour707,businessqq34@outlook.com,feat(support): add support chat API,3676,224,13,patches/060-1a9a024d88cc.patch
+61,9316a92edc96e5d7b7318e8ddecb5b003f467cc7,2026-08-10,tresfour707,businessqq34@outlook.com,feat(support): route support notifications,138,30,12,patches/061-9316a92edc96.patch
+62,0a0dd39b2f01e7690d8456d88b34ed769e677cff,2026-08-10,tresfour707,businessqq34@outlook.com,feat(support): add user support chat,449,0,6,patches/062-0a0dd39b2f01.patch
+63,e435f02e020a0e5f11f9c2abf66ca859436268c4,2026-08-10,tresfour707,businessqq34@outlook.com,feat(admin): add support chat workspace,237,5,3,patches/063-e435f02e020a.patch
+64,84e6d31d303154b04ed296b88573bd218268c29c,2026-08-10,tresfour707,businessqq34@outlook.com,docs: prepare project overview for semifinal,158,41,1,patches/064-84e6d31d3031.patch
+65,b6db9f19e63016256d9874f9432542689f154e0f,2026-08-10,tresfour707,businessqq34@outlook.com,docs: describe team responsibilities and contributions,265,0,2,patches/065-b6db9f19e630.patch

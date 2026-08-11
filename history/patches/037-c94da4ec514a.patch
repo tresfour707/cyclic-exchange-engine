@@ -1,0 +1,898 @@
+From c94da4ec514a572150c3210fa46968a0b2b215bc Mon Sep 17 00:00:00 2001
+From: tresfour707 <businessqq34@outlook.com>
+Date: Mon, 10 Aug 2026 01:20:20 +0300
+Subject: [PATCH] feat(exchange): add multiple cycle search
+
+
+diff --git a/docs/exchange-recovery.md b/docs/exchange-recovery.md
+index b836366..1ec18c9 100644
+--- a/docs/exchange-recovery.md
++++ b/docs/exchange-recovery.md
+@@ -26,17 +26,15 @@
+ 
+ ## Повторный поиск
+ 
+-После успешного коммита сервис последовательно пробует DFS от объявлений отменённого обмена
+-до первого успешно сохранённого нового варианта — независимо от того, был обмен подтверждён
+-или только предложен. У отказа от предложения
+-граф доступности не меняется, но у всех участников только что пропало единственное
+-предложение, а общей ленты в сервисе нет: без перепоиска они остались бы вообще без
+-вариантов.
++После успешного коммита сервис последовательно запускает DFS от объявлений отменённого
++обмена и сохраняет до 10 новых вариантов — независимо от того, был обмен подтверждён или
++только предложен. У отказа от предложения граф доступности не меняется, но перепоиск сразу
++дополняет список альтернатив после исчезновения одного варианта.
+ 
+ Саму только что отменённую комбинацию сервис в этом запуске пропускает — её канонический
+ `composition_key` возвращает `decline` из той же транзакции. Ключ не зависит от направления
+-обхода, поэтому тот же набор нельзя вернуть перестановкой участников. После первого
+-успешного сохранения recovery полностью завершается, а не продолжает поиск от следующей вещи.
++обхода, поэтому тот же набор нельзя вернуть перестановкой участников. Остальные составы
++DFS продолжает искать, пока не исчерпает граф или лимит текущего запуска.
+ 
+ Цепочка, которую закрыл не отказ участника, а чужое подтверждение (её вещь ушла в другой
+ обмен), при этом собирается заново: подпись занята только у открытых обменов, поэтому у
+@@ -45,6 +43,9 @@
+ 
+ Одинаковый набор не сохраняется несколько раз и при параллельных запусках: частичный
+ `UNIQUE`-индекс по `chains.composition_key` является последним арбитром в PostgreSQL.
++Перед сохранением каждого результата repository дополнительно блокирует объявления и
++проверяет их статус. Если параллельное подтверждение уже зарезервировало хотя бы одну вещь,
++устаревший вариант пропускается без частичной записи.
+ 
+ Повторный поиск — дополнительная операция. Если база уже сохранила отказ, а поиск нового
+ варианта завершился ошибкой, HTTP-запрос всё равно возвращает успех, а ошибка попадает в
+diff --git a/docs/exchange-search.md b/docs/exchange-search.md
+index 5c24103..22a8d47 100644
+--- a/docs/exchange-search.md
++++ b/docs/exchange-search.md
+@@ -12,8 +12,8 @@
+ 2. item service передаёт созданное объявление в exchange service;
+ 3. exchange service запускает поиск от этого объявления;
+ 4. repository по запросу находит подходящие соседние объявления;
+-5. DFS пытается построить замкнутый обмен от 2 до 5 участников;
+-6. найденный обмен целиком сохраняется одной транзакцией;
++5. DFS собирает до 10 разных замкнутых обменов от 2 до 5 участников;
++6. найденные варианты по очереди сохраняются отдельными транзакциями;
+ 7. пользователь получает созданное объявление независимо от того, найден обмен или нет.
+ 
+ Отсутствие обмена — нормальная ситуация. Например, первому объявлению ещё может не хватать
+@@ -68,7 +68,7 @@
+ - объявления, от которых владелец текущего уже отказался (`item_refusals`).
+ 
+ Результат сортируется по времени создания и UUID. Благодаря стабильной сортировке один и
+-тот же набор данных приводит к одному и тому же первому найденному обмену.
++тот же набор данных приводит к одинаковому порядку найденных вариантов.
+ 
+ SQL находится в `queries/exchange_search.sql`, а sqlc генерирует для него типобезопасный
+ Go-метод.
+@@ -97,8 +97,9 @@ DFS — поиск в глубину. Алгоритм берёт одного 
+ - пользователи с блокировкой в любом направлении не попадают в один обмен;
+ - ребро, от которого владелец отказался, в графе отсутствует;
+ - шестой участник не добавляется;
+-- возвращение в стартовое объявление завершает поиск;
+-- из нескольких вариантов сохраняется первый найденный обмен.
++- возвращение в стартовое объявление добавляет найденный цикл в результат;
++- после найденного цикла DFS откатывает путь и продолжает обход других веток;
++- один запуск возвращает не более 10 разных составов.
+ 
+ Во время обхода service хранит текущий путь и два набора посещённых значений: объявления и
+ владельцев. Поэтому повторения проверяются до углубления в следующую вершину.
+@@ -128,7 +129,10 @@ DFS возвращает последовательность объявлени
+ 3. транзакция подтверждается только после успешной записи каждого участника.
+ 
+ Если запись хотя бы одного участника завершилась ошибкой, PostgreSQL откатывает всю
+-транзакцию. Полупустого обмена в базе не остаётся.
++транзакцию. Полупустого обмена в базе не остаётся. Перед коммитом repository блокирует
++строки всех вещей и повторно проверяет, что они всё ещё `available`. Поэтому устаревший
++результат DFS не сохранится, если параллельно другую цепочку уже подтвердили и вещи стали
++`reserved`.
+ 
+ ### Как защищаемся от повторов
+ 
+@@ -147,6 +151,12 @@ DFS возвращает последовательность объявлени
+ Конфликт считается нормальным результатом поиска: service исключает этот состав и пробует
+ следующую альтернативу.
+ 
++Одно объявление может одновременно находиться в нескольких `proposed`-вариантах — это
++нужно, чтобы пользователь выбирал не единственный случайно найденный цикл. Когда все
++участники подтверждают один вариант, его вещи резервируются, а остальные активные
++предложения с этими вещами атомарно переходят в `cancelled`. Одна вещь не может оказаться
++сразу в двух подтверждённых обменах.
++
+ Закрытый обмен подпись не держит. Раньше держал, и это молча запрещало навсегда любую
+ комбинацию, которая хоть раз закрылась, — в том числе ту, которую никто не отклонял, а
+ вытеснило чужое подтверждение (issue #55). Инвариант звучит как «не может быть двух
+@@ -197,10 +207,9 @@ repository проверяет участие объявления в таком
+ Это не позволяет незаметно изменить уже предложенные участникам условия.
+ 
+ После отказа от ещё не подтверждённого `proposed`-обмена DFS тоже запускается, хотя граф
+-доступности не изменился: его объявления и до отказа оставались `available`. Причина не в
+-графе, а в продукте — у всех участников только что пропало единственное предложение, а общей
+-ленты в сервисе нет, и найти обмен самостоятельно они не могут. Переподставить отказанное
+-поиск при этом не может: отказ уже вырезал ребро.
++доступности не изменился: его объявления и до отказа оставались `available`. Это позволяет
++сразу дополнить список альтернатив после исчезновения одного варианта. Переподставить
++отказанное поиск при этом не может: отказ уже вырезал ребро.
+ 
+ ## Что происходит при ошибках
+ 
+@@ -225,8 +234,9 @@ Item service не знает реализацию DFS и не работает 
+ 
+ ### Exchange service
+ 
+-Содержит бизнес-логику: DFS, ограничение в 5 участников, проверку повторений, преобразование
+-цикла в участников и общий сценарий `FindAndSave`.
++Содержит бизнес-логику: DFS, ограничение в 5 участников и 10 результатов, проверку
++повторений, преобразование циклов в участников и сценарий `FindAndSaveAll`. Старый
++`FindAndSave` оставлен как совместимая обёртка для одного результата.
+ 
+ ### Exchange repository
+ 
+@@ -252,11 +262,13 @@ DFS и SQL.
+ 
+ ## Проверка
+ 
+-Модульные тесты проверяют циклы из 2, 3 и 5 участников, запрет шестого участника,
++Модульные тесты проверяют циклы из 2, 3 и 5 участников, несколько альтернатив, лимит в 10
++результатов, дедупликацию перестановок одного состава, запрет шестого участника,
+ backtracking, повтор объявления, повтор владельца, отсутствие цикла и ошибки repository.
+ 
+-Интеграционный тест создаёт пользователей и объявления через настоящий item service,
+-проверяет автоматическое сохранение обмена и читает результат через HTTP API.
++Интеграционные тесты создают пользователей и объявления в PostgreSQL, проверяют сохранение
++нескольких вариантов и подтверждают, что выбор одного отменяет конкурирующий вариант и
++резервирует только его вещи.
+ 
+ ```bash
+ go test ./...
+diff --git a/internal/exchange/handler/recovery_integration_test.go b/internal/exchange/handler/recovery_integration_test.go
+index beda155..fe0eb26 100644
+--- a/internal/exchange/handler/recovery_integration_test.go
++++ b/internal/exchange/handler/recovery_integration_test.go
+@@ -83,6 +83,61 @@ func TestExchangeCompositionUniquenessIntegration(t *testing.T) {
+ 	}
+ }
+ 
++func TestMultipleExchangeSearchIntegration(t *testing.T) {
++	databaseURL := os.Getenv("DATABASE_URL")
++	if databaseURL == "" {
++		t.Skip("DATABASE_URL is not set")
++	}
++
++	ctx := context.Background()
++	pool, err := pgxpool.New(ctx, databaseURL)
++	if err != nil {
++		t.Fatalf("open database: %v", err)
++	}
++	users, items := seedExchangeGraph(
++		t,
++		ctx,
++		pool,
++		"multiple-search",
++		[]string{"books", "hobby", "hobby"},
++		[]string{"hobby", "books", "books"},
++	)
++
++	repository := exchangerepository.New(pool)
++	service := exchangeservice.New(repository)
++	result, err := service.FindAndSaveAll(ctx, exchangemodel.Node{ItemID: items[0], OwnerID: users[0]})
++	if err != nil {
++		t.Fatalf("find and save all exchanges: %v", err)
++	}
++	if !result.Found || len(result.ExchangeIDs) != 2 {
++		t.Fatalf("search result = %+v, want two exchanges", result)
++	}
++
++	first := proposedExchangesWithItems(t, ctx, pool, items[0], items[1])
++	second := proposedExchangesWithItems(t, ctx, pool, items[0], items[2])
++	if len(first) != 1 || len(second) != 1 {
++		t.Fatalf("saved alternatives: first=%d second=%d, want one each", len(first), len(second))
++	}
++
++	for _, userID := range []uuid.UUID{users[0], users[1]} {
++		if err := service.ConfirmParticipation(ctx, first[0], userID); err != nil {
++			t.Fatalf("confirm selected exchange for user %s: %v", userID, err)
++		}
++	}
++	assertChainStatus(t, ctx, pool, first[0], "confirmed")
++	assertChainStatus(t, ctx, pool, second[0], "cancelled")
++
++	for index, wantStatus := range []string{"reserved", "reserved", "available"} {
++		var status string
++		if err := pool.QueryRow(ctx, "SELECT status FROM items WHERE id = $1", items[index]).Scan(&status); err != nil {
++			t.Fatalf("read item %d status: %v", index, err)
++		}
++		if status != wantStatus {
++			t.Fatalf("item %d status = %q, want %q", index, status, wantStatus)
++		}
++	}
++}
++
+ func TestExchangeRecoveryIntegration(t *testing.T) {
+ 	databaseURL := os.Getenv("DATABASE_URL")
+ 	if databaseURL == "" {
+diff --git a/internal/exchange/model/exchange.go b/internal/exchange/model/exchange.go
+index 1d9acd9..f2649d3 100644
+--- a/internal/exchange/model/exchange.go
++++ b/internal/exchange/model/exchange.go
+@@ -16,6 +16,11 @@ type SearchResult struct {
+ 	Found      bool
+ }
+ 
++type SearchResults struct {
++	ExchangeIDs []uuid.UUID
++	Found       bool
++}
++
+ type Participant struct {
+ 	UserID         uuid.UUID
+ 	GivesItemID    uuid.UUID
+diff --git a/internal/exchange/repository/repository.go b/internal/exchange/repository/repository.go
+index 1c21fbf..b4d65b2 100644
+--- a/internal/exchange/repository/repository.go
++++ b/internal/exchange/repository/repository.go
+@@ -14,7 +14,10 @@ import (
+ 	exchangemodel "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/model"
+ )
+ 
+-var ErrDuplicateExchange = errors.New("exchange cycle already exists")
++var (
++	ErrDuplicateExchange = errors.New("exchange cycle already exists")
++	ErrStaleSearchResult = errors.New("exchange items are no longer available")
++)
+ 
+ type neighborQueries interface {
+ 	FindExchangeNeighbors(context.Context, pgtype.UUID) ([]db.FindExchangeNeighborsRow, error)
+@@ -124,6 +127,19 @@ func (r *Repository) SaveExchange(
+ 			}
+ 		}
+ 
++		items, err := queries.LockExchangeItems(ctx, id)
++		if err != nil {
++			return fmt.Errorf("lock exchange items before save: %w", err)
++		}
++		if len(items) != len(exchange.Participants) {
++			return ErrStaleSearchResult
++		}
++		for _, item := range items {
++			if item.Status != db.ItemStatusAvailable {
++				return ErrStaleSearchResult
++			}
++		}
++
+ 		return nil
+ 	})
+ 	if err != nil {
+diff --git a/internal/exchange/repository/repository_test.go b/internal/exchange/repository/repository_test.go
+index 0965556..3b2097d 100644
+--- a/internal/exchange/repository/repository_test.go
++++ b/internal/exchange/repository/repository_test.go
+@@ -147,7 +147,13 @@ func TestSaveExchange(t *testing.T) {
+ 		},
+ 	}}
+ 
+-	queries := &fakeExchangeWriteQueries{exchangeID: pgUUID(exchangeID)}
++	queries := &fakeExchangeWriteQueries{
++		exchangeID: pgUUID(exchangeID),
++		items: []db.LockExchangeItemsRow{
++			{ID: pgUUID(firstItemID), OwnerID: pgUUID(firstUserID), Status: db.ItemStatusAvailable},
++			{ID: pgUUID(secondItemID), OwnerID: pgUUID(secondUserID), Status: db.ItemStatusAvailable},
++		},
++	}
+ 	transactions := &fakeTransactionManager{queries: queries}
+ 	repository := newRepository(&fakeNeighborQueries{}, transactions)
+ 
+@@ -257,6 +263,75 @@ func TestSaveExchangeParticipantErrorRollsBack(t *testing.T) {
+ 	}
+ }
+ 
++func TestSaveExchangeRejectsStaleItems(t *testing.T) {
++	t.Parallel()
++
++	itemID := uuid.New()
++	ownerID := uuid.New()
++	exchange := exchangemodel.Exchange{Participants: []exchangemodel.Participant{{
++		UserID:         ownerID,
++		GivesItemID:    itemID,
++		ReceivesItemID: itemID,
++	}}}
++
++	for _, test := range []struct {
++		name  string
++		items []db.LockExchangeItemsRow
++	}{
++		{name: "item disappeared"},
++		{
++			name: "item was reserved",
++			items: []db.LockExchangeItemsRow{{
++				ID:      pgUUID(itemID),
++				OwnerID: pgUUID(ownerID),
++				Status:  db.ItemStatusReserved,
++			}},
++		},
++	} {
++		test := test
++		t.Run(test.name, func(t *testing.T) {
++			t.Parallel()
++
++			queries := &fakeExchangeWriteQueries{exchangeID: pgUUID(uuid.New()), items: test.items}
++			transactions := &fakeTransactionManager{queries: queries}
++			repository := newRepository(&fakeNeighborQueries{}, transactions)
++
++			_, err := repository.SaveExchange(context.Background(), exchange)
++			if !errors.Is(err, ErrStaleSearchResult) {
++				t.Fatalf("SaveExchange() error = %v, want %v", err, ErrStaleSearchResult)
++			}
++			if transactions.committed {
++				t.Fatal("stale exchange transaction was committed")
++			}
++		})
++	}
++}
++
++func TestSaveExchangeItemLockErrorRollsBack(t *testing.T) {
++	t.Parallel()
++
++	databaseError := errors.New("lock items failed")
++	queries := &fakeExchangeWriteQueries{
++		exchangeID:   pgUUID(uuid.New()),
++		lockItemsErr: databaseError,
++	}
++	transactions := &fakeTransactionManager{queries: queries}
++	repository := newRepository(&fakeNeighborQueries{}, transactions)
++	exchange := exchangemodel.Exchange{Participants: []exchangemodel.Participant{{
++		UserID:         uuid.New(),
++		GivesItemID:    uuid.New(),
++		ReceivesItemID: uuid.New(),
++	}}}
++
++	_, err := repository.SaveExchange(context.Background(), exchange)
++	if !errors.Is(err, databaseError) {
++		t.Fatalf("SaveExchange() error = %v, want wrapped %v", err, databaseError)
++	}
++	if transactions.committed {
++		t.Fatal("failed item lock transaction was committed")
++	}
++}
++
+ func TestSaveExchangeTransactionError(t *testing.T) {
+ 	t.Parallel()
+ 
+diff --git a/internal/exchange/service/admin_test.go b/internal/exchange/service/admin_test.go
+index aca5086..12e5735 100644
+--- a/internal/exchange/service/admin_test.go
++++ b/internal/exchange/service/admin_test.go
+@@ -60,7 +60,7 @@ func TestCancelByAdminRecoversWithAlternativeCycle(t *testing.T) {
+ 	}
+ }
+ 
+-func TestRecoveryStopsAfterFirstSavedExchange(t *testing.T) {
++func TestRecoverySavesSeveralIndependentAlternatives(t *testing.T) {
+ 	t.Parallel()
+ 
+ 	first := makeNodes(3)
+@@ -82,8 +82,8 @@ func TestRecoveryStopsAfterFirstSavedExchange(t *testing.T) {
+ 	if err := New(repository).CancelByAdmin(context.Background(), uuid.New(), uuid.New()); err != nil {
+ 		t.Fatalf("CancelByAdmin() error = %v", err)
+ 	}
+-	if repository.saveCalls != 1 {
+-		t.Fatalf("SaveExchange() calls = %d, want recovery to stop after first success", repository.saveCalls)
++	if repository.saveCalls != 2 {
++		t.Fatalf("SaveExchange() calls = %d, want both independent alternatives", repository.saveCalls)
+ 	}
+ }
+ 
+diff --git a/internal/exchange/service/service.go b/internal/exchange/service/service.go
+index 667d292..6e9e501 100644
+--- a/internal/exchange/service/service.go
++++ b/internal/exchange/service/service.go
+@@ -16,7 +16,8 @@ import (
+ )
+ 
+ const (
+-	maxParticipants = 5
++	maxParticipants  = 5
++	maxSearchResults = 10
+ 	// Тред нужен, чтобы договориться о передаче вещей, а не для длинных писем.
+ 	maxMessageLength = 2000
+ )
+@@ -28,6 +29,7 @@ var (
+ 	ErrConflict           = exchangerepository.ErrConflict
+ 	ErrNotFound           = exchangerepository.ErrNotFound
+ 	ErrDuplicateExchange  = exchangerepository.ErrDuplicateExchange
++	ErrStaleSearchResult  = exchangerepository.ErrStaleSearchResult
+ 	ErrUnknownPickupPoint = exchangerepository.ErrUnknownPickupPoint
+ )
+ 
+@@ -66,22 +68,42 @@ func newWithDependencies(repository Repository, logger errorLogger) *Service {
+ 	return &Service{repository: repository, logger: logger}
+ }
+ 
+-// FindCycle ищет первый обмен, который начинается со start и возвращается в него.
+-// Отсутствие подходящего обмена — нормальный результат: в этом случае возвращается nil, nil.
++// FindCycle is the backwards-compatible single-result search. New automatic
++// search uses FindCycles and persists several alternatives.
+ func (s *Service) FindCycle(ctx context.Context, start exchangemodel.Node) ([]exchangemodel.Node, error) {
+-	return s.findCycle(ctx, start, nil)
++	cycles, err := s.findCycles(ctx, start, 1, nil)
++	if err != nil || len(cycles) == 0 {
++		return nil, err
++	}
++
++	return cycles[0], nil
+ }
+ 
+-func (s *Service) findCycle(
++// FindCycles enumerates up to limit unique cycles. Limit is deliberately
++// bounded: this path is still synchronous until the worker task is introduced.
++func (s *Service) FindCycles(
+ 	ctx context.Context,
+ 	start exchangemodel.Node,
++	limit int,
++) ([][]exchangemodel.Node, error) {
++	if limit < 1 || limit > maxSearchResults {
++		return nil, fmt.Errorf("%w: cycle limit must be between 1 and %d", ErrValidation, maxSearchResults)
++	}
++
++	return s.findCycles(ctx, start, limit, nil)
++}
++
++func (s *Service) findCycles(
++	ctx context.Context,
++	start exchangemodel.Node,
++	limit int,
+ 	excludedCompositions map[string]struct{},
+-) ([]exchangemodel.Node, error) {
++) ([][]exchangemodel.Node, error) {
+ 	path := []exchangemodel.Node{start}
+ 	visitedItems := map[uuid.UUID]struct{}{start.ItemID: {}}
+ 	visitedOwners := map[uuid.UUID]struct{}{start.OwnerID: {}}
+-
+-	var cycle []exchangemodel.Node
++	foundCompositions := make(map[string]struct{}, limit)
++	cycles := make([][]exchangemodel.Node, 0, limit)
+ 
+ 	var dfs func(exchangemodel.Node) (bool, error)
+ 	dfs = func(current exchangemodel.Node) (bool, error) {
+@@ -99,12 +121,19 @@ func (s *Service) findCycle(
+ 			if next.ItemID == start.ItemID {
+ 				if len(path) >= 2 {
+ 					candidate := append([]exchangemodel.Node(nil), path...)
+-					if _, excluded := excludedCompositions[compositionKey(candidate)]; excluded {
++					composition := compositionKey(candidate)
++					if _, excluded := excludedCompositions[composition]; excluded {
++						continue
++					}
++					if _, found := foundCompositions[composition]; found {
+ 						continue
+ 					}
+ 
+-					cycle = candidate
+-					return true, nil
++					foundCompositions[composition] = struct{}{}
++					cycles = append(cycles, candidate)
++					if len(cycles) == limit {
++						return true, nil
++					}
+ 				}
+ 
+ 				continue
+@@ -139,7 +168,7 @@ func (s *Service) findCycle(
+ 			visitedOwners[next.OwnerID] = struct{}{}
+ 			path = append(path, next)
+ 
+-			found, err := dfs(next)
++			stop, err := dfs(next)
+ 
+ 			path = path[:len(path)-1]
+ 			delete(visitedItems, next.ItemID)
+@@ -149,7 +178,7 @@ func (s *Service) findCycle(
+ 				return false, err
+ 			}
+ 
+-			if found {
++			if stop {
+ 				return true, nil
+ 			}
+ 		}
+@@ -157,16 +186,12 @@ func (s *Service) findCycle(
+ 		return false, nil
+ 	}
+ 
+-	found, err := dfs(start)
++	_, err := dfs(start)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 
+-	if !found {
+-		return nil, nil
+-	}
+-
+-	return cycle, nil
++	return cycles, nil
+ }
+ 
+ // SaveCycle переводит найденный путь в участников обмена и сохраняет их одной транзакцией.
+@@ -194,39 +219,83 @@ func (s *Service) SaveCycle(ctx context.Context, cycle []exchangemodel.Node) (uu
+ 	return id, nil
+ }
+ 
+-// FindAndSave запускает полный сценарий: ищет обмен от нового объявления и,
+-// если находит, сохраняет его. Отсутствие обмена не считается ошибкой.
++// FindAndSave keeps the old single-result contract for existing callers.
+ func (s *Service) FindAndSave(
+ 	ctx context.Context,
+ 	start exchangemodel.Node,
+ ) (exchangemodel.SearchResult, error) {
+-	excludedCompositions := make(map[string]struct{})
++	results, err := s.findAndSave(ctx, []exchangemodel.Node{start}, 1, nil)
++	if err != nil {
++		return exchangemodel.SearchResult{}, err
++	}
++	if len(results) == 0 {
++		return exchangemodel.SearchResult{}, nil
++	}
+ 
+-	for {
+-		cycle, err := s.findCycle(ctx, start, excludedCompositions)
+-		if err != nil {
+-			return exchangemodel.SearchResult{}, fmt.Errorf("search exchange: %w", err)
+-		}
+-		if cycle == nil {
+-			return exchangemodel.SearchResult{}, nil
+-		}
++	return exchangemodel.SearchResult{ExchangeID: results[0], Found: true}, nil
++}
+ 
+-		exchangeID, err := s.SaveCycle(ctx, cycle)
+-		if errors.Is(err, ErrDuplicateExchange) {
+-			// Этот набор вещей уже мог существовать до запуска поиска или быть сохранён
+-			// параллельным DFS. Исключаем состав и ищем следующую альтернативу.
+-			excludedCompositions[compositionKey(cycle)] = struct{}{}
+-			continue
+-		}
+-		if err != nil {
+-			return exchangemodel.SearchResult{}, fmt.Errorf("persist found exchange: %w", err)
+-		}
++// FindAndSaveAll is the automatic search entry point. It saves several
++// alternatives but never more than maxSearchResults per trigger.
++func (s *Service) FindAndSaveAll(
++	ctx context.Context,
++	start exchangemodel.Node,
++) (exchangemodel.SearchResults, error) {
++	ids, err := s.findAndSave(ctx, []exchangemodel.Node{start}, maxSearchResults, nil)
++	if err != nil {
++		return exchangemodel.SearchResults{ExchangeIDs: ids, Found: len(ids) > 0}, err
++	}
+ 
+-		return exchangemodel.SearchResult{
+-			ExchangeID: exchangeID,
+-			Found:      true,
+-		}, nil
++	return exchangemodel.SearchResults{ExchangeIDs: ids, Found: len(ids) > 0}, nil
++}
++
++func (s *Service) findAndSave(
++	ctx context.Context,
++	starts []exchangemodel.Node,
++	limit int,
++	excludedCompositions map[string]struct{},
++) ([]uuid.UUID, error) {
++	if excludedCompositions == nil {
++		excludedCompositions = make(map[string]struct{})
++	}
++	exchangeIDs := make([]uuid.UUID, 0, limit)
++
++	for _, start := range starts {
++		for len(exchangeIDs) < limit {
++			cycles, err := s.findCycles(
++				ctx,
++				start,
++				limit-len(exchangeIDs),
++				excludedCompositions,
++			)
++			if err != nil {
++				return exchangeIDs, fmt.Errorf("search exchanges: %w", err)
++			}
++			if len(cycles) == 0 {
++				break
++			}
++
++			for _, cycle := range cycles {
++				composition := compositionKey(cycle)
++				excludedCompositions[composition] = struct{}{}
++
++				exchangeID, err := s.SaveCycle(ctx, cycle)
++				if errors.Is(err, ErrDuplicateExchange) || errors.Is(err, ErrStaleSearchResult) {
++					continue
++				}
++				if err != nil {
++					return exchangeIDs, fmt.Errorf("persist found exchange: %w", err)
++				}
++
++				exchangeIDs = append(exchangeIDs, exchangeID)
++				if len(exchangeIDs) == limit {
++					return exchangeIDs, nil
++				}
++			}
++		}
+ 	}
++
++	return exchangeIDs, nil
+ }
+ 
+ func (s *Service) ListForUser(ctx context.Context, userID uuid.UUID) ([]exchangemodel.Details, error) {
+@@ -329,31 +398,8 @@ func (s *Service) recoverExchanges(
+ 	// Поэтому отменённый состав нельзя тут же пересобрать другой перестановкой.
+ 	excludedCompositions := map[string]struct{}{cancelledComposition: {}}
+ 
+-	for _, start := range nodes {
+-		for {
+-			cycle, err := s.findCycle(ctx, start, excludedCompositions)
+-			if err != nil {
+-				s.logger.Printf("recover exchange search for item %s: %v", start.ItemID, err)
+-				break
+-			}
+-			if cycle == nil {
+-				break
+-			}
+-
+-			composition := compositionKey(cycle)
+-			if _, err := s.SaveCycle(ctx, cycle); errors.Is(err, ErrDuplicateExchange) {
+-				excludedCompositions[composition] = struct{}{}
+-				continue
+-			} else if err != nil {
+-				s.logger.Printf("save recovered exchange for item %s: %v", start.ItemID, err)
+-				break
+-			}
+-
+-			// Один и тот же набор можно обойти с каждого объявления. Канонический
+-			// ключ состава не даёт сохранить его несколько раз за один recovery.
+-			excludedCompositions[composition] = struct{}{}
+-			return
+-		}
++	if _, err := s.findAndSave(ctx, nodes, maxSearchResults, excludedCompositions); err != nil {
++		s.logger.Printf("recover exchanges after cancellation: %v", err)
+ 	}
+ }
+ 
+diff --git a/internal/exchange/service/service_test.go b/internal/exchange/service/service_test.go
+index 2d0da7f..ed4ed29 100644
+--- a/internal/exchange/service/service_test.go
++++ b/internal/exchange/service/service_test.go
+@@ -93,6 +93,90 @@ func TestFindCycleReturnsFirstCycle(t *testing.T) {
+ 	assertCycle(t, cycle, []exchangemodel.Node{start, first})
+ }
+ 
++func TestFindCyclesReturnsSeveralAlternatives(t *testing.T) {
++	t.Parallel()
++
++	start := testNode(1)
++	alternatives := []exchangemodel.Node{testNode(2), testNode(3), testNode(4)}
++	neighbors := map[uuid.UUID][]exchangemodel.Node{start.ItemID: alternatives}
++	for _, alternative := range alternatives {
++		neighbors[alternative.ItemID] = []exchangemodel.Node{start}
++	}
++
++	cycles, err := New(&fakeRepository{neighbors: neighbors}).FindCycles(
++		context.Background(),
++		start,
++		maxSearchResults,
++	)
++	if err != nil {
++		t.Fatalf("FindCycles() error = %v", err)
++	}
++	if len(cycles) != len(alternatives) {
++		t.Fatalf("FindCycles() count = %d, want %d", len(cycles), len(alternatives))
++	}
++	for index, cycle := range cycles {
++		assertCycle(t, cycle, []exchangemodel.Node{start, alternatives[index]})
++	}
++}
++
++func TestFindCyclesDeduplicatesDifferentDirectionsOfSameComposition(t *testing.T) {
++	t.Parallel()
++
++	start := testNode(1)
++	second := testNode(2)
++	third := testNode(3)
++	repository := &fakeRepository{neighbors: map[uuid.UUID][]exchangemodel.Node{
++		start.ItemID:  {second, third},
++		second.ItemID: {third, start},
++		third.ItemID:  {start, second},
++	}}
++
++	cycles, err := New(repository).FindCycles(context.Background(), start, maxSearchResults)
++	if err != nil {
++		t.Fatalf("FindCycles() error = %v", err)
++	}
++	wantComposition := compositionKey([]exchangemodel.Node{start, second, third})
++	matches := 0
++	for _, cycle := range cycles {
++		if compositionKey(cycle) == wantComposition {
++			matches++
++		}
++	}
++	if matches != 1 {
++		t.Fatalf("same three-item composition returned %d times, want 1", matches)
++	}
++}
++
++func TestFindCyclesHonorsLimit(t *testing.T) {
++	t.Parallel()
++
++	start := testNode(1)
++	alternatives := []exchangemodel.Node{testNode(2), testNode(3), testNode(4)}
++	neighbors := map[uuid.UUID][]exchangemodel.Node{start.ItemID: alternatives}
++	for _, alternative := range alternatives {
++		neighbors[alternative.ItemID] = []exchangemodel.Node{start}
++	}
++
++	cycles, err := New(&fakeRepository{neighbors: neighbors}).FindCycles(context.Background(), start, 2)
++	if err != nil {
++		t.Fatalf("FindCycles() error = %v", err)
++	}
++	if len(cycles) != 2 {
++		t.Fatalf("FindCycles() count = %d, want 2", len(cycles))
++	}
++}
++
++func TestFindCyclesRejectsInvalidLimit(t *testing.T) {
++	t.Parallel()
++
++	service := New(&fakeRepository{})
++	for _, limit := range []int{0, maxSearchResults + 1} {
++		if _, err := service.FindCycles(context.Background(), testNode(1), limit); !errors.Is(err, ErrValidation) {
++			t.Fatalf("FindCycles(limit=%d) error = %v, want %v", limit, err, ErrValidation)
++		}
++	}
++}
++
+ func TestFindCycleSkipsBlockedUserAndUsesAnotherBranch(t *testing.T) {
+ 	t.Parallel()
+ 
+@@ -485,6 +569,78 @@ func TestFindAndSaveSkipsDuplicateAndSavesAlternative(t *testing.T) {
+ 	}
+ }
+ 
++func TestFindAndSaveAllSavesSeveralAlternatives(t *testing.T) {
++	t.Parallel()
++
++	start := testNode(1)
++	alternatives := []exchangemodel.Node{testNode(2), testNode(3), testNode(4)}
++	neighbors := map[uuid.UUID][]exchangemodel.Node{start.ItemID: alternatives}
++	for _, alternative := range alternatives {
++		neighbors[alternative.ItemID] = []exchangemodel.Node{start}
++	}
++	repository := &fakeRepository{neighbors: neighbors, savedExchangeID: uuid.New()}
++
++	result, err := New(repository).FindAndSaveAll(context.Background(), start)
++	if err != nil {
++		t.Fatalf("FindAndSaveAll() error = %v", err)
++	}
++	if !result.Found || len(result.ExchangeIDs) != len(alternatives) {
++		t.Fatalf("FindAndSaveAll() = %+v, want %d results", result, len(alternatives))
++	}
++	if len(repository.savedExchanges) != len(alternatives) {
++		t.Fatalf("saved exchanges = %d, want %d", len(repository.savedExchanges), len(alternatives))
++	}
++}
++
++func TestFindAndSaveAllSkipsDuplicateAndStaleCandidates(t *testing.T) {
++	t.Parallel()
++
++	start := testNode(1)
++	alternatives := []exchangemodel.Node{testNode(2), testNode(3), testNode(4)}
++	neighbors := map[uuid.UUID][]exchangemodel.Node{start.ItemID: alternatives}
++	for _, alternative := range alternatives {
++		neighbors[alternative.ItemID] = []exchangemodel.Node{start}
++	}
++	repository := &fakeRepository{
++		neighbors:       neighbors,
++		savedExchangeID: uuid.New(),
++		saveErrors:      []error{ErrDuplicateExchange, ErrStaleSearchResult, nil},
++	}
++
++	result, err := New(repository).FindAndSaveAll(context.Background(), start)
++	if err != nil {
++		t.Fatalf("FindAndSaveAll() error = %v", err)
++	}
++	if !result.Found || len(result.ExchangeIDs) != 1 {
++		t.Fatalf("FindAndSaveAll() = %+v, want one saved alternative", result)
++	}
++	if repository.saveCalls != 3 {
++		t.Fatalf("SaveExchange() calls = %d, want 3", repository.saveCalls)
++	}
++}
++
++func TestFindAndSaveAllStopsAtMaximumResults(t *testing.T) {
++	t.Parallel()
++
++	start := testNode(1)
++	alternatives := make([]exchangemodel.Node, maxSearchResults+2)
++	neighbors := make(map[uuid.UUID][]exchangemodel.Node, len(alternatives)+1)
++	for index := range alternatives {
++		alternatives[index] = testNode(byte(index + 2))
++		neighbors[alternatives[index].ItemID] = []exchangemodel.Node{start}
++	}
++	neighbors[start.ItemID] = alternatives
++	repository := &fakeRepository{neighbors: neighbors, savedExchangeID: uuid.New()}
++
++	result, err := New(repository).FindAndSaveAll(context.Background(), start)
++	if err != nil {
++		t.Fatalf("FindAndSaveAll() error = %v", err)
++	}
++	if len(result.ExchangeIDs) != maxSearchResults || repository.saveCalls != maxSearchResults {
++		t.Fatalf("results=%d saves=%d, want %d", len(result.ExchangeIDs), repository.saveCalls, maxSearchResults)
++	}
++}
++
+ func TestListForUser(t *testing.T) {
+ 	t.Parallel()
+ 
+@@ -1009,6 +1165,7 @@ type fakeRepository struct {
+ 	errors              map[uuid.UUID]error
+ 	calls               int
+ 	savedExchange       exchangemodel.Exchange
++	savedExchanges      []exchangemodel.Exchange
+ 	savedExchangeID     uuid.UUID
+ 	saveErr             error
+ 	saveErrors          []error
+@@ -1132,6 +1289,7 @@ func (f *fakeRepository) SaveExchange(
+ ) (uuid.UUID, error) {
+ 	f.saveCalls++
+ 	f.savedExchange = exchange
++	f.savedExchanges = append(f.savedExchanges, exchange)
+ 	if len(f.saveErrors) >= f.saveCalls {
+ 		return f.savedExchangeID, f.saveErrors[f.saveCalls-1]
+ 	}
+diff --git a/internal/item/service/service.go b/internal/item/service/service.go
+index 5b09f0f..9251d37 100644
+--- a/internal/item/service/service.go
++++ b/internal/item/service/service.go
+@@ -48,7 +48,7 @@ type Repository interface {
+ }
+ 
+ type ExchangeFinder interface {
+-	FindAndSave(context.Context, exchangemodel.Node) (exchangemodel.SearchResult, error)
++	FindAndSaveAll(context.Context, exchangemodel.Node) (exchangemodel.SearchResults, error)
+ 	RecordItemPickup(context.Context, uuid.UUID, uuid.UUID, uuid.UUID) error
+ }
+ 
+@@ -312,7 +312,7 @@ func (s *Service) findExchange(ctx context.Context, item itemmodel.Item) {
+ 		return
+ 	}
+ 
+-	_, err := s.exchanges.FindAndSave(ctx, exchangemodel.Node{
++	_, err := s.exchanges.FindAndSaveAll(ctx, exchangemodel.Node{
+ 		ItemID:  item.ID,
+ 		OwnerID: item.OwnerID,
+ 	})
+diff --git a/internal/item/service/service_test.go b/internal/item/service/service_test.go
+index 0e8fdea..9041ebd 100644
+--- a/internal/item/service/service_test.go
++++ b/internal/item/service/service_test.go
+@@ -545,7 +545,7 @@ func TestCompatibilityUpdateCheckError(t *testing.T) {
+ }
+ 
+ type fakeExchangeFinder struct {
+-	result exchangemodel.SearchResult
++	result exchangemodel.SearchResults
+ 	err    error
+ 	node   exchangemodel.Node
+ 	calls  int
+@@ -569,10 +569,10 @@ func (f *fakeExchangeFinder) RecordItemPickup(
+ 	return f.pickupErr
+ }
+ 
+-func (f *fakeExchangeFinder) FindAndSave(
++func (f *fakeExchangeFinder) FindAndSaveAll(
+ 	_ context.Context,
+ 	node exchangemodel.Node,
+-) (exchangemodel.SearchResult, error) {
++) (exchangemodel.SearchResults, error) {
+ 	f.calls++
+ 	f.node = node
+ 	return f.result, f.err

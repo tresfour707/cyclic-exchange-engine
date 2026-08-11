@@ -1,0 +1,2285 @@
+From ae14f3fa020613266bf8394a9631e19c5966155b Mon Sep 17 00:00:00 2001
+From: tresfour707 <businessqq34@outlook.com>
+Date: Sun, 9 Aug 2026 17:14:11 +0300
+Subject: [PATCH] feat(admin): add report processing workflow
+
+
+diff --git a/docs/reports.md b/docs/reports.md
+index b9d34df..90db035 100644
+--- a/docs/reports.md
++++ b/docs/reports.md
+@@ -19,6 +19,9 @@
+ | `GET /admin/reports` | Очередь жалоб с фильтрами и пагинацией | `200 OK`, жалобы и `pagination` |
+ | `GET /admin/reports/{id}` | Карточка одной жалобы | `200 OK` и детали жалобы |
+ | `GET /admin/reports/{id}/messages` | Полный тред обмена по жалобе | `200 OK` и сообщения |
++| `POST /admin/reports/{id}/assign` | Взять открытую жалобу в работу | `200 OK` и обновлённая жалоба |
++| `POST /admin/reports/{id}/resolve` | Подтвердить жалобу | `200 OK` и жалоба со статусом `resolved` |
++| `POST /admin/reports/{id}/reject` | Отклонить жалобу | `200 OK` и жалоба со статусом `rejected` |
+ 
+ Запрос:
+ 
+@@ -122,40 +125,64 @@ GET /admin/reports?status=open&reason=abuse&assignee_id=<uuid>&limit=20&offset=0
+ Карточка открывается по `GET /admin/reports/{id}`. Переписка читается только через
+ `GET /admin/reports/{id}/messages`: service сначала находит жалобу, берёт связанный с ней
+ `exchange_id` и затем возвращает весь тред. Передать произвольный id обмена в этот маршрут
+-нельзя. Доступ read-only — отправлять сообщения от имени администратора эти ручки не умеют.
++нельзя. Доступ к чату read-only — отправлять сообщения от имени администратора эти ручки
++не умеют.
+ 
+ Колонки жизненного цикла в таблице:
+ 
+ - `status` — `open`, `resolved` или `rejected`. Новая жалоба всегда `open`;
+-- `assignee_id` — кто разбирает, `NULL` пока никто не взял.
++- `assignee_id` — кто разбирает, `NULL` пока никто не взял;
++- `assigned_at` — когда администратор взял жалобу;
++- `closed_at` — когда принято решение, `NULL` у открытой жалобы;
++- `resolution_comment` — обязательный комментарий администратора при решении.
+ 
+-Эндпоинта, который их пишет, пока не существует, поэтому все новые жалобы лежат в `open`
+-без разбирающего. Разделение `resolved` и `rejected` заведено сразу: булев флаг
+-«закрыта» не отличил бы подтверждённое нарушение от необоснованной жалобы, а именно это
+-различие и составляет статистику. Частичный индекс `reports_open_idx` уже готов отдавать
+-очередь открытых жалоб от старых к новым.
++Администратор сначала вызывает `POST /admin/reports/{id}/assign`. Назначение выполняется
++одним условным `UPDATE`: если два администратора нажали одновременно, строку изменит только
++один, второй получит `409 Conflict`. Повторное назначение той же жалобы тем же админом
++идемпотентно и возвращает актуальную карточку.
+ 
+-Связи между `status` и `assignee_id` база не требует: закрыть жалобу можно и без
+-назначения, например массово из скрипта.
++После проверки администратор отправляет один из запросов:
++
++```text
++POST /admin/reports/{id}/resolve
++POST /admin/reports/{id}/reject
++```
++
++с телом:
++
++```json
++{
++  "comment": "нарушение подтверждено"
++}
++```
++
++Решение может принять только назначенный администратор. Статус, комментарий и время
++закрытия меняются атомарно. Неназначенная, назначенная другому администратору или уже
++закрытая жалоба возвращает `409`; повторно обработать закрытую жалобу нельзя.
++
++Разделение `resolved` и `rejected` нужно, чтобы отличать подтверждённое нарушение от
++необоснованной жалобы. Ограничение базы дополнительно гарантирует: у `open` нет времени
++закрытия, а у `resolved` и `rejected` оно обязательно есть.
+ 
+ ## Границы MVP
+ 
+-Не реализованы: назначение жалобы администратору, принятие решения по жалобе, жалобы на
+-объявления и пользователей целиком, уведомление о результате разбора, автоматические
+-последствия (блокировка, скрытие сообщения, пометка цепочки спорной). Жалоба на статус
+-обмена не смотрит — пожаловаться можно и в закрытом треде, потому что разбираться в
+-сорванной сделке нужно чаще, чем в живой.
++Не реализованы: жалобы на объявления и пользователей целиком, уведомление пользователя о
++результате разбора и автоматические последствия (блокировка, скрытие сообщения, пометка
++цепочки спорной). Решение администратора пока только завершает жизненный цикл жалобы.
++Жалоба на статус обмена не смотрит — пожаловаться можно и в закрытом треде, потому что
++разбираться в сорванной сделке нужно чаще, чем в живой.
+ 
+ ## Основные файлы
+ 
+ | Файл | Назначение |
+ |---|---|
+ | `migrations/00012_reports.sql` | таблица, причины, статусы и индексы |
++| `migrations/00015_report_processing.sql` | время назначения и решения, комментарий модератора |
+ | `queries/reports.sql` | создание жалобы, очередь, фильтры и карточка |
+ | `internal/report/service/service.go` | причины, комментарий и четыре запрета |
+ | `internal/report/service/admin.go` | админская очередь, карточка и безопасное чтение треда |
+ | `internal/report/handler/handler.go` | пользовательский маршрут и коды ответа |
+-| `internal/report/handler/admin.go` | read-only маршруты администратора |
++| `internal/report/handler/admin.go` | чтение, назначение и решение администратора |
+ 
+ ## Проверка
+ 
+diff --git a/docs/swagger/docs.go b/docs/swagger/docs.go
+index 3801ae1..f978ece 100644
+--- a/docs/swagger/docs.go
++++ b/docs/swagger/docs.go
+@@ -589,6 +589,76 @@ const docTemplate = `{
+                 }
+             }
+         },
++        "/admin/reports/{id}/assign": {
++            "post": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Атомарно назначает открытую жалобу текущему администратору.\nЕсли её уже взял другой администратор или она закрыта, возвращает конфликт.",
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin-reports"
++                ],
++                "summary": "Взять жалобу в работу",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID жалобы",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "OK",
++                        "schema": {
++                            "$ref": "#/definitions/dto.AdminReportResponse"
++                        }
++                    },
++                    "400": {
++                        "description": "Некорректный UUID",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "401": {
++                        "description": "Пользователь не авторизован",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "403": {
++                        "description": "Пользователь не администратор",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "404": {
++                        "description": "Жалоба не найдена",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "409": {
++                        "description": "Жалоба уже назначена или закрыта",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    }
++                }
++            }
++        },
+         "/admin/reports/{id}/messages": {
+             "get": {
+                 "security": [
+@@ -653,6 +723,170 @@ const docTemplate = `{
+                 }
+             }
+         },
++        "/admin/reports/{id}/reject": {
++            "post": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Закрывает назначенную текущему администратору жалобу со статусом rejected.",
++                "consumes": [
++                    "application/json"
++                ],
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin-reports"
++                ],
++                "summary": "Отклонить жалобу",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID жалобы",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    },
++                    {
++                        "description": "Комментарий к решению",
++                        "name": "request",
++                        "in": "body",
++                        "required": true,
++                        "schema": {
++                            "$ref": "#/definitions/dto.AdminDecisionRequest"
++                        }
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "OK",
++                        "schema": {
++                            "$ref": "#/definitions/dto.AdminReportResponse"
++                        }
++                    },
++                    "400": {
++                        "description": "Некорректный запрос",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "401": {
++                        "description": "Пользователь не авторизован",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "403": {
++                        "description": "Пользователь не администратор",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "404": {
++                        "description": "Жалоба не найдена",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "409": {
++                        "description": "Жалоба не назначена этому админу или уже закрыта",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    }
++                }
++            }
++        },
++        "/admin/reports/{id}/resolve": {
++            "post": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Закрывает назначенную текущему администратору жалобу со статусом resolved.",
++                "consumes": [
++                    "application/json"
++                ],
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin-reports"
++                ],
++                "summary": "Подтвердить жалобу",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID жалобы",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    },
++                    {
++                        "description": "Комментарий к решению",
++                        "name": "request",
++                        "in": "body",
++                        "required": true,
++                        "schema": {
++                            "$ref": "#/definitions/dto.AdminDecisionRequest"
++                        }
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "OK",
++                        "schema": {
++                            "$ref": "#/definitions/dto.AdminReportResponse"
++                        }
++                    },
++                    "400": {
++                        "description": "Некорректный запрос",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "401": {
++                        "description": "Пользователь не авторизован",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "403": {
++                        "description": "Пользователь не администратор",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "404": {
++                        "description": "Жалоба не найдена",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "409": {
++                        "description": "Жалоба не назначена этому админу или уже закрыта",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    }
++                }
++            }
++        },
+         "/admin/users/{user_id}/exchanges": {
+             "get": {
+                 "security": [
+@@ -2335,6 +2569,15 @@ const docTemplate = `{
+         }
+     },
+     "definitions": {
++        "dto.AdminDecisionRequest": {
++            "type": "object",
++            "properties": {
++                "comment": {
++                    "type": "string",
++                    "example": "Нарушение подтверждено"
++                }
++            }
++        },
+         "dto.AdminExchangeResponse": {
+             "type": "object",
+             "properties": {
+@@ -2394,6 +2637,10 @@ const docTemplate = `{
+         "dto.AdminReportResponse": {
+             "type": "object",
+             "properties": {
++                "assigned_at": {
++                    "type": "string",
++                    "x-nullable": true
++                },
+                 "assignee": {
+                     "allOf": [
+                         {
+@@ -2402,6 +2649,10 @@ const docTemplate = `{
+                     ],
+                     "x-nullable": true
+                 },
++                "closed_at": {
++                    "type": "string",
++                    "x-nullable": true
++                },
+                 "comment": {
+                     "type": "string"
+                 },
+@@ -2426,6 +2677,9 @@ const docTemplate = `{
+                 "reporter": {
+                     "$ref": "#/definitions/dto.AdminUserResponse"
+                 },
++                "resolution_comment": {
++                    "type": "string"
++                },
+                 "status": {
+                     "type": "string"
+                 }
+diff --git a/docs/swagger/swagger.json b/docs/swagger/swagger.json
+index 3294f62..dd815be 100644
+--- a/docs/swagger/swagger.json
++++ b/docs/swagger/swagger.json
+@@ -582,6 +582,76 @@
+                 }
+             }
+         },
++        "/admin/reports/{id}/assign": {
++            "post": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Атомарно назначает открытую жалобу текущему администратору.\nЕсли её уже взял другой администратор или она закрыта, возвращает конфликт.",
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin-reports"
++                ],
++                "summary": "Взять жалобу в работу",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID жалобы",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "OK",
++                        "schema": {
++                            "$ref": "#/definitions/dto.AdminReportResponse"
++                        }
++                    },
++                    "400": {
++                        "description": "Некорректный UUID",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "401": {
++                        "description": "Пользователь не авторизован",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "403": {
++                        "description": "Пользователь не администратор",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "404": {
++                        "description": "Жалоба не найдена",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "409": {
++                        "description": "Жалоба уже назначена или закрыта",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    }
++                }
++            }
++        },
+         "/admin/reports/{id}/messages": {
+             "get": {
+                 "security": [
+@@ -646,6 +716,170 @@
+                 }
+             }
+         },
++        "/admin/reports/{id}/reject": {
++            "post": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Закрывает назначенную текущему администратору жалобу со статусом rejected.",
++                "consumes": [
++                    "application/json"
++                ],
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin-reports"
++                ],
++                "summary": "Отклонить жалобу",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID жалобы",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    },
++                    {
++                        "description": "Комментарий к решению",
++                        "name": "request",
++                        "in": "body",
++                        "required": true,
++                        "schema": {
++                            "$ref": "#/definitions/dto.AdminDecisionRequest"
++                        }
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "OK",
++                        "schema": {
++                            "$ref": "#/definitions/dto.AdminReportResponse"
++                        }
++                    },
++                    "400": {
++                        "description": "Некорректный запрос",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "401": {
++                        "description": "Пользователь не авторизован",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "403": {
++                        "description": "Пользователь не администратор",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "404": {
++                        "description": "Жалоба не найдена",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "409": {
++                        "description": "Жалоба не назначена этому админу или уже закрыта",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    }
++                }
++            }
++        },
++        "/admin/reports/{id}/resolve": {
++            "post": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Закрывает назначенную текущему администратору жалобу со статусом resolved.",
++                "consumes": [
++                    "application/json"
++                ],
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin-reports"
++                ],
++                "summary": "Подтвердить жалобу",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID жалобы",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    },
++                    {
++                        "description": "Комментарий к решению",
++                        "name": "request",
++                        "in": "body",
++                        "required": true,
++                        "schema": {
++                            "$ref": "#/definitions/dto.AdminDecisionRequest"
++                        }
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "OK",
++                        "schema": {
++                            "$ref": "#/definitions/dto.AdminReportResponse"
++                        }
++                    },
++                    "400": {
++                        "description": "Некорректный запрос",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "401": {
++                        "description": "Пользователь не авторизован",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "403": {
++                        "description": "Пользователь не администратор",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "404": {
++                        "description": "Жалоба не найдена",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "409": {
++                        "description": "Жалоба не назначена этому админу или уже закрыта",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    },
++                    "500": {
++                        "description": "Внутренняя ошибка",
++                        "schema": {
++                            "$ref": "#/definitions/dto.ReportError"
++                        }
++                    }
++                }
++            }
++        },
+         "/admin/users/{user_id}/exchanges": {
+             "get": {
+                 "security": [
+@@ -2328,6 +2562,15 @@
+         }
+     },
+     "definitions": {
++        "dto.AdminDecisionRequest": {
++            "type": "object",
++            "properties": {
++                "comment": {
++                    "type": "string",
++                    "example": "Нарушение подтверждено"
++                }
++            }
++        },
+         "dto.AdminExchangeResponse": {
+             "type": "object",
+             "properties": {
+@@ -2387,6 +2630,10 @@
+         "dto.AdminReportResponse": {
+             "type": "object",
+             "properties": {
++                "assigned_at": {
++                    "type": "string",
++                    "x-nullable": true
++                },
+                 "assignee": {
+                     "allOf": [
+                         {
+@@ -2395,6 +2642,10 @@
+                     ],
+                     "x-nullable": true
+                 },
++                "closed_at": {
++                    "type": "string",
++                    "x-nullable": true
++                },
+                 "comment": {
+                     "type": "string"
+                 },
+@@ -2419,6 +2670,9 @@
+                 "reporter": {
+                     "$ref": "#/definitions/dto.AdminUserResponse"
+                 },
++                "resolution_comment": {
++                    "type": "string"
++                },
+                 "status": {
+                     "type": "string"
+                 }
+diff --git a/docs/swagger/swagger.yaml b/docs/swagger/swagger.yaml
+index 536f601..adf27e4 100644
+--- a/docs/swagger/swagger.yaml
++++ b/docs/swagger/swagger.yaml
+@@ -1,5 +1,11 @@
+ basePath: /
+ definitions:
++  dto.AdminDecisionRequest:
++    properties:
++      comment:
++        example: Нарушение подтверждено
++        type: string
++    type: object
+   dto.AdminExchangeResponse:
+     properties:
+       id:
+@@ -38,10 +44,16 @@ definitions:
+     type: object
+   dto.AdminReportResponse:
+     properties:
++      assigned_at:
++        type: string
++        x-nullable: true
+       assignee:
+         allOf:
+         - $ref: '#/definitions/dto.AdminUserResponse'
+         x-nullable: true
++      closed_at:
++        type: string
++        x-nullable: true
+       comment:
+         type: string
+       created_at:
+@@ -58,6 +70,8 @@ definitions:
+         type: string
+       reporter:
+         $ref: '#/definitions/dto.AdminUserResponse'
++      resolution_comment:
++        type: string
+       status:
+         type: string
+     type: object
+@@ -958,6 +972,53 @@ paths:
+       summary: Карточка жалобы
+       tags:
+       - admin-reports
++  /admin/reports/{id}/assign:
++    post:
++      description: |-
++        Атомарно назначает открытую жалобу текущему администратору.
++        Если её уже взял другой администратор или она закрыта, возвращает конфликт.
++      parameters:
++      - description: UUID жалобы
++        in: path
++        name: id
++        required: true
++        type: string
++      produces:
++      - application/json
++      responses:
++        "200":
++          description: OK
++          schema:
++            $ref: '#/definitions/dto.AdminReportResponse'
++        "400":
++          description: Некорректный UUID
++          schema:
++            $ref: '#/definitions/dto.ReportError'
++        "401":
++          description: Пользователь не авторизован
++          schema:
++            $ref: '#/definitions/dto.ReportError'
++        "403":
++          description: Пользователь не администратор
++          schema:
++            $ref: '#/definitions/dto.ReportError'
++        "404":
++          description: Жалоба не найдена
++          schema:
++            $ref: '#/definitions/dto.ReportError'
++        "409":
++          description: Жалоба уже назначена или закрыта
++          schema:
++            $ref: '#/definitions/dto.ReportError'
++        "500":
++          description: Внутренняя ошибка
++          schema:
++            $ref: '#/definitions/dto.ReportError'
++      security:
++      - CookieAuth: []
++      summary: Взять жалобу в работу
++      tags:
++      - admin-reports
+   /admin/reports/{id}/messages:
+     get:
+       description: Возвращает полный тред обмена, к которому относится жалоба. Доступ
+@@ -1000,6 +1061,114 @@ paths:
+       summary: Переписка по жалобе
+       tags:
+       - admin-reports
++  /admin/reports/{id}/reject:
++    post:
++      consumes:
++      - application/json
++      description: Закрывает назначенную текущему администратору жалобу со статусом
++        rejected.
++      parameters:
++      - description: UUID жалобы
++        in: path
++        name: id
++        required: true
++        type: string
++      - description: Комментарий к решению
++        in: body
++        name: request
++        required: true
++        schema:
++          $ref: '#/definitions/dto.AdminDecisionRequest'
++      produces:
++      - application/json
++      responses:
++        "200":
++          description: OK
++          schema:
++            $ref: '#/definitions/dto.AdminReportResponse'
++        "400":
++          description: Некорректный запрос
++          schema:
++            $ref: '#/definitions/dto.ReportError'
++        "401":
++          description: Пользователь не авторизован
++          schema:
++            $ref: '#/definitions/dto.ReportError'
++        "403":
++          description: Пользователь не администратор
++          schema:
++            $ref: '#/definitions/dto.ReportError'
++        "404":
++          description: Жалоба не найдена
++          schema:
++            $ref: '#/definitions/dto.ReportError'
++        "409":
++          description: Жалоба не назначена этому админу или уже закрыта
++          schema:
++            $ref: '#/definitions/dto.ReportError'
++        "500":
++          description: Внутренняя ошибка
++          schema:
++            $ref: '#/definitions/dto.ReportError'
++      security:
++      - CookieAuth: []
++      summary: Отклонить жалобу
++      tags:
++      - admin-reports
++  /admin/reports/{id}/resolve:
++    post:
++      consumes:
++      - application/json
++      description: Закрывает назначенную текущему администратору жалобу со статусом
++        resolved.
++      parameters:
++      - description: UUID жалобы
++        in: path
++        name: id
++        required: true
++        type: string
++      - description: Комментарий к решению
++        in: body
++        name: request
++        required: true
++        schema:
++          $ref: '#/definitions/dto.AdminDecisionRequest'
++      produces:
++      - application/json
++      responses:
++        "200":
++          description: OK
++          schema:
++            $ref: '#/definitions/dto.AdminReportResponse'
++        "400":
++          description: Некорректный запрос
++          schema:
++            $ref: '#/definitions/dto.ReportError'
++        "401":
++          description: Пользователь не авторизован
++          schema:
++            $ref: '#/definitions/dto.ReportError'
++        "403":
++          description: Пользователь не администратор
++          schema:
++            $ref: '#/definitions/dto.ReportError'
++        "404":
++          description: Жалоба не найдена
++          schema:
++            $ref: '#/definitions/dto.ReportError'
++        "409":
++          description: Жалоба не назначена этому админу или уже закрыта
++          schema:
++            $ref: '#/definitions/dto.ReportError'
++        "500":
++          description: Внутренняя ошибка
++          schema:
++            $ref: '#/definitions/dto.ReportError'
++      security:
++      - CookieAuth: []
++      summary: Подтвердить жалобу
++      tags:
++      - admin-reports
+   /admin/users/{user_id}/exchanges:
+     get:
+       description: Доступно только администратору. Возвращает proposed и confirmed
+diff --git a/internal/db/models.go b/internal/db/models.go
+index 1a27822..fbb906a 100644
+--- a/internal/db/models.go
++++ b/internal/db/models.go
+@@ -351,14 +351,17 @@ type PickupPoint struct {
+ }
+ 
+ type Report struct {
+-	ID         pgtype.UUID
+-	ReporterID pgtype.UUID
+-	MessageID  pgtype.UUID
+-	Reason     ReportReason
+-	Comment    string
+-	Status     ReportStatus
+-	AssigneeID pgtype.UUID
+-	CreatedAt  pgtype.Timestamptz
++	ID                pgtype.UUID
++	ReporterID        pgtype.UUID
++	MessageID         pgtype.UUID
++	Reason            ReportReason
++	Comment           string
++	Status            ReportStatus
++	AssigneeID        pgtype.UUID
++	CreatedAt         pgtype.Timestamptz
++	AssignedAt        pgtype.Timestamptz
++	ClosedAt          pgtype.Timestamptz
++	ResolutionComment string
+ }
+ 
+ type User struct {
+diff --git a/internal/db/reports.sql.go b/internal/db/reports.sql.go
+index 7ea905c..45e48d4 100644
+--- a/internal/db/reports.sql.go
++++ b/internal/db/reports.sql.go
+@@ -11,6 +11,31 @@ import (
+ 	"github.com/jackc/pgx/v5/pgtype"
+ )
+ 
++const assignReportForAdmin = `-- name: AssignReportForAdmin :execrows
++UPDATE reports
++SET
++    assignee_id = $1,
++    assigned_at = now()
++WHERE id = $2
++  AND status = 'open'
++  AND assignee_id IS NULL
++`
++
++type AssignReportForAdminParams struct {
++	AdminID  pgtype.UUID
++	ReportID pgtype.UUID
++}
++
++// Назначение — один условный UPDATE. Два администратора могут нажать кнопку одновременно,
++// но строку изменит только один: после его UPDATE assignee_id уже не NULL.
++func (q *Queries) AssignReportForAdmin(ctx context.Context, arg AssignReportForAdminParams) (int64, error) {
++	result, err := q.db.Exec(ctx, assignReportForAdmin, arg.AdminID, arg.ReportID)
++	if err != nil {
++		return 0, err
++	}
++	return result.RowsAffected(), nil
++}
++
+ const countReportsForAdmin = `-- name: CountReportsForAdmin :one
+ SELECT count(*)
+ FROM reports AS report
+@@ -40,7 +65,7 @@ VALUES (
+     $3,
+     $4
+ )
+-RETURNING id, reporter_id, message_id, reason, comment, status, assignee_id, created_at
++RETURNING id, reporter_id, message_id, reason, comment, status, assignee_id, created_at, assigned_at, closed_at, resolution_comment
+ `
+ 
+ type CreateReportParams struct {
+@@ -69,10 +94,46 @@ func (q *Queries) CreateReport(ctx context.Context, arg CreateReportParams) (Rep
+ 		&i.Status,
+ 		&i.AssigneeID,
+ 		&i.CreatedAt,
++		&i.AssignedAt,
++		&i.ClosedAt,
++		&i.ResolutionComment,
+ 	)
+ 	return i, err
+ }
+ 
++const decideReportForAdmin = `-- name: DecideReportForAdmin :execrows
++UPDATE reports
++SET
++    status = $1,
++    closed_at = now(),
++    resolution_comment = $2
++WHERE id = $3
++  AND status = 'open'
++  AND assignee_id = $4
++`
++
++type DecideReportForAdminParams struct {
++	Decision          ReportStatus
++	ResolutionComment string
++	ReportID          pgtype.UUID
++	AdminID           pgtype.UUID
++}
++
++// Решение может принять только текущий исполнитель и только пока жалоба open.
++// status и время закрытия меняются одним атомарным запросом.
++func (q *Queries) DecideReportForAdmin(ctx context.Context, arg DecideReportForAdminParams) (int64, error) {
++	result, err := q.db.Exec(ctx, decideReportForAdmin,
++		arg.Decision,
++		arg.ResolutionComment,
++		arg.ReportID,
++		arg.AdminID,
++	)
++	if err != nil {
++		return 0, err
++	}
++	return result.RowsAffected(), nil
++}
++
+ const getReportForAdmin = `-- name: GetReportForAdmin :one
+ SELECT
+     report.id         AS report_id,
+@@ -80,6 +141,9 @@ SELECT
+     report.comment    AS report_comment,
+     report.status     AS report_status,
+     report.created_at AS report_created_at,
++    report.assigned_at AS report_assigned_at,
++    report.closed_at AS report_closed_at,
++    report.resolution_comment AS report_resolution_comment,
+     reporter.id        AS reporter_id,
+     reporter.nickname  AS reporter_nickname,
+     reporter.photo_url AS reporter_photo_url,
+@@ -109,25 +173,28 @@ WHERE report.id = $1
+ `
+ 
+ type GetReportForAdminRow struct {
+-	ReportID         pgtype.UUID
+-	ReportReason     ReportReason
+-	ReportComment    string
+-	ReportStatus     ReportStatus
+-	ReportCreatedAt  pgtype.Timestamptz
+-	ReporterID       pgtype.UUID
+-	ReporterNickname string
+-	ReporterPhotoUrl pgtype.Text
+-	OffenderID       pgtype.UUID
+-	OffenderNickname string
+-	OffenderPhotoUrl pgtype.Text
+-	MessageID        pgtype.UUID
+-	MessageBody      pgtype.Text
+-	MessageCreatedAt pgtype.Timestamptz
+-	ExchangeID       pgtype.UUID
+-	ExchangeStatus   ChainStatus
+-	AssigneeID       pgtype.UUID
+-	AssigneeNickname pgtype.Text
+-	AssigneePhotoUrl pgtype.Text
++	ReportID                pgtype.UUID
++	ReportReason            ReportReason
++	ReportComment           string
++	ReportStatus            ReportStatus
++	ReportCreatedAt         pgtype.Timestamptz
++	ReportAssignedAt        pgtype.Timestamptz
++	ReportClosedAt          pgtype.Timestamptz
++	ReportResolutionComment string
++	ReporterID              pgtype.UUID
++	ReporterNickname        string
++	ReporterPhotoUrl        pgtype.Text
++	OffenderID              pgtype.UUID
++	OffenderNickname        string
++	OffenderPhotoUrl        pgtype.Text
++	MessageID               pgtype.UUID
++	MessageBody             pgtype.Text
++	MessageCreatedAt        pgtype.Timestamptz
++	ExchangeID              pgtype.UUID
++	ExchangeStatus          ChainStatus
++	AssigneeID              pgtype.UUID
++	AssigneeNickname        pgtype.Text
++	AssigneePhotoUrl        pgtype.Text
+ }
+ 
+ // Карточка использует ту же форму, что и строка очереди. Так frontend может перейти
+@@ -141,6 +208,9 @@ func (q *Queries) GetReportForAdmin(ctx context.Context, reportID pgtype.UUID) (
+ 		&i.ReportComment,
+ 		&i.ReportStatus,
+ 		&i.ReportCreatedAt,
++		&i.ReportAssignedAt,
++		&i.ReportClosedAt,
++		&i.ReportResolutionComment,
+ 		&i.ReporterID,
+ 		&i.ReporterNickname,
+ 		&i.ReporterPhotoUrl,
+@@ -159,6 +229,26 @@ func (q *Queries) GetReportForAdmin(ctx context.Context, reportID pgtype.UUID) (
+ 	return i, err
+ }
+ 
++const getReportProcessingState = `-- name: GetReportProcessingState :one
++SELECT status, assignee_id
++FROM reports
++WHERE id = $1
++`
++
++type GetReportProcessingStateRow struct {
++	Status     ReportStatus
++	AssigneeID pgtype.UUID
++}
++
++// Вызывается только если условный UPDATE не изменил строку. Нужен, чтобы отличить 404
++// от конфликтов «уже назначена», «не назначена» и «уже закрыта».
++func (q *Queries) GetReportProcessingState(ctx context.Context, reportID pgtype.UUID) (GetReportProcessingStateRow, error) {
++	row := q.db.QueryRow(ctx, getReportProcessingState, reportID)
++	var i GetReportProcessingStateRow
++	err := row.Scan(&i.Status, &i.AssigneeID)
++	return i, err
++}
++
+ const getReportTarget = `-- name: GetReportTarget :one
+ SELECT
+     message.kind,
+@@ -201,6 +291,9 @@ SELECT
+     report.comment    AS report_comment,
+     report.status     AS report_status,
+     report.created_at AS report_created_at,
++    report.assigned_at AS report_assigned_at,
++    report.closed_at AS report_closed_at,
++    report.resolution_comment AS report_resolution_comment,
+     reporter.id        AS reporter_id,
+     reporter.nickname  AS reporter_nickname,
+     reporter.photo_url AS reporter_photo_url,
+@@ -243,25 +336,28 @@ type ListReportsForAdminParams struct {
+ }
+ 
+ type ListReportsForAdminRow struct {
+-	ReportID         pgtype.UUID
+-	ReportReason     ReportReason
+-	ReportComment    string
+-	ReportStatus     ReportStatus
+-	ReportCreatedAt  pgtype.Timestamptz
+-	ReporterID       pgtype.UUID
+-	ReporterNickname string
+-	ReporterPhotoUrl pgtype.Text
+-	OffenderID       pgtype.UUID
+-	OffenderNickname string
+-	OffenderPhotoUrl pgtype.Text
+-	MessageID        pgtype.UUID
+-	MessageBody      pgtype.Text
+-	MessageCreatedAt pgtype.Timestamptz
+-	ExchangeID       pgtype.UUID
+-	ExchangeStatus   ChainStatus
+-	AssigneeID       pgtype.UUID
+-	AssigneeNickname pgtype.Text
+-	AssigneePhotoUrl pgtype.Text
++	ReportID                pgtype.UUID
++	ReportReason            ReportReason
++	ReportComment           string
++	ReportStatus            ReportStatus
++	ReportCreatedAt         pgtype.Timestamptz
++	ReportAssignedAt        pgtype.Timestamptz
++	ReportClosedAt          pgtype.Timestamptz
++	ReportResolutionComment string
++	ReporterID              pgtype.UUID
++	ReporterNickname        string
++	ReporterPhotoUrl        pgtype.Text
++	OffenderID              pgtype.UUID
++	OffenderNickname        string
++	OffenderPhotoUrl        pgtype.Text
++	MessageID               pgtype.UUID
++	MessageBody             pgtype.Text
++	MessageCreatedAt        pgtype.Timestamptz
++	ExchangeID              pgtype.UUID
++	ExchangeStatus          ChainStatus
++	AssigneeID              pgtype.UUID
++	AssigneeNickname        pgtype.Text
++	AssigneePhotoUrl        pgtype.Text
+ }
+ 
+ // Административная очередь. Пустая строка означает, что фильтр не задан; UUID
+@@ -288,6 +384,9 @@ func (q *Queries) ListReportsForAdmin(ctx context.Context, arg ListReportsForAdm
+ 			&i.ReportComment,
+ 			&i.ReportStatus,
+ 			&i.ReportCreatedAt,
++			&i.ReportAssignedAt,
++			&i.ReportClosedAt,
++			&i.ReportResolutionComment,
+ 			&i.ReporterID,
+ 			&i.ReporterNickname,
+ 			&i.ReporterPhotoUrl,
+diff --git a/internal/report/dto/admin.go b/internal/report/dto/admin.go
+index e31f705..a018477 100644
+--- a/internal/report/dto/admin.go
++++ b/internal/report/dto/admin.go
+@@ -26,16 +26,23 @@ type AdminExchangeResponse struct {
+ }
+ 
+ type AdminReportResponse struct {
+-	ID        string                `json:"id"`
+-	Reason    string                `json:"reason"`
+-	Comment   string                `json:"comment"`
+-	Status    string                `json:"status"`
+-	Reporter  AdminUserResponse     `json:"reporter"`
+-	Offender  AdminUserResponse     `json:"offender"`
+-	Message   AdminMessageResponse  `json:"message"`
+-	Exchange  AdminExchangeResponse `json:"exchange"`
+-	Assignee  *AdminUserResponse    `json:"assignee" extensions:"x-nullable"`
+-	CreatedAt time.Time             `json:"created_at"`
++	ID                string                `json:"id"`
++	Reason            string                `json:"reason"`
++	Comment           string                `json:"comment"`
++	Status            string                `json:"status"`
++	Reporter          AdminUserResponse     `json:"reporter"`
++	Offender          AdminUserResponse     `json:"offender"`
++	Message           AdminMessageResponse  `json:"message"`
++	Exchange          AdminExchangeResponse `json:"exchange"`
++	Assignee          *AdminUserResponse    `json:"assignee" extensions:"x-nullable"`
++	CreatedAt         time.Time             `json:"created_at"`
++	AssignedAt        *time.Time            `json:"assigned_at" extensions:"x-nullable"`
++	ClosedAt          *time.Time            `json:"closed_at" extensions:"x-nullable"`
++	ResolutionComment string                `json:"resolution_comment"`
++}
++
++type AdminDecisionRequest struct {
++	Comment string `json:"comment" example:"Нарушение подтверждено"`
+ }
+ 
+ type PaginationResponse struct {
+@@ -72,7 +79,10 @@ func AdminReportFromModel(report reportmodel.AdminReport) AdminReportResponse {
+ 			ID:     report.Exchange.ID.String(),
+ 			Status: report.Exchange.Status,
+ 		},
+-		CreatedAt: report.CreatedAt,
++		CreatedAt:         report.CreatedAt,
++		AssignedAt:        report.AssignedAt,
++		ClosedAt:          report.ClosedAt,
++		ResolutionComment: report.ResolutionComment,
+ 	}
+ 
+ 	if report.Assignee != nil {
+diff --git a/internal/report/handler/admin.go b/internal/report/handler/admin.go
+index d0d38ee..7b7dadf 100644
+--- a/internal/report/handler/admin.go
++++ b/internal/report/handler/admin.go
+@@ -10,15 +10,18 @@ import (
+ 	"github.com/go-chi/chi/v5"
+ 	"github.com/google/uuid"
+ 
++	authcontext "github.com/sweetlife999/chain-of-trades-avito/internal/auth/authcontext"
+ 	exchangemodel "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/model"
+ 	reportdto "github.com/sweetlife999/chain-of-trades-avito/internal/report/dto"
+ 	reportmodel "github.com/sweetlife999/chain-of-trades-avito/internal/report/model"
+ 	reportservice "github.com/sweetlife999/chain-of-trades-avito/internal/report/service"
+ )
+ 
+-type AdminReadService interface {
++type AdminService interface {
+ 	List(context.Context, reportmodel.AdminFilter) (reportmodel.AdminPage, error)
+ 	Get(context.Context, uuid.UUID) (reportmodel.AdminReport, error)
++	Assign(context.Context, uuid.UUID, uuid.UUID) (reportmodel.AdminReport, error)
++	Decide(context.Context, uuid.UUID, uuid.UUID, string, string) (reportmodel.AdminReport, error)
+ 	ListMessages(
+ 		context.Context,
+ 		uuid.UUID,
+@@ -26,10 +29,10 @@ type AdminReadService interface {
+ }
+ 
+ type AdminHandler struct {
+-	service AdminReadService
++	service AdminService
+ }
+ 
+-func NewAdmin(service AdminReadService) *AdminHandler {
++func NewAdmin(service AdminService) *AdminHandler {
+ 	return &AdminHandler{service: service}
+ }
+ 
+@@ -37,6 +40,9 @@ func (h *AdminHandler) RegisterRoutes(router chi.Router) {
+ 	router.Get("/reports", h.list)
+ 	router.Get("/reports/{id}", h.get)
+ 	router.Get("/reports/{id}/messages", h.listMessages)
++	router.Post("/reports/{id}/assign", h.assign)
++	router.Post("/reports/{id}/resolve", h.resolve)
++	router.Post("/reports/{id}/reject", h.reject)
+ }
+ 
+ // @Summary     Очередь жалоб
+@@ -128,6 +134,111 @@ func (h *AdminHandler) listMessages(w http.ResponseWriter, r *http.Request) {
+ 	writeJSON(w, http.StatusOK, reportdto.AdminMessagesFromModels(report, messages))
+ }
+ 
++// @Summary     Взять жалобу в работу
++// @Description Атомарно назначает открытую жалобу текущему администратору.
++// @Description Если её уже взял другой администратор или она закрыта, возвращает конфликт.
++// @Tags        admin-reports
++// @Produce     json
++// @Param       id path string true "UUID жалобы"
++// @Success     200 {object} reportdto.AdminReportResponse
++// @Failure     400 {object} reportdto.ReportError "Некорректный UUID"
++// @Failure     401 {object} reportdto.ReportError "Пользователь не авторизован"
++// @Failure     403 {object} reportdto.ReportError "Пользователь не администратор"
++// @Failure     404 {object} reportdto.ReportError "Жалоба не найдена"
++// @Failure     409 {object} reportdto.ReportError "Жалоба уже назначена или закрыта"
++// @Failure     500 {object} reportdto.ReportError "Внутренняя ошибка"
++// @Security    CookieAuth
++// @Router      /admin/reports/{id}/assign [post]
++func (h *AdminHandler) assign(w http.ResponseWriter, r *http.Request) {
++	reportID, ok := reportIDFromRequest(w, r)
++	if !ok {
++		return
++	}
++	adminID, ok := adminIDFromRequest(w, r)
++	if !ok {
++		return
++	}
++
++	report, err := h.service.Assign(r.Context(), reportID, adminID)
++	if err != nil {
++		handleAdminServiceError(w, err)
++		return
++	}
++
++	writeJSON(w, http.StatusOK, reportdto.AdminReportFromModel(report))
++}
++
++// @Summary     Подтвердить жалобу
++// @Description Закрывает назначенную текущему администратору жалобу со статусом resolved.
++// @Tags        admin-reports
++// @Accept      json
++// @Produce     json
++// @Param       id path string true "UUID жалобы"
++// @Param       request body reportdto.AdminDecisionRequest true "Комментарий к решению"
++// @Success     200 {object} reportdto.AdminReportResponse
++// @Failure     400 {object} reportdto.ReportError "Некорректный запрос"
++// @Failure     401 {object} reportdto.ReportError "Пользователь не авторизован"
++// @Failure     403 {object} reportdto.ReportError "Пользователь не администратор"
++// @Failure     404 {object} reportdto.ReportError "Жалоба не найдена"
++// @Failure     409 {object} reportdto.ReportError "Жалоба не назначена этому админу или уже закрыта"
++// @Failure     500 {object} reportdto.ReportError "Внутренняя ошибка"
++// @Security    CookieAuth
++// @Router      /admin/reports/{id}/resolve [post]
++func (h *AdminHandler) resolve(w http.ResponseWriter, r *http.Request) {
++	h.decide(w, r, "resolved")
++}
++
++// @Summary     Отклонить жалобу
++// @Description Закрывает назначенную текущему администратору жалобу со статусом rejected.
++// @Tags        admin-reports
++// @Accept      json
++// @Produce     json
++// @Param       id path string true "UUID жалобы"
++// @Param       request body reportdto.AdminDecisionRequest true "Комментарий к решению"
++// @Success     200 {object} reportdto.AdminReportResponse
++// @Failure     400 {object} reportdto.ReportError "Некорректный запрос"
++// @Failure     401 {object} reportdto.ReportError "Пользователь не авторизован"
++// @Failure     403 {object} reportdto.ReportError "Пользователь не администратор"
++// @Failure     404 {object} reportdto.ReportError "Жалоба не найдена"
++// @Failure     409 {object} reportdto.ReportError "Жалоба не назначена этому админу или уже закрыта"
++// @Failure     500 {object} reportdto.ReportError "Внутренняя ошибка"
++// @Security    CookieAuth
++// @Router      /admin/reports/{id}/reject [post]
++func (h *AdminHandler) reject(w http.ResponseWriter, r *http.Request) {
++	h.decide(w, r, "rejected")
++}
++
++func (h *AdminHandler) decide(w http.ResponseWriter, r *http.Request, decision string) {
++	reportID, ok := reportIDFromRequest(w, r)
++	if !ok {
++		return
++	}
++	adminID, ok := adminIDFromRequest(w, r)
++	if !ok {
++		return
++	}
++
++	var request reportdto.AdminDecisionRequest
++	if err := decodeJSON(w, r, &request); err != nil {
++		writeError(w, http.StatusBadRequest, "invalid request body")
++		return
++	}
++
++	report, err := h.service.Decide(
++		r.Context(),
++		reportID,
++		adminID,
++		decision,
++		request.Comment,
++	)
++	if err != nil {
++		handleAdminServiceError(w, err)
++		return
++	}
++
++	writeJSON(w, http.StatusOK, reportdto.AdminReportFromModel(report))
++}
++
+ func adminFilterFromRequest(r *http.Request) (reportmodel.AdminFilter, error) {
+ 	query := r.URL.Query()
+ 	filter := reportmodel.AdminFilter{
+@@ -180,12 +291,30 @@ func reportIDFromRequest(w http.ResponseWriter, r *http.Request) (uuid.UUID, boo
+ 	return reportID, true
+ }
+ 
++func adminIDFromRequest(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
++	adminID, ok := authcontext.UserID(r.Context())
++	if !ok {
++		writeError(w, http.StatusUnauthorized, "unauthorized")
++		return uuid.Nil, false
++	}
++
++	return adminID, true
++}
++
+ func handleAdminServiceError(w http.ResponseWriter, err error) {
+ 	switch {
+ 	case errors.Is(err, reportservice.ErrValidation):
+ 		writeError(w, http.StatusBadRequest, err.Error())
+ 	case errors.Is(err, reportservice.ErrNotFound):
+ 		writeError(w, http.StatusNotFound, "report not found")
++	case errors.Is(err, reportservice.ErrAlreadyAssigned):
++		writeError(w, http.StatusConflict, "report is already assigned")
++	case errors.Is(err, reportservice.ErrNotAssigned):
++		writeError(w, http.StatusConflict, "report must be assigned before processing")
++	case errors.Is(err, reportservice.ErrAssignedToOther):
++		writeError(w, http.StatusConflict, "report is assigned to another administrator")
++	case errors.Is(err, reportservice.ErrAlreadyProcessed):
++		writeError(w, http.StatusConflict, "report is already processed")
+ 	default:
+ 		log.Printf("admin report handler: %v", err)
+ 		writeError(w, http.StatusInternalServerError, "internal server error")
+diff --git a/internal/report/handler/admin_test.go b/internal/report/handler/admin_test.go
+index 73778ba..a2097c8 100644
+--- a/internal/report/handler/admin_test.go
++++ b/internal/report/handler/admin_test.go
+@@ -6,12 +6,14 @@ import (
+ 	"errors"
+ 	"net/http"
+ 	"net/http/httptest"
++	"strings"
+ 	"testing"
+ 	"time"
+ 
+ 	"github.com/go-chi/chi/v5"
+ 	"github.com/google/uuid"
+ 
++	authcontext "github.com/sweetlife999/chain-of-trades-avito/internal/auth/authcontext"
+ 	authmiddleware "github.com/sweetlife999/chain-of-trades-avito/internal/auth/middleware"
+ 	exchangemodel "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/model"
+ 	reportdto "github.com/sweetlife999/chain-of-trades-avito/internal/report/dto"
+@@ -27,6 +29,9 @@ type fakeAdminReadService struct {
+ 	called      bool
+ 	gotFilter   reportmodel.AdminFilter
+ 	gotReportID uuid.UUID
++	gotAdminID  uuid.UUID
++	gotDecision string
++	gotComment  string
+ }
+ 
+ func (f *fakeAdminReadService) List(
+@@ -56,12 +61,43 @@ func (f *fakeAdminReadService) ListMessages(
+ 	return f.report, f.messages, f.err
+ }
+ 
+-func adminReportRouter(service AdminReadService) http.Handler {
++func (f *fakeAdminReadService) Assign(
++	_ context.Context,
++	reportID uuid.UUID,
++	adminID uuid.UUID,
++) (reportmodel.AdminReport, error) {
++	f.called = true
++	f.gotReportID = reportID
++	f.gotAdminID = adminID
++	return f.report, f.err
++}
++
++func (f *fakeAdminReadService) Decide(
++	_ context.Context,
++	reportID uuid.UUID,
++	adminID uuid.UUID,
++	decision string,
++	comment string,
++) (reportmodel.AdminReport, error) {
++	f.called = true
++	f.gotReportID = reportID
++	f.gotAdminID = adminID
++	f.gotDecision = decision
++	f.gotComment = comment
++	return f.report, f.err
++}
++
++func adminReportRouter(service AdminService) http.Handler {
+ 	router := chi.NewRouter()
+ 	NewAdmin(service).RegisterRoutes(router)
+ 	return router
+ }
+ 
++func adminRequest(method string, target string, body string, adminID uuid.UUID) *http.Request {
++	request := httptest.NewRequest(method, target, strings.NewReader(body))
++	return request.WithContext(authcontext.WithUserID(request.Context(), adminID))
++}
++
+ func TestAdminReportListParsesFiltersAndReturnsPage(t *testing.T) {
+ 	t.Parallel()
+ 
+@@ -185,6 +221,88 @@ func TestAdminReportErrors(t *testing.T) {
+ 	}
+ }
+ 
++func TestAdminReportAssignAndResolve(t *testing.T) {
++	t.Parallel()
++
++	reportID := uuid.New()
++	adminID := uuid.New()
++	service := &fakeAdminReadService{report: reportmodel.AdminReport{
++		ID:       reportID,
++		Status:   "open",
++		Reporter: reportmodel.AdminUser{ID: uuid.New()},
++		Offender: reportmodel.AdminUser{ID: uuid.New()},
++		Message:  reportmodel.ReportedMessage{ID: uuid.New()},
++		Exchange: reportmodel.ReportExchange{ID: uuid.New()},
++	}}
++
++	assigned := httptest.NewRecorder()
++	adminReportRouter(service).ServeHTTP(
++		assigned,
++		adminRequest(http.MethodPost, "/reports/"+reportID.String()+"/assign", "", adminID),
++	)
++	if assigned.Code != http.StatusOK {
++		t.Fatalf("assign status = %d; body = %s", assigned.Code, assigned.Body.String())
++	}
++	if service.gotReportID != reportID || service.gotAdminID != adminID {
++		t.Fatalf("assign got report/admin = %s/%s", service.gotReportID, service.gotAdminID)
++	}
++
++	resolved := httptest.NewRecorder()
++	adminReportRouter(service).ServeHTTP(
++		resolved,
++		adminRequest(
++			http.MethodPost,
++			"/reports/"+reportID.String()+"/resolve",
++			`{"comment":"нарушение подтверждено"}`,
++			adminID,
++		),
++	)
++	if resolved.Code != http.StatusOK {
++		t.Fatalf("resolve status = %d; body = %s", resolved.Code, resolved.Body.String())
++	}
++	if service.gotDecision != "resolved" || service.gotComment != "нарушение подтверждено" {
++		t.Fatalf("resolve got decision/comment = %q/%q", service.gotDecision, service.gotComment)
++	}
++}
++
++func TestAdminReportMutationErrors(t *testing.T) {
++	t.Parallel()
++
++	reportID := uuid.NewString()
++	adminID := uuid.New()
++	tests := []struct {
++		name       string
++		path       string
++		body       string
++		serviceErr error
++		withAdmin  bool
++		wantStatus int
++	}{
++		{name: "missing admin context", path: "/reports/" + reportID + "/assign", wantStatus: http.StatusUnauthorized},
++		{name: "invalid body", path: "/reports/" + reportID + "/resolve", body: `{`, withAdmin: true, wantStatus: http.StatusBadRequest},
++		{name: "already assigned", path: "/reports/" + reportID + "/assign", serviceErr: reportservice.ErrAlreadyAssigned, withAdmin: true, wantStatus: http.StatusConflict},
++		{name: "not assigned", path: "/reports/" + reportID + "/reject", body: `{"comment":"нет нарушения"}`, serviceErr: reportservice.ErrNotAssigned, withAdmin: true, wantStatus: http.StatusConflict},
++		{name: "assigned to other", path: "/reports/" + reportID + "/resolve", body: `{"comment":"ok"}`, serviceErr: reportservice.ErrAssignedToOther, withAdmin: true, wantStatus: http.StatusConflict},
++		{name: "already processed", path: "/reports/" + reportID + "/resolve", body: `{"comment":"ok"}`, serviceErr: reportservice.ErrAlreadyProcessed, withAdmin: true, wantStatus: http.StatusConflict},
++	}
++
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			t.Parallel()
++			service := &fakeAdminReadService{err: test.serviceErr}
++			request := httptest.NewRequest(http.MethodPost, test.path, strings.NewReader(test.body))
++			if test.withAdmin {
++				request = request.WithContext(authcontext.WithUserID(request.Context(), adminID))
++			}
++			response := httptest.NewRecorder()
++			adminReportRouter(service).ServeHTTP(response, request)
++			if response.Code != test.wantStatus {
++				t.Fatalf("status = %d, want %d; body = %s", response.Code, test.wantStatus, response.Body.String())
++			}
++		})
++	}
++}
++
+ type reportTokenParser struct{ userID uuid.UUID }
+ 
+ func (f reportTokenParser) Parse(string) (uuid.UUID, error) { return f.userID, nil }
+diff --git a/internal/report/handler/integration_test.go b/internal/report/handler/integration_test.go
+index c81cabe..bc5d4b3 100644
+--- a/internal/report/handler/integration_test.go
++++ b/internal/report/handler/integration_test.go
+@@ -193,9 +193,16 @@ func TestReportsIntegration(t *testing.T) {
+ 	}
+ 
+ 	// Второй участник жалуется на то же сообщение: UNIQUE стоит на паре, а не на сообщении.
+-	if w := post(users[2], messageID, "abuse"); w.Code != http.StatusCreated {
++	secondAccepted := post(users[2], messageID, "abuse")
++	if secondAccepted.Code != http.StatusCreated {
+ 		t.Fatalf("жалоба второго участника: status = %d, want %d (body %s)",
+-			w.Code, http.StatusCreated, w.Body.String())
++			secondAccepted.Code, http.StatusCreated, secondAccepted.Body.String())
++	}
++	var secondCreated struct {
++		ID string `json:"id"`
++	}
++	if err := json.NewDecoder(secondAccepted.Body).Decode(&secondCreated); err != nil {
++		t.Fatalf("decode second report: %v", err)
+ 	}
+ 
+ 	// Админские чтения используют ту же живую базу: фильтр очереди, карточку и полный
+@@ -254,4 +261,86 @@ func TestReportsIntegration(t *testing.T) {
+ 	if messages.ExchangeID != chainID.String() || len(messages.Messages) != 2 {
+ 		t.Fatalf("admin thread = %+v", messages)
+ 	}
++
++	adminPost := func(adminID uuid.UUID, path string, body string) *httptest.ResponseRecorder {
++		request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
++		request = request.WithContext(authcontext.WithUserID(request.Context(), adminID))
++		response := httptest.NewRecorder()
++		adminRouter.ServeHTTP(response, request)
++		return response
++	}
++
++	// Два назначения реально стартуют одновременно. Условный UPDATE должен отдать
++	// жалобу ровно одному администратору, без схемы «сначала SELECT, потом UPDATE».
++	start := make(chan struct{})
++	result := make(chan int, 2)
++	for _, adminID := range []uuid.UUID{users[0], users[2]} {
++		go func(id uuid.UUID) {
++			<-start
++			result <- adminPost(
++				id,
++				"/reports/"+secondCreated.ID+"/assign",
++				"",
++			).Code
++		}(adminID)
++	}
++	close(start)
++	firstCode, secondCode := <-result, <-result
++	if !((firstCode == http.StatusOK && secondCode == http.StatusConflict) ||
++		(firstCode == http.StatusConflict && secondCode == http.StatusOK)) {
++		t.Fatalf("concurrent assignments = %d/%d, want 200/409", firstCode, secondCode)
++	}
++
++	assignPath := "/reports/" + created.ID + "/assign"
++	assigned := adminPost(users[0], assignPath, "")
++	if assigned.Code != http.StatusOK {
++		t.Fatalf("assign report: status = %d, want 200 (body %s)", assigned.Code, assigned.Body.String())
++	}
++	var assignedReport reportdto.AdminReportResponse
++	if err := json.NewDecoder(assigned.Body).Decode(&assignedReport); err != nil {
++		t.Fatalf("decode assigned report: %v", err)
++	}
++	if assignedReport.Assignee == nil || assignedReport.Assignee.ID != users[0].String() ||
++		assignedReport.AssignedAt == nil {
++		t.Fatalf("assigned report = %+v", assignedReport)
++	}
++
++	// Повтор того же админа идемпотентен, но другой админ не может перехватить жалобу.
++	if repeated := adminPost(users[0], assignPath, ""); repeated.Code != http.StatusOK {
++		t.Fatalf("repeat own assignment: status = %d, want 200 (body %s)",
++			repeated.Code, repeated.Body.String())
++	}
++	if competing := adminPost(users[2], assignPath, ""); competing.Code != http.StatusConflict {
++		t.Fatalf("competing assignment: status = %d, want 409 (body %s)",
++			competing.Code, competing.Body.String())
++	}
++
++	resolvePath := "/reports/" + created.ID + "/resolve"
++	decisionBody := `{"comment":" нарушение подтверждено "}`
++	if foreignDecision := adminPost(users[2], resolvePath, decisionBody); foreignDecision.Code != http.StatusConflict {
++		t.Fatalf("foreign decision: status = %d, want 409 (body %s)",
++			foreignDecision.Code, foreignDecision.Body.String())
++	}
++
++	resolved := adminPost(users[0], resolvePath, decisionBody)
++	if resolved.Code != http.StatusOK {
++		t.Fatalf("resolve report: status = %d, want 200 (body %s)", resolved.Code, resolved.Body.String())
++	}
++	var resolvedReport reportdto.AdminReportResponse
++	if err := json.NewDecoder(resolved.Body).Decode(&resolvedReport); err != nil {
++		t.Fatalf("decode resolved report: %v", err)
++	}
++	if resolvedReport.Status != "resolved" || resolvedReport.ClosedAt == nil ||
++		resolvedReport.ResolutionComment != "нарушение подтверждено" {
++		t.Fatalf("resolved report = %+v", resolvedReport)
++	}
++
++	if repeated := adminPost(
++		users[0],
++		"/reports/"+created.ID+"/reject",
++		`{"comment":"передумал"}`,
++	); repeated.Code != http.StatusConflict {
++		t.Fatalf("repeat decision: status = %d, want 409 (body %s)",
++			repeated.Code, repeated.Body.String())
++	}
+ }
+diff --git a/internal/report/model/report.go b/internal/report/model/report.go
+index 36d6aa3..4a70cc2 100644
+--- a/internal/report/model/report.go
++++ b/internal/report/model/report.go
+@@ -55,16 +55,19 @@ type ReportExchange struct {
+ // AdminReport объединяет саму жалобу с данными, которые выводятся через связи:
+ // жалобщиком, автором сообщения, сообщением и обменом.
+ type AdminReport struct {
+-	ID        uuid.UUID
+-	Reason    string
+-	Comment   string
+-	Status    string
+-	Reporter  AdminUser
+-	Offender  AdminUser
+-	Message   ReportedMessage
+-	Exchange  ReportExchange
+-	Assignee  *AdminUser
+-	CreatedAt time.Time
++	ID                uuid.UUID
++	Reason            string
++	Comment           string
++	Status            string
++	Reporter          AdminUser
++	Offender          AdminUser
++	Message           ReportedMessage
++	Exchange          ReportExchange
++	Assignee          *AdminUser
++	CreatedAt         time.Time
++	AssignedAt        *time.Time
++	ClosedAt          *time.Time
++	ResolutionComment string
+ }
+ 
+ type AdminFilter struct {
+diff --git a/internal/report/repository/repository.go b/internal/report/repository/repository.go
+index 1c973c3..fa514ce 100644
+--- a/internal/report/repository/repository.go
++++ b/internal/report/repository/repository.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"errors"
+ 	"fmt"
++	"time"
+ 
+ 	"github.com/google/uuid"
+ 	"github.com/jackc/pgx/v5"
+@@ -15,8 +16,12 @@ import (
+ )
+ 
+ var (
+-	ErrNotFound  = errors.New("message not found")
+-	ErrDuplicate = errors.New("message is already reported")
++	ErrNotFound         = errors.New("message not found")
++	ErrDuplicate        = errors.New("message is already reported")
++	ErrAlreadyAssigned  = errors.New("report is already assigned")
++	ErrNotAssigned      = errors.New("report is not assigned")
++	ErrAssignedToOther  = errors.New("report is assigned to another administrator")
++	ErrAlreadyProcessed = errors.New("report is already processed")
+ )
+ 
+ type Repository struct {
+@@ -121,6 +126,106 @@ func (r *Repository) GetForAdmin(
+ 	return adminReportFromGetRow(row), nil
+ }
+ 
++// AssignForAdmin использует условный UPDATE, поэтому право на жалобу атомарно получает
++// только один администратор. Повторный запрос того же администратора идемпотентен.
++func (r *Repository) AssignForAdmin(
++	ctx context.Context,
++	reportID uuid.UUID,
++	adminID uuid.UUID,
++) error {
++	affected, err := r.queries.AssignReportForAdmin(ctx, db.AssignReportForAdminParams{
++		AdminID:  pgUUID(adminID),
++		ReportID: pgUUID(reportID),
++	})
++	if err != nil {
++		return fmt.Errorf("assign report for admin: %w", err)
++	}
++	if affected == 1 {
++		return nil
++	}
++
++	state, err := r.processingState(ctx, reportID)
++	if err != nil {
++		return err
++	}
++	if state.status != "open" {
++		return ErrAlreadyProcessed
++	}
++	if state.assigneeID != nil && *state.assigneeID == adminID {
++		return nil
++	}
++	if state.assigneeID != nil {
++		return ErrAlreadyAssigned
++	}
++
++	return errors.New("report assignment was not changed")
++}
++
++// DecideForAdmin меняет статус только у открытой жалобы, назначенной этому админу.
++// Статус, комментарий и время решения записываются одним запросом.
++func (r *Repository) DecideForAdmin(
++	ctx context.Context,
++	reportID uuid.UUID,
++	adminID uuid.UUID,
++	decision string,
++	comment string,
++) error {
++	affected, err := r.queries.DecideReportForAdmin(ctx, db.DecideReportForAdminParams{
++		Decision:          db.ReportStatus(decision),
++		ResolutionComment: comment,
++		ReportID:          pgUUID(reportID),
++		AdminID:           pgUUID(adminID),
++	})
++	if err != nil {
++		return fmt.Errorf("decide report for admin: %w", err)
++	}
++	if affected == 1 {
++		return nil
++	}
++
++	state, err := r.processingState(ctx, reportID)
++	if err != nil {
++		return err
++	}
++	if state.status != "open" {
++		return ErrAlreadyProcessed
++	}
++	if state.assigneeID == nil {
++		return ErrNotAssigned
++	}
++	if *state.assigneeID != adminID {
++		return ErrAssignedToOther
++	}
++
++	return errors.New("report decision was not changed")
++}
++
++type reportProcessingState struct {
++	status     string
++	assigneeID *uuid.UUID
++}
++
++func (r *Repository) processingState(
++	ctx context.Context,
++	reportID uuid.UUID,
++) (reportProcessingState, error) {
++	row, err := r.queries.GetReportProcessingState(ctx, pgUUID(reportID))
++	if err != nil {
++		return reportProcessingState{}, fmt.Errorf(
++			"get report processing state: %w",
++			translateError(err),
++		)
++	}
++
++	state := reportProcessingState{status: string(row.Status)}
++	if row.AssigneeID.Valid {
++		assigneeID := uuid.UUID(row.AssigneeID.Bytes)
++		state.assigneeID = &assigneeID
++	}
++
++	return state, nil
++}
++
+ func pgUUID(id uuid.UUID) pgtype.UUID {
+ 	return pgtype.UUID{Bytes: [16]byte(id), Valid: true}
+ }
+@@ -151,6 +256,9 @@ func adminReportFromListRow(row db.ListReportsForAdminRow) reportmodel.AdminRepo
+ 		row.ReportComment,
+ 		row.ReportStatus,
+ 		row.ReportCreatedAt,
++		row.ReportAssignedAt,
++		row.ReportClosedAt,
++		row.ReportResolutionComment,
+ 		row.ReporterID,
+ 		row.ReporterNickname,
+ 		row.ReporterPhotoUrl,
+@@ -175,6 +283,9 @@ func adminReportFromGetRow(row db.GetReportForAdminRow) reportmodel.AdminReport
+ 		row.ReportComment,
+ 		row.ReportStatus,
+ 		row.ReportCreatedAt,
++		row.ReportAssignedAt,
++		row.ReportClosedAt,
++		row.ReportResolutionComment,
+ 		row.ReporterID,
+ 		row.ReporterNickname,
+ 		row.ReporterPhotoUrl,
+@@ -198,6 +309,9 @@ func adminReportFromFields(
+ 	comment string,
+ 	status db.ReportStatus,
+ 	createdAt pgtype.Timestamptz,
++	assignedAt pgtype.Timestamptz,
++	closedAt pgtype.Timestamptz,
++	resolutionComment string,
+ 	reporterID pgtype.UUID,
+ 	reporterNickname string,
+ 	reporterPhoto pgtype.Text,
+@@ -237,7 +351,10 @@ func adminReportFromFields(
+ 			ID:     uuid.UUID(exchangeID.Bytes),
+ 			Status: string(exchangeStatus),
+ 		},
+-		CreatedAt: createdAt.Time,
++		CreatedAt:         createdAt.Time,
++		AssignedAt:        timePointer(assignedAt),
++		ClosedAt:          timePointer(closedAt),
++		ResolutionComment: resolutionComment,
+ 	}
+ 
+ 	if assigneeID.Valid {
+@@ -259,6 +376,14 @@ func textPointer(value pgtype.Text) *string {
+ 	return &value.String
+ }
+ 
++func timePointer(value pgtype.Timestamptz) *time.Time {
++	if !value.Valid {
++		return nil
++	}
++
++	return &value.Time
++}
++
+ func translateError(err error) error {
+ 	if errors.Is(err, pgx.ErrNoRows) {
+ 		return ErrNotFound
+diff --git a/internal/report/service/admin.go b/internal/report/service/admin.go
+index 0918316..b31d7bd 100644
+--- a/internal/report/service/admin.go
++++ b/internal/report/service/admin.go
+@@ -5,6 +5,7 @@ import (
+ 	"fmt"
+ 	"slices"
+ 	"strings"
++	"unicode/utf8"
+ 
+ 	"github.com/google/uuid"
+ 
+@@ -23,6 +24,8 @@ type AdminRepository interface {
+ 	ListForAdmin(context.Context, reportmodel.AdminFilter) ([]reportmodel.AdminReport, error)
+ 	CountForAdmin(context.Context, reportmodel.AdminFilter) (int64, error)
+ 	GetForAdmin(context.Context, uuid.UUID) (reportmodel.AdminReport, error)
++	AssignForAdmin(context.Context, uuid.UUID, uuid.UUID) error
++	DecideForAdmin(context.Context, uuid.UUID, uuid.UUID, string, string) error
+ }
+ 
+ // MessageRepository нужен только для чтения треда. AdminService намеренно не получает
+@@ -105,6 +108,67 @@ func (s *AdminService) Get(
+ 	return report, nil
+ }
+ 
++func (s *AdminService) Assign(
++	ctx context.Context,
++	reportID uuid.UUID,
++	adminID uuid.UUID,
++) (reportmodel.AdminReport, error) {
++	if reportID == uuid.Nil {
++		return reportmodel.AdminReport{}, validationError("report id is required")
++	}
++	if adminID == uuid.Nil {
++		return reportmodel.AdminReport{}, validationError("admin id is required")
++	}
++
++	if err := s.reports.AssignForAdmin(ctx, reportID, adminID); err != nil {
++		return reportmodel.AdminReport{}, fmt.Errorf("assign report: %w", err)
++	}
++
++	return s.Get(ctx, reportID)
++}
++
++func (s *AdminService) Decide(
++	ctx context.Context,
++	reportID uuid.UUID,
++	adminID uuid.UUID,
++	decision string,
++	comment string,
++) (reportmodel.AdminReport, error) {
++	if reportID == uuid.Nil {
++		return reportmodel.AdminReport{}, validationError("report id is required")
++	}
++	if adminID == uuid.Nil {
++		return reportmodel.AdminReport{}, validationError("admin id is required")
++	}
++	if decision != "resolved" && decision != "rejected" {
++		return reportmodel.AdminReport{}, validationError(
++			"decision must be one of: resolved, rejected",
++		)
++	}
++
++	comment = strings.TrimSpace(comment)
++	if comment == "" {
++		return reportmodel.AdminReport{}, validationError("comment is required")
++	}
++	if utf8.RuneCountInString(comment) > maxCommentLength {
++		return reportmodel.AdminReport{}, validationError(
++			fmt.Sprintf("comment must be at most %d characters", maxCommentLength),
++		)
++	}
++
++	if err := s.reports.DecideForAdmin(
++		ctx,
++		reportID,
++		adminID,
++		decision,
++		comment,
++	); err != nil {
++		return reportmodel.AdminReport{}, fmt.Errorf("decide report: %w", err)
++	}
++
++	return s.Get(ctx, reportID)
++}
++
+ // ListMessages сначала получает жалобу, а уже из неё — exchange_id. Поэтому админ не
+ // может передать произвольный exchange_id и читать любой чат через этот endpoint.
+ func (s *AdminService) ListMessages(
+diff --git a/internal/report/service/admin_test.go b/internal/report/service/admin_test.go
+index a9ac803..49029c1 100644
+--- a/internal/report/service/admin_test.go
++++ b/internal/report/service/admin_test.go
+@@ -12,14 +12,19 @@ import (
+ )
+ 
+ type fakeAdminRepository struct {
+-	reports   []reportmodel.AdminReport
+-	report    reportmodel.AdminReport
+-	total     int64
+-	listErr   error
+-	countErr  error
+-	getErr    error
+-	gotFilter reportmodel.AdminFilter
+-	gotID     uuid.UUID
++	reports     []reportmodel.AdminReport
++	report      reportmodel.AdminReport
++	total       int64
++	listErr     error
++	countErr    error
++	getErr      error
++	assignErr   error
++	decideErr   error
++	gotFilter   reportmodel.AdminFilter
++	gotID       uuid.UUID
++	gotAdminID  uuid.UUID
++	gotDecision string
++	gotComment  string
+ }
+ 
+ func (f *fakeAdminRepository) ListForAdmin(
+@@ -46,6 +51,30 @@ func (f *fakeAdminRepository) GetForAdmin(
+ 	return f.report, f.getErr
+ }
+ 
++func (f *fakeAdminRepository) AssignForAdmin(
++	_ context.Context,
++	reportID uuid.UUID,
++	adminID uuid.UUID,
++) error {
++	f.gotID = reportID
++	f.gotAdminID = adminID
++	return f.assignErr
++}
++
++func (f *fakeAdminRepository) DecideForAdmin(
++	_ context.Context,
++	reportID uuid.UUID,
++	adminID uuid.UUID,
++	decision string,
++	comment string,
++) error {
++	f.gotID = reportID
++	f.gotAdminID = adminID
++	f.gotDecision = decision
++	f.gotComment = comment
++	return f.decideErr
++}
++
+ type fakeMessageRepository struct {
+ 	messages      []exchangemodel.Message
+ 	err           error
+@@ -178,3 +207,74 @@ func TestAdminGetRejectsEmptyID(t *testing.T) {
+ 		t.Fatalf("Get() = %v, want %v", err, ErrValidation)
+ 	}
+ }
++
++func TestAdminAssignUsesCurrentAdministratorAndReturnsUpdatedReport(t *testing.T) {
++	t.Parallel()
++
++	reportID := uuid.New()
++	adminID := uuid.New()
++	repository := &fakeAdminRepository{report: reportmodel.AdminReport{
++		ID: reportID, Status: "open",
++	}}
++
++	report, err := NewAdmin(repository, &fakeMessageRepository{}).Assign(
++		context.Background(), reportID, adminID,
++	)
++	if err != nil {
++		t.Fatalf("Assign() = %v, want no error", err)
++	}
++	if report.ID != reportID || repository.gotID != reportID || repository.gotAdminID != adminID {
++		t.Fatalf("report = %s, repository got report/admin = %s/%s", report.ID, repository.gotID, repository.gotAdminID)
++	}
++}
++
++func TestAdminDecideTrimsCommentAndReturnsUpdatedReport(t *testing.T) {
++	t.Parallel()
++
++	reportID := uuid.New()
++	adminID := uuid.New()
++	repository := &fakeAdminRepository{report: reportmodel.AdminReport{
++		ID: reportID, Status: "resolved",
++	}}
++
++	report, err := NewAdmin(repository, &fakeMessageRepository{}).Decide(
++		context.Background(), reportID, adminID, "resolved", "  нарушение подтверждено  ",
++	)
++	if err != nil {
++		t.Fatalf("Decide() = %v, want no error", err)
++	}
++	if report.Status != "resolved" || repository.gotDecision != "resolved" ||
++		repository.gotComment != "нарушение подтверждено" {
++		t.Fatalf("report/decision/comment = %q/%q/%q", report.Status, repository.gotDecision, repository.gotComment)
++	}
++}
++
++func TestAdminDecideValidatesInput(t *testing.T) {
++	t.Parallel()
++
++	tests := []struct {
++		name     string
++		reportID uuid.UUID
++		adminID  uuid.UUID
++		decision string
++		comment  string
++	}{
++		{name: "empty report", adminID: uuid.New(), decision: "resolved", comment: "ok"},
++		{name: "empty admin", reportID: uuid.New(), decision: "resolved", comment: "ok"},
++		{name: "invalid decision", reportID: uuid.New(), adminID: uuid.New(), decision: "open", comment: "ok"},
++		{name: "empty comment", reportID: uuid.New(), adminID: uuid.New(), decision: "rejected", comment: "  "},
++		{name: "long comment", reportID: uuid.New(), adminID: uuid.New(), decision: "resolved", comment: string(make([]rune, maxCommentLength+1))},
++	}
++
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			t.Parallel()
++			_, err := NewAdmin(&fakeAdminRepository{}, &fakeMessageRepository{}).Decide(
++				context.Background(), test.reportID, test.adminID, test.decision, test.comment,
++			)
++			if !errors.Is(err, ErrValidation) {
++				t.Fatalf("Decide() = %v, want %v", err, ErrValidation)
++			}
++		})
++	}
++}
+diff --git a/internal/report/service/service.go b/internal/report/service/service.go
+index 7ca6dbc..331d2ef 100644
+--- a/internal/report/service/service.go
++++ b/internal/report/service/service.go
+@@ -26,10 +26,14 @@ const (
+ var reasons = []string{"spam", "abuse", "other"}
+ 
+ var (
+-	ErrValidation = errors.New("validation error")
+-	ErrForbidden  = errors.New("report is not allowed")
+-	ErrNotFound   = reportrepository.ErrNotFound
+-	ErrDuplicate  = reportrepository.ErrDuplicate
++	ErrValidation       = errors.New("validation error")
++	ErrForbidden        = errors.New("report is not allowed")
++	ErrNotFound         = reportrepository.ErrNotFound
++	ErrDuplicate        = reportrepository.ErrDuplicate
++	ErrAlreadyAssigned  = reportrepository.ErrAlreadyAssigned
++	ErrNotAssigned      = reportrepository.ErrNotAssigned
++	ErrAssignedToOther  = reportrepository.ErrAssignedToOther
++	ErrAlreadyProcessed = reportrepository.ErrAlreadyProcessed
+ )
+ 
+ type Repository interface {
+diff --git a/migrations/00015_report_processing.sql b/migrations/00015_report_processing.sql
+new file mode 100644
+index 0000000..024a6f6
+--- /dev/null
++++ b/migrations/00015_report_processing.sql
+@@ -0,0 +1,37 @@
++-- +goose Up
++
++ALTER TABLE reports
++    ADD COLUMN assigned_at timestamptz,
++    ADD COLUMN closed_at timestamptz,
++    ADD COLUMN resolution_comment text NOT NULL DEFAULT ''
++        CHECK (char_length(resolution_comment) <= 2000);
++
++-- Сохраняем совместимость с уже существующими назначенными и закрытыми жалобами.
++UPDATE reports
++SET assigned_at = created_at
++WHERE assignee_id IS NOT NULL;
++
++UPDATE reports
++SET closed_at = created_at
++WHERE status IN ('resolved', 'rejected');
++
++ALTER TABLE reports
++    ADD CONSTRAINT reports_closed_state_check CHECK (
++        (status = 'open' AND closed_at IS NULL)
++        OR
++        (status IN ('resolved', 'rejected') AND closed_at IS NOT NULL)
++    );
++
++-- Нужен для фильтра «мои жалобы» и проверки уже назначенной очереди.
++CREATE INDEX reports_assignee_id_idx ON reports (assignee_id, created_at, id)
++WHERE assignee_id IS NOT NULL;
++
++-- +goose Down
++
++DROP INDEX reports_assignee_id_idx;
++
++ALTER TABLE reports
++    DROP CONSTRAINT reports_closed_state_check,
++    DROP COLUMN resolution_comment,
++    DROP COLUMN closed_at,
++    DROP COLUMN assigned_at;
+diff --git a/queries/reports.sql b/queries/reports.sql
+index 101921f..e049ac8 100644
+--- a/queries/reports.sql
++++ b/queries/reports.sql
+@@ -36,6 +36,9 @@ SELECT
+     report.comment    AS report_comment,
+     report.status     AS report_status,
+     report.created_at AS report_created_at,
++    report.assigned_at AS report_assigned_at,
++    report.closed_at AS report_closed_at,
++    report.resolution_comment AS report_resolution_comment,
+     reporter.id        AS reporter_id,
+     reporter.nickname  AS reporter_nickname,
+     reporter.photo_url AS reporter_photo_url,
+@@ -84,6 +87,9 @@ SELECT
+     report.comment    AS report_comment,
+     report.status     AS report_status,
+     report.created_at AS report_created_at,
++    report.assigned_at AS report_assigned_at,
++    report.closed_at AS report_closed_at,
++    report.resolution_comment AS report_resolution_comment,
+     reporter.id        AS reporter_id,
+     reporter.nickname  AS reporter_nickname,
+     reporter.photo_url AS reporter_photo_url,
+@@ -110,3 +116,33 @@ JOIN chains AS exchange
+ LEFT JOIN users AS assignee
+     ON assignee.id = report.assignee_id
+ WHERE report.id = sqlc.arg(report_id);
++
++-- Назначение — один условный UPDATE. Два администратора могут нажать кнопку одновременно,
++-- но строку изменит только один: после его UPDATE assignee_id уже не NULL.
++-- name: AssignReportForAdmin :execrows
++UPDATE reports
++SET
++    assignee_id = sqlc.arg(admin_id),
++    assigned_at = now()
++WHERE id = sqlc.arg(report_id)
++  AND status = 'open'
++  AND assignee_id IS NULL;
++
++-- Решение может принять только текущий исполнитель и только пока жалоба open.
++-- status и время закрытия меняются одним атомарным запросом.
++-- name: DecideReportForAdmin :execrows
++UPDATE reports
++SET
++    status = sqlc.arg(decision),
++    closed_at = now(),
++    resolution_comment = sqlc.arg(resolution_comment)
++WHERE id = sqlc.arg(report_id)
++  AND status = 'open'
++  AND assignee_id = sqlc.arg(admin_id);
++
++-- Вызывается только если условный UPDATE не изменил строку. Нужен, чтобы отличить 404
++-- от конфликтов «уже назначена», «не назначена» и «уже закрыта».
++-- name: GetReportProcessingState :one
++SELECT status, assignee_id
++FROM reports
++WHERE id = sqlc.arg(report_id);
