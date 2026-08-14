@@ -35,6 +35,16 @@
 - [#81 — глобальные блокировки и audit log](https://github.com/sweetlife999/chain-of-trades-avito/pull/81)
 - [#97 — завершение доставки администратором](https://github.com/sweetlife999/chain-of-trades-avito/pull/97)
 - [#100 — очередь обменов на доставке](https://github.com/sweetlife999/chain-of-trades-avito/pull/100)
+- [#131 — гибридный AI-антискам и очередь модерации](https://github.com/sweetlife999/chain-of-trades-avito/pull/131)
+
+## Персонализация поиска
+
+- [#136 — фильтры цепочки, рейтинга и надёжности](https://github.com/sweetlife999/chain-of-trades-avito/pull/136)
+
+## AI и развитие маскота
+
+- [#138 — опыт и уровни маскота](https://github.com/sweetlife999/chain-of-trades-avito/pull/138)
+- [#140 — AI-помощник создания и редактирования объявления](https://github.com/sweetlife999/chain-of-trades-avito/pull/140)
 
 ## Сквозные функции
 

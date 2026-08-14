@@ -1,6 +1,6 @@
 # Мои коммиты
 
-Ниже перечислены 65 non-merge-коммитов, вошедших в итоговый MVP. Каждая ссылка ведёт на соответствующий commit в командном репозитории.
+Ниже перечислены 78 non-merge-коммитов, вошедших в актуальную версию проекта. Каждая ссылка ведёт на соответствующий commit в командном репозитории.
 
 - [52ac9a493412](https://github.com/sweetlife999/chain-of-trades-avito/commit/52ac9a493412fec337ff6b467c8611e99191500a) — 2026-08-04 — `feat: add user create read update API`
 - [f911643b0033](https://github.com/sweetlife999/chain-of-trades-avito/commit/f911643b0033cd53139db7b2c4b0ca2564cd7206) — 2026-08-04 — `docs: add users CRU documentation`
@@ -67,3 +67,16 @@
 - [e435f02e020a](https://github.com/sweetlife999/chain-of-trades-avito/commit/e435f02e020a0e5f11f9c2abf66ca859436268c4) — 2026-08-10 — `feat(admin): add support chat workspace`
 - [84e6d31d3031](https://github.com/sweetlife999/chain-of-trades-avito/commit/84e6d31d303154b04ed296b88573bd218268c29c) — 2026-08-10 — `docs: prepare project overview for semifinal`
 - [b6db9f19e630](https://github.com/sweetlife999/chain-of-trades-avito/commit/b6db9f19e63016256d9874f9432542689f154e0f) — 2026-08-10 — `docs: describe team responsibilities and contributions`
+- [203af7c7444a](https://github.com/sweetlife999/chain-of-trades-avito/commit/203af7c7444a93f9e0bf4776fd8e5bb6df36e28c) — 2026-08-13 — `feat(antiscam): add persistent analysis queue`
+- [20efb884fa2f](https://github.com/sweetlife999/chain-of-trades-avito/commit/20efb884fa2f3261891820ce39140de33a9f6972) — 2026-08-13 — `feat(antiscam): implement hybrid AI analyzer`
+- [e907e4e162ed](https://github.com/sweetlife999/chain-of-trades-avito/commit/e907e4e162ed43b549a292b52754c2efd12aca71) — 2026-08-13 — `feat(admin): add antiscam moderation API`
+- [6fc9d094c941](https://github.com/sweetlife999/chain-of-trades-avito/commit/6fc9d094c94199da11beb23a375c9fee9f4be2fb) — 2026-08-13 — `feat(frontend): add antiscam admin queue`
+- [fbbe5203b0b4](https://github.com/sweetlife999/chain-of-trades-avito/commit/fbbe5203b0b40ebd4251ff9e4129aed84615c8e9) — 2026-08-14 — `feat(search): add exchange search filters`
+- [fab50d4ec386](https://github.com/sweetlife999/chain-of-trades-avito/commit/fab50d4ec386bd4bf49564b484db09a764b67a89) — 2026-08-14 — `fix(migrations): renumber AI antiscam schema`
+- [dd8b074c0a1d](https://github.com/sweetlife999/chain-of-trades-avito/commit/dd8b074c0a1df68dacf619d8d55b39fc587bc055) — 2026-08-14 — `fix(migrations): reserve filter schema version`
+- [7a59dcea8435](https://github.com/sweetlife999/chain-of-trades-avito/commit/7a59dcea8435c2c51cfaecf0e9a22f46ddb395b5) — 2026-08-14 — `test(items): include search filter defaults`
+- [1fb2e036a92c](https://github.com/sweetlife999/chain-of-trades-avito/commit/1fb2e036a92c2ff812ff44b20398f6b27c691d10) — 2026-08-14 — `feat(mascot): add experience and level progression`
+- [43c740894c0b](https://github.com/sweetlife999/chain-of-trades-avito/commit/43c740894c0bce6cbb13427c68b52a3753a901ca) — 2026-08-14 — `fix(mascot): satisfy staticcheck for experience constants`
+- [30a9dd6b49cd](https://github.com/sweetlife999/chain-of-trades-avito/commit/30a9dd6b49cd149b177adbbd7995f8e8afe7f522) — 2026-08-14 — `feat(ai): add asynchronous item suggestion service`
+- [7b854c47cc39](https://github.com/sweetlife999/chain-of-trades-avito/commit/7b854c47cc392b31b436b2072290844b210f0130) — 2026-08-14 — `feat(frontend): add AI assistant to item forms`
+- [0b2a3d055bd5](https://github.com/sweetlife999/chain-of-trades-avito/commit/0b2a3d055bd51f3e3beb7b8d4e0184ae896a740c) — 2026-08-14 — `docs(ai): document item assistant API`

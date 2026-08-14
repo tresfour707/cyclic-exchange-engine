@@ -1,0 +1,373 @@
+From 6fc9d094c94199da11beb23a375c9fee9f4be2fb Mon Sep 17 00:00:00 2001
+From: tresfour707 <businessqq34@outlook.com>
+Date: Thu, 13 Aug 2026 14:26:47 +0900
+Subject: [PATCH] feat(frontend): add antiscam admin queue
+
+
+diff --git a/frontend/src/Api/admin/admin.ts b/frontend/src/Api/admin/admin.ts
+index 017346b..04f71d9 100644
+--- a/frontend/src/Api/admin/admin.ts
++++ b/frontend/src/Api/admin/admin.ts
+@@ -2,6 +2,10 @@ import axios from "axios";
+ 
+ import api from "../client";
+ import {
++  AdminAntiscamCaseSchema,
++  AdminAntiscamCasesSchema,
++  AdminAntiscamMessagesSchema,
++  AdminAntiscamParamsSchema,
+   AdminAuditLogParamsSchema,
+   AdminAuditLogSchema,
+   AdminExchangesParamsSchema,
+@@ -21,6 +25,10 @@ import {
+   UpdatePickupPointSchema,
+   type TAdminAuditLog,
+   type TAdminAuditLogParams,
++  type TAdminAntiscamCase,
++  type TAdminAntiscamCases,
++  type TAdminAntiscamMessages,
++  type TAdminAntiscamParams,
+   type TAdminExchanges,
+   type TAdminExchangesParams,
+   type TAdminReport,
+@@ -37,6 +45,44 @@ import {
+   type TUpdatePickupPoint,
+ } from "./admin.types";
+ 
++export const getAdminAntiscamCases = async (
++  request: TAdminAntiscamParams = {},
++): Promise<TAdminAntiscamCases> => {
++  const params = AdminAntiscamParamsSchema.parse(request);
++  const { data } = await api.get("/admin/antiscam/cases", { params });
++  return AdminAntiscamCasesSchema.parse(data);
++};
++
++export const getAdminAntiscamCase = async (
++  id: string,
++): Promise<TAdminAntiscamCase> => {
++  const { data } = await api.get(`/admin/antiscam/cases/${id}`);
++  return AdminAntiscamCaseSchema.parse(data);
++};
++
++export const getAdminAntiscamMessages = async (
++  id: string,
++): Promise<TAdminAntiscamMessages> => {
++  const { data } = await api.get(`/admin/antiscam/cases/${id}/messages`);
++  return AdminAntiscamMessagesSchema.parse(data);
++};
++
++const decideAdminAntiscamCase = async (
++  id: string,
++  action: "confirm" | "dismiss",
++  comment: string,
++): Promise<TAdminAntiscamCase> => {
++  const { data } = await api.post(`/admin/antiscam/cases/${id}/${action}`, {
++    comment,
++  });
++  return AdminAntiscamCaseSchema.parse(data);
++};
++
++export const confirmAdminAntiscamCase = (id: string, comment: string) =>
++  decideAdminAntiscamCase(id, "confirm", comment);
++export const dismissAdminAntiscamCase = (id: string, comment: string) =>
++  decideAdminAntiscamCase(id, "dismiss", comment);
++
+ export const getAdminErrorMessage = (
+   error: unknown,
+   fallback: string,
+diff --git a/frontend/src/Api/admin/admin.types.ts b/frontend/src/Api/admin/admin.types.ts
+index d6ba398..98cd90b 100644
+--- a/frontend/src/Api/admin/admin.types.ts
++++ b/frontend/src/Api/admin/admin.types.ts
+@@ -140,6 +140,58 @@ export const AdminReportMessagesSchema = z.object({
+   report_id: z.string(),
+ });
+ 
++export const AdminAntiscamStatusSchema = z.enum([
++  "open",
++  "resolved",
++  "dismissed",
++]);
++export const AdminAntiscamCategorySchema = z.enum([
++  "credentials",
++  "external_payment",
++  "external_contact",
++  "phishing",
++  "pressure",
++  "other",
++]);
++export const AdminAntiscamCaseSchema = z.object({
++  id: z.string(),
++  exchange_id: z.string(),
++  suspect: AdminReportUserSchema,
++  status: AdminAntiscamStatusSchema,
++  risk: z.number().int().min(0).max(100),
++  category: AdminAntiscamCategorySchema,
++  reason: z.string(),
++  reviewer: AdminReportUserSchema.nullable().optional(),
++  decision: z.enum(["confirmed", "false_positive"]).nullable().optional(),
++  resolution_comment: z.string(),
++  latest_evidence: z.object({
++    id: z.string(),
++    body: z.string(),
++    created_at: z.string(),
++  }),
++  evidence_count: z.number().int().positive(),
++  created_at: z.string(),
++  updated_at: z.string(),
++  closed_at: z.string().nullable().optional(),
++});
++export const AdminAntiscamCasesSchema = z.object({
++  cases: z.array(AdminAntiscamCaseSchema),
++  pagination: AdminReportsPaginationSchema,
++});
++export const AdminAntiscamParamsSchema = z.object({
++  status: AdminAntiscamStatusSchema.optional(),
++  category: AdminAntiscamCategorySchema.optional(),
++  min_risk: z.number().int().min(0).max(100).default(0),
++  limit: z.number().int().min(1).max(100).default(20),
++  offset: z.number().int().nonnegative().default(0),
++});
++export const AdminAntiscamMessagesSchema = z.object({
++  case_id: z.string(),
++  exchange_id: z.string(),
++  evidence_message_ids: z.array(z.string()),
++  messages: ExchangeMessagesSchema,
++});
++
+ export const AdminAuditEntrySchema = z.object({
+   action: z.string(),
+   admin_id: z.string(),
+@@ -207,6 +259,12 @@ export type TAdminReports = z.infer<typeof AdminReportsSchema>;
+ export type TAdminReportsParams = z.input<typeof AdminReportsParamsSchema>;
+ export type TAdminReportDecision = z.infer<typeof AdminReportDecisionSchema>;
+ export type TAdminReportMessages = z.infer<typeof AdminReportMessagesSchema>;
++export type TAdminAntiscamStatus = z.infer<typeof AdminAntiscamStatusSchema>;
++export type TAdminAntiscamCategory = z.infer<typeof AdminAntiscamCategorySchema>;
++export type TAdminAntiscamCase = z.infer<typeof AdminAntiscamCaseSchema>;
++export type TAdminAntiscamCases = z.infer<typeof AdminAntiscamCasesSchema>;
++export type TAdminAntiscamParams = z.input<typeof AdminAntiscamParamsSchema>;
++export type TAdminAntiscamMessages = z.infer<typeof AdminAntiscamMessagesSchema>;
+ export type TAdminAuditEntry = z.infer<typeof AdminAuditEntrySchema>;
+ export type TAdminAuditLog = z.infer<typeof AdminAuditLogSchema>;
+ export type TAdminAuditLogParams = z.input<typeof AdminAuditLogParamsSchema>;
+diff --git a/frontend/src/Components/Widgets/Admin/Admin/Admin.tsx b/frontend/src/Components/Widgets/Admin/Admin/Admin.tsx
+index cbee6ba..f470f61 100644
+--- a/frontend/src/Components/Widgets/Admin/Admin/Admin.tsx
++++ b/frontend/src/Components/Widgets/Admin/Admin/Admin.tsx
+@@ -7,6 +7,7 @@ import { AdminReports } from "../AdminReports/AdminReports";
+ import { AdminExchangeDelivery } from "../AdminExchangeDelivery/AdminExchangeDelivery";
+ import { AdminAuditLog } from "../AdminAuditLog/AdminAuditLog";
+ import { AdminSupport } from "../AdminSupport/AdminSupport";
++import { AdminAntiscam } from "../AdminAntiscam/AdminAntiscam";
+ import styles from "./Styles.module.scss";
+ 
+ type TAdminSection =
+@@ -15,13 +16,15 @@ type TAdminSection =
+   | "pickup-points"
+   | "reports"
+   | "audit"
+-  | "support";
++  | "support"
++  | "antiscam";
+ 
+ const sections: Array<{ id: TAdminSection; label: string }> = [
+   { id: "statistics", label: "Статистика" },
+   { id: "delivery", label: "Завершение доставки" },
+   { id: "pickup-points", label: "Пункты выдачи" },
+   { id: "reports", label: "Жалобы пользователей" },
++  { id: "antiscam", label: "AI-антискам" },
+   { id: "support", label: "Поддержка" },
+   { id: "audit", label: "История действий админов" },
+ ];
+@@ -73,6 +76,7 @@ const AdminComponent = () => {
+         {activeSection === "delivery" && <AdminExchangeDelivery />}
+         {activeSection === "pickup-points" && <PickupPoints />}
+         {activeSection === "reports" && <AdminReports />}
++        {activeSection === "antiscam" && <AdminAntiscam />}
+         {activeSection === "support" && <AdminSupport />}
+         {activeSection === "audit" && <AdminAuditLog />}
+       </div>
+diff --git a/frontend/src/Components/Widgets/Admin/AdminAntiscam/AdminAntiscam.tsx b/frontend/src/Components/Widgets/Admin/AdminAntiscam/AdminAntiscam.tsx
+new file mode 100644
+index 0000000..ea38c28
+--- /dev/null
++++ b/frontend/src/Components/Widgets/Admin/AdminAntiscam/AdminAntiscam.tsx
+@@ -0,0 +1,140 @@
++import { useState } from "react";
++import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
++import { AlertTriangle, Bot, CheckCircle2, MessageSquareText, ShieldX, X } from "lucide-react";
++
++import {
++  confirmAdminAntiscamCase,
++  dismissAdminAntiscamCase,
++  getAdminAntiscamCases,
++  getAdminAntiscamMessages,
++  getAdminErrorMessage,
++} from "../../../../Api/admin/admin";
++import type {
++  TAdminAntiscamCategory,
++  TAdminAntiscamStatus,
++} from "../../../../Api/admin/admin.types";
++import { Button } from "../../../UI/Button/Button";
++import { Loader } from "../../../UI/Loader/Loader";
++import styles from "./Styles.module.scss";
++
++type TStatus = "all" | TAdminAntiscamStatus;
++type TCategory = "all" | TAdminAntiscamCategory;
++
++const categoryLabels: Record<TAdminAntiscamCategory, string> = {
++  credentials: "Секретные данные",
++  external_payment: "Оплата вне сервиса",
++  external_contact: "Увод из сервиса",
++  phishing: "Подозрительная ссылка",
++  pressure: "Давление и срочность",
++  other: "Другое",
++};
++
++const statusLabels = {
++  open: "Открыто",
++  resolved: "Нарушение",
++  dismissed: "Ложное срабатывание",
++} as const;
++
++const formatDate = (value: string) =>
++  new Intl.DateTimeFormat("ru-RU", { dateStyle: "medium", timeStyle: "short" }).format(new Date(value));
++
++export const AdminAntiscam = () => {
++  const [status, setStatus] = useState<TStatus>("open");
++  const [category, setCategory] = useState<TCategory>("all");
++  const [selectedId, setSelectedId] = useState<string | null>(null);
++  const [comment, setComment] = useState("");
++  const queryClient = useQueryClient();
++  const casesQuery = useQuery({
++    queryKey: ["admin", "antiscam", { status, category }],
++    queryFn: () => getAdminAntiscamCases({
++      status: status === "all" ? undefined : status,
++      category: category === "all" ? undefined : category,
++      limit: 50,
++    }),
++    refetchInterval: 15_000,
++    retry: false,
++  });
++  const selected = casesQuery.data?.cases.find(({ id }) => id === selectedId);
++  const messagesQuery = useQuery({
++    queryKey: ["admin", "antiscam", selectedId, "messages"],
++    queryFn: () => getAdminAntiscamMessages(selectedId!),
++    enabled: Boolean(selectedId),
++    retry: false,
++  });
++  const decideMutation = useMutation({
++    mutationFn: (action: "confirm" | "dismiss") =>
++      action === "confirm"
++        ? confirmAdminAntiscamCase(selectedId!, comment.trim())
++        : dismissAdminAntiscamCase(selectedId!, comment.trim()),
++    onSuccess: async () => {
++      setComment("");
++      setSelectedId(null);
++      await queryClient.invalidateQueries({ queryKey: ["admin", "antiscam"] });
++    },
++  });
++  const evidenceIDs = new Set(messagesQuery.data?.evidence_message_ids ?? []);
++
++  return (
++    <section className={styles.antiscam} aria-labelledby="admin-antiscam-title">
++      <header className={styles.antiscam__header}>
++        <div className={styles.antiscam__heading}>
++          <Bot aria-hidden="true" />
++          <div>
++            <h2 id="admin-antiscam-title">AI-антискам</h2>
++            <p>Модель и правила отмечают риск, окончательное решение принимает администратор.</p>
++          </div>
++        </div>
++        <strong>Найдено: {casesQuery.data?.pagination.total ?? 0}</strong>
++      </header>
++
++      <div className={styles.antiscam__filters}>
++        <label>Статус<select value={status} onChange={(event) => setStatus(event.target.value as TStatus)}><option value="all">Все</option><option value="open">Открытые</option><option value="resolved">Подтверждённые</option><option value="dismissed">Ложные</option></select></label>
++        <label>Категория<select value={category} onChange={(event) => setCategory(event.target.value as TCategory)}><option value="all">Все</option>{Object.entries(categoryLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
++      </div>
++
++      {casesQuery.isPending && <Loader text="Загружаем AI-подозрения..." />}
++      {casesQuery.isError && <p className={styles.antiscam__state} role="alert"><AlertTriangle /> Не удалось загрузить очередь антискама.</p>}
++      {!casesQuery.isPending && (casesQuery.data?.cases.length ?? 0) === 0 && <p className={styles.antiscam__state}>Подозрений по выбранным фильтрам нет.</p>}
++      <div className={styles.antiscam__list}>
++        {casesQuery.data?.cases.map((item) => (
++          <button key={item.id} type="button" className={styles.antiscam__card} onClick={() => { setSelectedId(item.id); setComment(""); }}>
++            <div className={styles.antiscam__cardTop}><span className={styles[`antiscam__risk_${item.risk >= 80 ? "high" : "medium"}`]}>Риск {item.risk}%</span><span>{statusLabels[item.status]}</span><time>{formatDate(item.updated_at)}</time></div>
++            <strong>{categoryLabels[item.category]}</strong>
++            <blockquote>{item.latest_evidence.body}</blockquote>
++            <span>{item.suspect.nickname} · сигналов: {item.evidence_count}</span>
++          </button>
++        ))}
++      </div>
++
++      {selected && (
++        <div className={styles.antiscam__overlay} onMouseDown={(event) => {
++          if (event.target === event.currentTarget && !decideMutation.isPending) {
++            setSelectedId(null);
++          }
++        }}>
++          <section className={styles.antiscam__details} role="dialog" aria-modal="true" aria-labelledby="antiscam-case-title">
++            <header><div><span>AI-подозрение · риск {selected.risk}%</span><h3 id="antiscam-case-title">{categoryLabels[selected.category]}</h3></div><button type="button" aria-label="Закрыть" onClick={() => setSelectedId(null)}><X /></button></header>
++            <p className={styles.antiscam__reason}>{selected.reason}</p>
++            <p>Пользователь: <strong>{selected.suspect.nickname}</strong></p>
++            <a href={`/exchanges/${selected.exchange_id}`}>Открыть обмен</a>
++            <div className={styles.antiscam__conversation}>
++              <h4><MessageSquareText /> Переписка</h4>
++              {messagesQuery.isPending && <Loader text="Загружаем переписку..." />}
++              {messagesQuery.data?.messages.map((message) => (
++                <article key={message.id} className={evidenceIDs.has(message.id) ? styles.antiscam__evidence : ""}>
++                  <div><strong>{message.author?.nickname ?? "Событие обмена"}</strong>{evidenceIDs.has(message.id) && <span>AI-сигнал</span>}<time>{formatDate(message.created_at)}</time></div>
++                  <p>{message.body ?? message.kind}</p>
++                </article>
++              ))}
++            </div>
++            {selected.status === "open" && <div className={styles.antiscam__decision}>
++              <label>Комментарий администратора<textarea value={comment} onChange={(event) => setComment(event.target.value)} rows={3} placeholder="Почему это нарушение или ложное срабатывание" /></label>
++              {decideMutation.isError && <p role="alert">{getAdminErrorMessage(decideMutation.error, "Не удалось сохранить решение")}</p>}
++              <div><Button color="danger" disabled={!comment.trim() || decideMutation.isPending} onClick={() => decideMutation.mutate("confirm")}><CheckCircle2 /> Подтвердить нарушение</Button><Button color="light" disabled={!comment.trim() || decideMutation.isPending} onClick={() => decideMutation.mutate("dismiss")}><ShieldX /> Ложное срабатывание</Button></div>
++            </div>}
++          </section>
++        </div>
++      )}
++    </section>
++  );
++};
+diff --git a/frontend/src/Components/Widgets/Admin/AdminAntiscam/Styles.module.scss b/frontend/src/Components/Widgets/Admin/AdminAntiscam/Styles.module.scss
+new file mode 100644
+index 0000000..ecccbef
+--- /dev/null
++++ b/frontend/src/Components/Widgets/Admin/AdminAntiscam/Styles.module.scss
+@@ -0,0 +1,31 @@
++.antiscam { display: grid; gap: 20px; color: #17212b; }
++.antiscam__header, .antiscam__heading, .antiscam__cardTop, .antiscam__details header, .antiscam__conversation h4, .antiscam__conversation article div, .antiscam__decision > div { display: flex; align-items: center; gap: 12px; }
++.antiscam__header { justify-content: space-between; }
++.antiscam__heading h2, .antiscam__heading p, .antiscam__details h3, .antiscam__conversation h4 { margin: 0; }
++.antiscam__heading p { margin-top: 4px; color: #667085; }
++.antiscam__filters { display: flex; flex-wrap: wrap; gap: 16px; padding: 16px; border-radius: 16px; background: #f7f9f8; }
++.antiscam__filters label, .antiscam__decision label { display: grid; gap: 6px; font-weight: 600; }
++.antiscam__filters select, .antiscam__decision textarea { min-width: 220px; padding: 10px 12px; border: 1px solid #d0d5dd; border-radius: 10px; background: white; font: inherit; }
++.antiscam__list { display: grid; gap: 12px; }
++.antiscam__card { display: grid; gap: 10px; width: 100%; padding: 18px; text-align: left; border: 1px solid #dfe5e2; border-radius: 16px; background: white; cursor: pointer; }
++.antiscam__card:hover { border-color: #00a86b; box-shadow: 0 7px 20px rgb(16 24 40 / 7%); }
++.antiscam__cardTop time { margin-left: auto; color: #667085; }
++.antiscam__card blockquote { margin: 0; padding: 10px 12px; border-left: 3px solid #ffb020; background: #fff8e7; }
++.antiscam__risk_high, .antiscam__risk_medium { padding: 5px 9px; border-radius: 999px; font-weight: 700; }
++.antiscam__risk_high { color: #a11919; background: #ffeded; }
++.antiscam__risk_medium { color: #8a5500; background: #fff1cf; }
++.antiscam__state { display: flex; align-items: center; justify-content: center; gap: 8px; min-height: 130px; color: #667085; }
++.antiscam__overlay { position: fixed; inset: 0; z-index: 50; display: grid; place-items: center; padding: 20px; background: rgb(10 20 30 / 55%); }
++.antiscam__details { width: min(820px, 100%); max-height: 90vh; overflow: auto; padding: 24px; border-radius: 20px; background: white; box-shadow: 0 24px 80px rgb(0 0 0 / 25%); }
++.antiscam__details header { justify-content: space-between; }
++.antiscam__details header button { border: 0; background: transparent; cursor: pointer; }
++.antiscam__reason { padding: 12px; border-radius: 12px; background: #fff8e7; }
++.antiscam__conversation { display: grid; gap: 10px; margin-top: 20px; }
++.antiscam__conversation article { padding: 12px; border: 1px solid #e5e7eb; border-radius: 12px; }
++.antiscam__conversation article p { margin: 8px 0 0; }
++.antiscam__conversation article time { margin-left: auto; color: #667085; }
++.antiscam__conversation article span { padding: 3px 7px; border-radius: 999px; color: #a11919; background: #ffeded; font-size: 12px; }
++.antiscam__evidence { border-color: #f04438 !important; background: #fff8f7; }
++.antiscam__decision { display: grid; gap: 12px; margin-top: 20px; padding-top: 20px; border-top: 1px solid #e5e7eb; }
++.antiscam__decision textarea { min-width: 0; resize: vertical; }
++@media (max-width: 640px) { .antiscam__header, .antiscam__cardTop { align-items: flex-start; flex-direction: column; } .antiscam__cardTop time { margin-left: 0; } .antiscam__decision > div { align-items: stretch; flex-direction: column; } }

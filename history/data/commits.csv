@@ -64,3 +64,16 @@ sequence,sha,date,author,email,subject,additions,deletions,files_changed,patch
 63,e435f02e020a0e5f11f9c2abf66ca859436268c4,2026-08-10,tresfour707,businessqq34@outlook.com,feat(admin): add support chat workspace,237,5,3,patches/063-e435f02e020a.patch
 64,84e6d31d303154b04ed296b88573bd218268c29c,2026-08-10,tresfour707,businessqq34@outlook.com,docs: prepare project overview for semifinal,158,41,1,patches/064-84e6d31d3031.patch
 65,b6db9f19e63016256d9874f9432542689f154e0f,2026-08-10,tresfour707,businessqq34@outlook.com,docs: describe team responsibilities and contributions,265,0,2,patches/065-b6db9f19e630.patch
+66,203af7c7444a93f9e0bf4776fd8e5bb6df36e28c,2026-08-13,tresfour707,businessqq34@outlook.com,feat(antiscam): add persistent analysis queue,1034,0,6,patches/066-203af7c7444a.patch
+67,20efb884fa2f3261891820ce39140de33a9f6972,2026-08-13,tresfour707,businessqq34@outlook.com,feat(antiscam): implement hybrid AI analyzer,928,1,8,patches/067-20efb884fa2f.patch
+68,e907e4e162ed43b549a292b52754c2efd12aca71,2026-08-13,tresfour707,businessqq34@outlook.com,feat(admin): add antiscam moderation API,1274,10,6,patches/068-e907e4e162ed.patch
+69,6fc9d094c94199da11beb23a375c9fee9f4be2fb,2026-08-13,tresfour707,businessqq34@outlook.com,feat(frontend): add antiscam admin queue,280,1,5,patches/069-6fc9d094c941.patch
+70,fbbe5203b0b40ebd4251ff9e4129aed84615c8e9,2026-08-14,tresfour707,businessqq34@outlook.com,feat(search): add exchange search filters,1010,155,28,patches/070-fbbe5203b0b4.patch
+71,fab50d4ec386bd4bf49564b484db09a764b67a89,2026-08-14,tresfour707,businessqq34@outlook.com,fix(migrations): renumber AI antiscam schema,0,0,1,patches/071-fab50d4ec386.patch
+72,dd8b074c0a1df68dacf619d8d55b39fc587bc055,2026-08-14,tresfour707,businessqq34@outlook.com,fix(migrations): reserve filter schema version,0,0,1,patches/072-dd8b074c0a1d.patch
+73,7a59dcea8435c2c51cfaecf0e9a22f46ddb395b5,2026-08-14,tresfour707,businessqq34@outlook.com,test(items): include search filter defaults,36,26,1,patches/073-7a59dcea8435.patch
+74,1fb2e036a92c2ff812ff44b20398f6b27c691d10,2026-08-14,tresfour707,businessqq34@outlook.com,feat(mascot): add experience and level progression,578,17,18,patches/074-1fb2e036a92c.patch
+75,43c740894c0bce6cbb13427c68b52a3753a901ca,2026-08-14,tresfour707,businessqq34@outlook.com,fix(mascot): satisfy staticcheck for experience constants,1,1,1,patches/075-43c740894c0b.patch
+76,30a9dd6b49cd149b177adbbd7995f8e8afe7f522,2026-08-14,tresfour707,businessqq34@outlook.com,feat(ai): add asynchronous item suggestion service,1008,7,8,patches/076-30a9dd6b49cd.patch
+77,7b854c47cc392b31b436b2072290844b210f0130,2026-08-14,tresfour707,businessqq34@outlook.com,feat(frontend): add AI assistant to item forms,274,0,6,patches/077-7b854c47cc39.patch
+78,0b2a3d055bd51f3e3beb7b8d4e0184ae896a740c,2026-08-14,tresfour707,businessqq34@outlook.com,docs(ai): document item assistant API,526,9,4,patches/078-0b2a3d055bd5.patch

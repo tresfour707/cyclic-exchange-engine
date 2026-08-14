@@ -1,0 +1,19 @@
+From 43c740894c0bce6cbb13427c68b52a3753a901ca Mon Sep 17 00:00:00 2001
+From: tresfour707 <businessqq34@outlook.com>
+Date: Fri, 14 Aug 2026 01:42:51 +0900
+Subject: [PATCH] fix(mascot): satisfy staticcheck for experience constants
+
+
+diff --git a/internal/user/model/experience.go b/internal/user/model/experience.go
+index f982310..ad2c080 100644
+--- a/internal/user/model/experience.go
++++ b/internal/user/model/experience.go
+@@ -4,7 +4,7 @@ const (
+ 	// ExperiencePerCompletedDeal keeps the progression tied to the only action
+ 	// that cannot be rolled back or farmed by accepting and cancelling a deal.
+ 	ExperiencePerCompletedDeal int32 = 100
+-	MaxExperienceLevel               = 5
++	MaxExperienceLevel         int32 = 5
+ )
+ 
+ var experienceLevelDeals = [...]int32{0, 1, 3, 6, 10}

@@ -1,0 +1,10 @@
+From fab50d4ec386bd4bf49564b484db09a764b67a89 Mon Sep 17 00:00:00 2001
+From: tresfour707 <businessqq34@outlook.com>
+Date: Fri, 14 Aug 2026 00:38:44 +0900
+Subject: [PATCH] fix(migrations): renumber AI antiscam schema
+
+
+diff --git a/migrations/00024_ai_antiscam.sql b/migrations/00026_ai_antiscam.sql
+similarity index 100%
+rename from migrations/00024_ai_antiscam.sql
+rename to migrations/00026_ai_antiscam.sql

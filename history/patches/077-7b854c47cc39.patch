@@ -1,0 +1,378 @@
+From 7b854c47cc392b31b436b2072290844b210f0130 Mon Sep 17 00:00:00 2001
+From: tresfour707 <businessqq34@outlook.com>
+Date: Fri, 14 Aug 2026 02:20:23 +0900
+Subject: [PATCH] feat(frontend): add AI assistant to item forms
+
+
+diff --git a/frontend/src/Api/items/items.ts b/frontend/src/Api/items/items.ts
+index e9da97f..30385c7 100644
+--- a/frontend/src/Api/items/items.ts
++++ b/frontend/src/Api/items/items.ts
+@@ -6,16 +6,32 @@ import {
+   CreateItemRequestSchema,
+   ItemsArraySchema,
+   ItemSchema,
++  ItemAISuggestionJobSchema,
+   SetPickupPointRequestSchema,
+   UpdateItemRequestSchema,
+   type TCategories,
+   type TCreateItemRequest,
+   type TGetItems,
+   type TItem,
++  type TItemAISuggestionJob,
+   type TSetPickupPointRequest,
+   type TUpdateItemRequest,
+ } from "./items.types";
+ 
++export const createItemAISuggestion = async (
++  input: string,
++): Promise<TItemAISuggestionJob> => {
++  const { data } = await api.post("/items/ai-suggestions", { input });
++  return ItemAISuggestionJobSchema.parse(data);
++};
++
++export const getItemAISuggestion = async (
++  id: string,
++): Promise<TItemAISuggestionJob> => {
++  const { data } = await api.get(`/items/ai-suggestions/${id}`);
++  return ItemAISuggestionJobSchema.parse(data);
++};
++
+ export const getItems = async (): Promise<TGetItems> => {
+   const { data } = await api.get("/items");
+   return ItemsArraySchema.parse(data);
+diff --git a/frontend/src/Api/items/items.types.ts b/frontend/src/Api/items/items.types.ts
+index 4dd8d00..8a09e17 100644
+--- a/frontend/src/Api/items/items.types.ts
++++ b/frontend/src/Api/items/items.types.ts
+@@ -66,6 +66,22 @@ export const ItemSchema = z.object({
+ 
+ export const ItemsArraySchema = z.array(ItemSchema);
+ 
++export const ItemAISuggestionSchema = z.object({
++  title: z.string(),
++  description: z.string(),
++  category_slug: z.string(),
++  category_name: z.string(),
++});
++
++export const ItemAISuggestionJobSchema = z.object({
++  id: z.string(),
++  status: z.enum(["pending", "processing", "completed", "failed"]),
++  suggestion: ItemAISuggestionSchema.optional(),
++  error: z.string().optional(),
++  created_at: z.string(),
++  updated_at: z.string(),
++});
++
+ export type TItemStatus = z.infer<typeof ItemStatusSchema>;
+ export type TCategory = z.infer<typeof CategorySchema>;
+ export type TSearchFilters = z.infer<typeof SearchFiltersSchema>;
+@@ -78,3 +94,5 @@ export type TSetPickupPointRequest = z.infer<
+ export type TItemPickupPoint = z.infer<typeof ItemPickupPointSchema>;
+ export type TItem = z.infer<typeof ItemSchema>;
+ export type TGetItems = z.infer<typeof ItemsArraySchema>;
++export type TItemAISuggestion = z.infer<typeof ItemAISuggestionSchema>;
++export type TItemAISuggestionJob = z.infer<typeof ItemAISuggestionJobSchema>;
+diff --git a/frontend/src/Components/UI/ItemAIAssistant/ItemAIAssistant.tsx b/frontend/src/Components/UI/ItemAIAssistant/ItemAIAssistant.tsx
+new file mode 100644
+index 0000000..7c84b0b
+--- /dev/null
++++ b/frontend/src/Components/UI/ItemAIAssistant/ItemAIAssistant.tsx
+@@ -0,0 +1,139 @@
++import { useState } from "react";
++import { useMutation, useQuery } from "@tanstack/react-query";
++import { Sparkles } from "lucide-react";
++
++import {
++  createItemAISuggestion,
++  getItemAISuggestion,
++  getItemErrorMessage,
++} from "../../../Api/items/items";
++import type { TItemAISuggestion } from "../../../Api/items/items.types";
++import { Button } from "../Button/Button";
++import styles from "./Styles.module.scss";
++
++type TProps = {
++  onApply: (suggestion: TItemAISuggestion) => void;
++  disabled?: boolean;
++};
++
++export const ItemAIAssistant = ({ onApply, disabled = false }: TProps) => {
++  const [input, setInput] = useState("");
++  const [jobId, setJobId] = useState<string>();
++  const [appliedJobId, setAppliedJobId] = useState<string>();
++
++  const submitMutation = useMutation({
++    mutationFn: createItemAISuggestion,
++    onSuccess: (job) => {
++      setJobId(job.id);
++      setAppliedJobId(undefined);
++    },
++  });
++
++  const jobQuery = useQuery({
++    queryKey: ["item-ai-suggestion", jobId],
++    queryFn: () => getItemAISuggestion(jobId ?? ""),
++    enabled: Boolean(jobId),
++    refetchInterval: (query) => {
++      const status = query.state.data?.status;
++      return status === "completed" || status === "failed" ? false : 1200;
++    },
++  });
++
++  const job = jobQuery.data;
++  const suggestion =
++    job?.status === "completed" && job.id !== appliedJobId
++      ? job.suggestion
++      : undefined;
++  const message = submitMutation.isError
++    ? getItemErrorMessage(
++        submitMutation.error,
++        "Не удалось запустить ИИ-помощника",
++      )
++    : jobQuery.isError
++      ? getItemErrorMessage(jobQuery.error, "Не удалось получить подсказку")
++      : job?.status === "failed"
++        ? (job.error ?? "ИИ не смог подготовить подсказку")
++        : Boolean(appliedJobId) && appliedJobId === job?.id
++          ? "Подсказка добавлена в форму"
++          : undefined;
++  const isGenerating =
++    submitMutation.isPending ||
++    (Boolean(jobId) && !job && !jobQuery.isError) ||
++    job?.status === "pending" ||
++    job?.status === "processing";
++  const trimmedLength = input.trim().length;
++
++  return (
++    <section className={styles.assistant} aria-labelledby="item-ai-title">
++      <div className={styles.assistant__heading}>
++        <span className={styles.assistant__icon} aria-hidden="true">
++          <Sparkles size={18} />
++        </span>
++        <div>
++          <h3 id="item-ai-title" className={styles.assistant__title}>
++            Заполнить с ИИ
++          </h3>
++          <p className={styles.assistant__hint}>
++            Расскажите о вещи своими словами — помощник предложит название,
++            описание и категорию.
++          </p>
++        </div>
++      </div>
++
++      <textarea
++        className={styles.assistant__input}
++        rows={4}
++        maxLength={1200}
++        value={input}
++        disabled={disabled || isGenerating}
++        placeholder="Например: красный горный велосипед, катался два сезона, всё работает, на раме есть небольшая царапина"
++        onChange={(event) => setInput(event.target.value)}
++      />
++
++      <div className={styles.assistant__controls}>
++        <span className={styles.assistant__counter}>{input.length}/1200</span>
++        <Button
++          color="green"
++          type="button"
++          disabled={disabled || isGenerating || trimmedLength < 10}
++          onClick={() => submitMutation.mutate(input.trim())}
++        >
++          {isGenerating ? "Готовим подсказку..." : "Предложить заполнение"}
++        </Button>
++      </div>
++
++      {message && (
++        <p className={styles.assistant__error} role="alert">
++          {message}
++        </p>
++      )}
++
++      {suggestion && (
++        <div className={styles.assistant__result}>
++          <div className={styles.assistant__resultHeader}>
++            <strong>Готовая подсказка</strong>
++            <span>{suggestion.category_name}</span>
++          </div>
++          <p className={styles.assistant__resultTitle}>{suggestion.title}</p>
++          <p className={styles.assistant__description}>
++            {suggestion.description}
++          </p>
++          <p className={styles.assistant__notice}>
++            Проверьте факты перед применением — ИИ может ошибаться.
++          </p>
++          <Button
++            color="green"
++            type="button"
++            disabled={disabled}
++            onClick={() => {
++              onApply(suggestion);
++              setAppliedJobId(job?.id);
++            }}
++          >
++            Применить к объявлению
++          </Button>
++        </div>
++      )}
++    </section>
++  );
++};
+diff --git a/frontend/src/Components/UI/ItemAIAssistant/Styles.module.scss b/frontend/src/Components/UI/ItemAIAssistant/Styles.module.scss
+new file mode 100644
+index 0000000..d0d7c92
+--- /dev/null
++++ b/frontend/src/Components/UI/ItemAIAssistant/Styles.module.scss
+@@ -0,0 +1,61 @@
++.assistant {
++  display: flex;
++  flex-direction: column;
++  gap: 14px;
++  padding: 18px;
++  border: 1px solid rgba($green-button, .38);
++  border-radius: $border-radius;
++  background: linear-gradient(135deg, rgba($green-button, .08), #fff 70%);
++
++  &__heading { display: flex; align-items: flex-start; gap: 12px; }
++  &__icon {
++    display: grid;
++    flex: 0 0 36px;
++    height: 36px;
++    place-items: center;
++    border-radius: 50%;
++    background: $green-button;
++    color: #fff;
++  }
++  &__title { margin: 0 0 3px; color: #173c28; font-size: 16px; }
++  &__hint { margin: 0; color: #526159; font-size: 13px; line-height: 1.45; }
++  &__input {
++    width: 100%;
++    resize: vertical;
++    padding: 12px 14px;
++    border: 1px solid #a9cdb9;
++    border-radius: $border-radius;
++    outline: none;
++    background: #fff;
++    color: #171717;
++    font: inherit;
++    font-size: 14px;
++    line-height: 1.5;
++    &:focus { border-color: $green-button; box-shadow: 0 0 0 4px rgba($green-button, .12); }
++    &:disabled { cursor: not-allowed; opacity: .65; }
++  }
++  &__controls { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
++  &__counter { color: #768079; font-size: 12px; }
++  &__error { margin: 0; color: #9b2f2f; font-size: 13px; }
++  &__result {
++    display: flex;
++    flex-direction: column;
++    align-items: flex-start;
++    gap: 9px;
++    padding: 14px;
++    border: 1px solid #c8ded2;
++    border-radius: $border-radius;
++    background: #fff;
++  }
++  &__resultHeader { width: 100%; display: flex; justify-content: space-between; gap: 12px; color: #526159; font-size: 12px; }
++  &__resultTitle { margin: 0; color: #1d3528; font-size: 16px; font-weight: 600; }
++  &__description { margin: 0; color: #404842; font-size: 13px; line-height: 1.5; }
++  &__notice { margin: 0; color: #7a6550; font-size: 12px; }
++}
++
++@media (max-width: 560px) {
++  .assistant {
++    padding: 14px;
++    &__controls, &__resultHeader { align-items: stretch; flex-direction: column; }
++  }
++}
+diff --git a/frontend/src/Components/Widgets/ItemEdit/ItemEdit.tsx b/frontend/src/Components/Widgets/ItemEdit/ItemEdit.tsx
+index a708f74..1ca6757 100644
+--- a/frontend/src/Components/Widgets/ItemEdit/ItemEdit.tsx
++++ b/frontend/src/Components/Widgets/ItemEdit/ItemEdit.tsx
+@@ -19,6 +19,7 @@ import { useAuthSelector } from "../../../Hooks/useAuthDispatch";
+ import { Button } from "../../UI/Button/Button";
+ import { Input } from "../../UI/Input/Input";
+ import { PhotoUploader } from "../../UI/PhotoUploader/PhotoUploader";
++import { ItemAIAssistant } from "../../UI/ItemAIAssistant/ItemAIAssistant";
+ import {
+   createChainFormSchema,
+   type TCreateChainForm,
+@@ -59,6 +60,7 @@ const ItemEditForm = ({ item }: TFormProps) => {
+     control,
+     handleSubmit,
+     setError,
++    setValue,
+     formState: { errors },
+   } = useForm<TCreateChainForm>({
+     resolver: zodResolver(createChainFormSchema),
+@@ -180,6 +182,24 @@ const ItemEditForm = ({ item }: TFormProps) => {
+           </div>
+ 
+           <div className={styles.editItem__fieldsColumn}>
++            <ItemAIAssistant
++              disabled={updateMutation.isPending}
++              onApply={(suggestion) => {
++                setValue("title", suggestion.title, {
++                  shouldDirty: true,
++                  shouldValidate: true,
++                });
++                setValue("description", suggestion.description, {
++                  shouldDirty: true,
++                  shouldValidate: true,
++                });
++                setValue("category", suggestion.category_slug, {
++                  shouldDirty: true,
++                  shouldValidate: true,
++                });
++              }}
++            />
++
+             <Input
+               label="Название"
+               required
+diff --git a/frontend/src/Components/Widgets/MyChainsProcess/CreateChain/CreateChain.tsx b/frontend/src/Components/Widgets/MyChainsProcess/CreateChain/CreateChain.tsx
+index fdd341a..477c188 100644
+--- a/frontend/src/Components/Widgets/MyChainsProcess/CreateChain/CreateChain.tsx
++++ b/frontend/src/Components/Widgets/MyChainsProcess/CreateChain/CreateChain.tsx
+@@ -15,6 +15,7 @@ import type { TCreateItemRequest } from "../../../../Api/items/items.types";
+ import { Input } from "../../../UI/Input/Input";
+ import { Button } from "../../../UI/Button/Button";
+ import { PhotoUploader } from "../../../UI/PhotoUploader/PhotoUploader";
++import { ItemAIAssistant } from "../../../UI/ItemAIAssistant/ItemAIAssistant";
+ 
+ const getRequestErrorMessage = (error: unknown) => {
+   if (axios.isAxiosError<{ error?: string }>(error)) {
+@@ -39,6 +40,7 @@ const CreateChainComponent = () => {
+     control,
+     handleSubmit,
+     setError,
++    setValue,
+     formState: { errors },
+   } = useForm<TCreateChainForm>({
+     resolver: zodResolver(createChainFormSchema),
+@@ -134,6 +136,24 @@ const CreateChainComponent = () => {
+             </div>
+ 
+             <div className={styles.createChain__fieldsColumn}>
++              <ItemAIAssistant
++                disabled={createItemMutation.isPending}
++                onApply={(suggestion) => {
++                  setValue("title", suggestion.title, {
++                    shouldDirty: true,
++                    shouldValidate: true,
++                  });
++                  setValue("description", suggestion.description, {
++                    shouldDirty: true,
++                    shouldValidate: true,
++                  });
++                  setValue("category", suggestion.category_slug, {
++                    shouldDirty: true,
++                    shouldValidate: true,
++                  });
++                }}
++              />
++
+               <Input
+                 label="Название"
+                 required

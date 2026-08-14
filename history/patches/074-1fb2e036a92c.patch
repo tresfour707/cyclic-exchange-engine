@@ -1,0 +1,970 @@
+From 1fb2e036a92c2ff812ff44b20398f6b27c691d10 Mon Sep 17 00:00:00 2001
+From: tresfour707 <businessqq34@outlook.com>
+Date: Fri, 14 Aug 2026 01:25:11 +0900
+Subject: [PATCH] feat(mascot): add experience and level progression
+
+
+diff --git a/docs/swagger/docs.go b/docs/swagger/docs.go
+index ff4a118..0952610 100644
+--- a/docs/swagger/docs.go
++++ b/docs/swagger/docs.go
+@@ -4475,6 +4475,9 @@ const docTemplate = `{
+                 "description": {
+                     "type": "string"
+                 },
++                "experience": {
++                    "$ref": "#/definitions/dto.ExperienceResponse"
++                },
+                 "id": {
+                     "type": "string"
+                 },
+@@ -4712,6 +4715,35 @@ const docTemplate = `{
+                 }
+             }
+         },
++        "dto.ExperienceResponse": {
++            "type": "object",
++            "properties": {
++                "current_level_xp": {
++                    "type": "integer"
++                },
++                "deals_to_next_level": {
++                    "type": "integer"
++                },
++                "is_max_level": {
++                    "type": "boolean"
++                },
++                "level": {
++                    "type": "integer"
++                },
++                "max_level": {
++                    "type": "integer"
++                },
++                "next_level_xp": {
++                    "type": "integer"
++                },
++                "progress_percent": {
++                    "type": "integer"
++                },
++                "total_xp": {
++                    "type": "integer"
++                }
++            }
++        },
+         "dto.ItemError": {
+             "type": "object",
+             "properties": {
+@@ -5345,6 +5377,9 @@ const docTemplate = `{
+                 "description": {
+                     "type": "string"
+                 },
++                "experience": {
++                    "$ref": "#/definitions/dto.ExperienceResponse"
++                },
+                 "id": {
+                     "type": "string"
+                 },
+diff --git a/docs/swagger/swagger.json b/docs/swagger/swagger.json
+index 5f69eb0..77a007e 100644
+--- a/docs/swagger/swagger.json
++++ b/docs/swagger/swagger.json
+@@ -4468,6 +4468,9 @@
+                 "description": {
+                     "type": "string"
+                 },
++                "experience": {
++                    "$ref": "#/definitions/dto.ExperienceResponse"
++                },
+                 "id": {
+                     "type": "string"
+                 },
+@@ -4705,6 +4708,35 @@
+                 }
+             }
+         },
++        "dto.ExperienceResponse": {
++            "type": "object",
++            "properties": {
++                "current_level_xp": {
++                    "type": "integer"
++                },
++                "deals_to_next_level": {
++                    "type": "integer"
++                },
++                "is_max_level": {
++                    "type": "boolean"
++                },
++                "level": {
++                    "type": "integer"
++                },
++                "max_level": {
++                    "type": "integer"
++                },
++                "next_level_xp": {
++                    "type": "integer"
++                },
++                "progress_percent": {
++                    "type": "integer"
++                },
++                "total_xp": {
++                    "type": "integer"
++                }
++            }
++        },
+         "dto.ItemError": {
+             "type": "object",
+             "properties": {
+@@ -5338,6 +5370,9 @@
+                 "description": {
+                     "type": "string"
+                 },
++                "experience": {
++                    "$ref": "#/definitions/dto.ExperienceResponse"
++                },
+                 "id": {
+                     "type": "string"
+                 },
+diff --git a/docs/swagger/swagger.yaml b/docs/swagger/swagger.yaml
+index 451de26..f831d35 100644
+--- a/docs/swagger/swagger.yaml
++++ b/docs/swagger/swagger.yaml
+@@ -116,6 +116,8 @@ definitions:
+         type: integer
+       description:
+         type: string
++      experience:
++        $ref: '#/definitions/dto.ExperienceResponse'
+       id:
+         type: string
+       is_admin:
+@@ -275,6 +277,25 @@ definitions:
+       total:
+         type: integer
+     type: object
++  dto.ExperienceResponse:
++    properties:
++      current_level_xp:
++        type: integer
++      deals_to_next_level:
++        type: integer
++      is_max_level:
++        type: boolean
++      level:
++        type: integer
++      max_level:
++        type: integer
++      next_level_xp:
++        type: integer
++      progress_percent:
++        type: integer
++      total_xp:
++        type: integer
++    type: object
+   dto.ItemError:
+     properties:
+       error:
+@@ -693,6 +714,8 @@ definitions:
+         type: integer
+       description:
+         type: string
++      experience:
++        $ref: '#/definitions/dto.ExperienceResponse'
+       id:
+         type: string
+       nickname:
+diff --git a/frontend/MASCOT.md b/frontend/MASCOT.md
+index 6f83799..5ad953b 100644
+--- a/frontend/MASCOT.md
++++ b/frontend/MASCOT.md
+@@ -11,6 +11,13 @@
+ - Формы профиля и вещей: реагирует на отправку, успешный ответ и ошибку.
+ - Чаты обмена, поддержки и админской поддержки работают без Уми и без его подсказок. Enter отправляет сообщение, Shift+Enter добавляет новую строку; после отправки поле остаётся в фокусе. Рабочие области поддержки имеют ограниченную высоту, длинная переписка прокручивается внутри списка сообщений, а при отправке и получении чат плавно переходит к последнему сообщению.
+ - Новые пользователи: после успешной регистрации переходят в «Обмены» и проходят знакомство из семи шагов. Прогресс сохраняется отдельно для ID пользователя.
++- Уровень Уми зависит только от завершённых обменов. Профиль показывает XP и прогресс до следующего из пяти уровней, а внешний вид Уми последовательно получает значок уровня, наушники, подсветку и корону. После повышения уровня Уми празднует событие.
++
++## Опыт и уровни
++
++Бэкенд рассчитывает прогресс из `deals_completed`: один полностью завершённый обмен даёт 100 XP. Пороги пяти уровней — 0, 1, 3, 6 и 10 завершённых обменов. Подтверждение участия само по себе опыт не даёт, потому что такой обмен ещё может сорваться.
++
++Отдельные `xp` и `level` в базе не хранятся. Поэтому старые пользователи сразу получают корректный уровень, а счётчик завершённых обменов и опыт не могут разойтись.
+ 
+ Глобальный проводник не монтируется на лендинге, в поддержке, в админке и на странице конкретного обмена, поэтому он не появляется поверх чатов. На остальных страницах проводник ищет свободное место с учётом текста, элементов управления и карточек. Видимые перемещения выполняются только по безопасному пути; если такого пути нет, Уми остаётся на месте, а если место стало занято — скрывается.
+ 
+diff --git a/frontend/src/Api/auth/auth.types.ts b/frontend/src/Api/auth/auth.types.ts
+index 261c12d..bf4b317 100644
+--- a/frontend/src/Api/auth/auth.types.ts
++++ b/frontend/src/Api/auth/auth.types.ts
+@@ -2,11 +2,23 @@ import { z } from "zod";
+ 
+ import { PhotoUrlInputSchema, PhotoUrlResponseSchema } from "../common.types";
+ 
++export const ExperienceSchema = z.object({
++  current_level_xp: z.number().int().nonnegative(),
++  deals_to_next_level: z.number().int().nonnegative(),
++  is_max_level: z.boolean(),
++  level: z.number().int().min(1),
++  max_level: z.number().int().min(1),
++  next_level_xp: z.number().int().nonnegative(),
++  progress_percent: z.number().int().min(0).max(100),
++  total_xp: z.number().int().nonnegative(),
++});
++
+ const BaseUserSchema = z.object({
+   created_at: z.string(),
+   deals_broken: z.number().int().nonnegative(),
+   deals_completed: z.number().int().nonnegative(),
+   description: z.string(),
++  experience: ExperienceSchema,
+   id: z.string(),
+   nickname: z.string(),
+   photo_url: PhotoUrlResponseSchema,
+diff --git a/frontend/src/Components/Pages/Profile/Profile.tsx b/frontend/src/Components/Pages/Profile/Profile.tsx
+index 189aa99..c6346da 100644
+--- a/frontend/src/Components/Pages/Profile/Profile.tsx
++++ b/frontend/src/Components/Pages/Profile/Profile.tsx
+@@ -27,6 +27,7 @@ import { useAuthSelector } from "../../../Hooks/useAuthDispatch";
+ import { getAvatarGradient } from "../../Utils/getAvatarGradient";
+ import { AdminGlobalBlockButton } from "../../Widgets/Admin/AdminGlobalBlockButton/AdminGlobalBlockButton";
+ import { AdminUserExchanges } from "../../Widgets/Admin/AdminUserExchanges/AdminUserExchanges";
++import type { MascotLevel } from "../../../Features/Mascot/mascot.types";
+ import { ProfileRatings } from "../../Widgets/ProfileRatings/ProfileRatings";
+ import { useMascot } from "../../../Hooks/useMascot";
+ import { Mascot } from "../../UI/Mascot/Mascot";
+@@ -227,6 +228,7 @@ const ProfileComponent = () => {
+     blockMutation.isError || unblockMutation.isError
+       ? "Не удалось изменить блокировку. Повторите попытку."
+       : undefined;
++  const experience = user.experience;
+ 
+   const confirmBlockAction = () => {
+     if (!blockAction) {
+@@ -382,6 +384,53 @@ const ProfileComponent = () => {
+             <span className={styles.profile__statisticLabel}>Сорвано обменов</span>
+           </div>
+         </div>
++
++        <section className={styles.profile__experience}>
++          <div className={styles.profile__experienceMascot}>
++            <Mascot
++              level={experience.level as MascotLevel}
++              message={null}
++              placement="inline"
++              size="small"
++            />
++          </div>
++
++          <div className={styles.profile__experienceContent}>
++            <div className={styles.profile__experienceHeader}>
++              <div>
++                <span className={styles.profile__experienceEyebrow}>
++                  Развитие Уми
++                </span>
++                <h2 className={styles.profile__experienceTitle}>
++                  Уровень {experience.level} из {experience.max_level}
++                </h2>
++              </div>
++              <strong className={styles.profile__experienceTotal}>
++                {experience.total_xp} XP
++              </strong>
++            </div>
++
++            <div
++              aria-label={`Прогресс уровня: ${experience.progress_percent}%`}
++              aria-valuemax={100}
++              aria-valuemin={0}
++              aria-valuenow={experience.progress_percent}
++              className={styles.profile__experienceTrack}
++              role="progressbar"
++            >
++              <span
++                className={styles.profile__experienceProgress}
++                style={{ width: `${experience.progress_percent}%` }}
++              />
++            </div>
++
++            <p className={styles.profile__experienceDescription}>
++              {experience.is_max_level
++                ? "Максимальный уровень достигнут — продолжайте завершать обмены и накапливать опыт."
++                : `До следующего уровня: ${experience.deals_to_next_level} ${experience.deals_to_next_level === 1 ? "завершённый обмен" : "завершённых обмена"}.`}
++            </p>
++          </div>
++        </section>
+       </section>
+ 
+       <ProfileRatings
+diff --git a/frontend/src/Components/Pages/Profile/Styles.module.scss b/frontend/src/Components/Pages/Profile/Styles.module.scss
+index bb47f8c..5b20351 100644
+--- a/frontend/src/Components/Pages/Profile/Styles.module.scss
++++ b/frontend/src/Components/Pages/Profile/Styles.module.scss
+@@ -136,6 +136,87 @@
+     color: #d93025;
+   }
+ 
++  &__experience {
++    grid-column: 1 / -1;
++
++    display: flex;
++    align-items: center;
++    gap: 20px;
++
++    padding: 18px 22px;
++
++    overflow: hidden;
++    border: 1px solid #bce7d3;
++    border-radius: $border-radius;
++    background: linear-gradient(120deg, #effcf6 0%, #f6f4ff 100%);
++  }
++
++  &__experienceMascot {
++    width: 76px;
++    height: 82px;
++    flex: 0 0 76px;
++
++    display: flex;
++    align-items: center;
++    justify-content: center;
++
++    > div { transform: scale(.8); }
++  }
++
++  &__experienceContent {
++    min-width: 0;
++    flex: 1;
++  }
++
++  &__experienceHeader {
++    display: flex;
++    align-items: center;
++    justify-content: space-between;
++    gap: 16px;
++  }
++
++  &__experienceEyebrow {
++    color: #087848;
++    font-size: 12px;
++    font-weight: 700;
++    letter-spacing: .04em;
++    text-transform: uppercase;
++  }
++
++  &__experienceTitle {
++    margin: 2px 0 0;
++    color: #173327;
++    font-size: 20px;
++  }
++
++  &__experienceTotal {
++    color: #493197;
++    font-size: 16px;
++    white-space: nowrap;
++  }
++
++  &__experienceTrack {
++    height: 10px;
++    margin-top: 13px;
++    overflow: hidden;
++    border-radius: 999px;
++    background: rgb(53 93 74 / 14%);
++  }
++
++  &__experienceProgress {
++    display: block;
++    height: 100%;
++    border-radius: inherit;
++    background: linear-gradient(90deg, #00a86b, #7657d5);
++    transition: width .5s ease;
++  }
++
++  &__experienceDescription {
++    margin: 8px 0 0;
++    color: #5e6d65;
++    font-size: 13px;
++  }
++
+   &__blocked {
+     padding: 26px 32px;
+ 
+@@ -409,8 +490,19 @@
+     min-width: 190px;
+   }
+ 
+-  &__statistics {
++    &__statistics {
++      flex-direction: column;
++    }
++
++    &__experience {
++      align-items: flex-start;
++      padding: 16px;
++    }
++
++    &__experienceHeader {
++      align-items: flex-start;
+       flex-direction: column;
++      gap: 4px;
+     }
+ 
+     &__statistic {
+diff --git a/frontend/src/Components/UI/Mascot/Mascot.tsx b/frontend/src/Components/UI/Mascot/Mascot.tsx
+index 5af93d8..c07c642 100644
+--- a/frontend/src/Components/UI/Mascot/Mascot.tsx
++++ b/frontend/src/Components/UI/Mascot/Mascot.tsx
+@@ -6,6 +6,7 @@ import styles from "./Styles.module.scss";
+ import { useMascot } from "../../../Hooks/useMascot";
+ import { mascotSettled } from "../../../Features/Mascot/mascotSlice";
+ import type {
++  MascotLevel,
+   MascotMode,
+   MascotMood,
+   MascotMovement,
+@@ -30,6 +31,17 @@ type TProps = {
+   mode?: MascotMode;
+   mood?: MascotMood;
+   movement?: MascotMovement;
++  level?: MascotLevel;
++};
++
++const normalizeLevel = (level: number | undefined): MascotLevel => {
++  if (!level || level <= 1) {
++    return 1;
++  }
++  if (level >= 5) {
++    return 5;
++  }
++  return Math.floor(level) as MascotLevel;
+ };
+ 
+ const defaultMouth = "M105 111 Q120 121 135 111";
+@@ -55,6 +67,7 @@ const MascotComponent = ({
+   mode: modeOverride,
+   mood: moodOverride,
+   movement: movementOverride,
++  level,
+ }: TProps) => {
+   const dispatch = useDispatch<AuthDispatch>();
+   const {
+@@ -68,6 +81,7 @@ const MascotComponent = ({
+   const visibleMode = modeOverride ?? mode;
+   const visibleMood = moodOverride ?? mood;
+   const visibleMovement = movementOverride ?? movement;
++  const visibleLevel = normalizeLevel(level);
+   const eyeY = visibleMood === "angry" ? 76 : 83;
+   const visibleMessage = message === undefined ? stateMessage : message;
+   const bubbleVisible =
+@@ -98,10 +112,12 @@ const MascotComponent = ({
+         styles[`mascot_placement_${placement}`],
+         styles[`mascot_mood_${visibleMood}`],
+         styles[`mascot_movement_${visibleMovement}`],
++        styles[`mascot_level_${visibleLevel}`],
+         className,
+       )}
+       data-mascot-mood={visibleMood}
+       data-mascot-movement={visibleMovement}
++      data-mascot-level={visibleLevel}
+     >
+       {bubbleVisible && (
+         <div
+@@ -193,6 +209,35 @@ const MascotComponent = ({
+             <circle className={styles.mascot__cheek} cx="158" cy="111" r="4" />
+           </g>
+ 
++          {visibleLevel >= 2 && (
++            <g className={styles.mascot__levelBadge}>
++              <circle cx="159" cy="152" r="15" />
++              <text x="159" y="158" textAnchor="middle">{visibleLevel}</text>
++            </g>
++          )}
++
++          {visibleLevel >= 3 && (
++            <g className={styles.mascot__headphones}>
++              <path d="M57 91 C57 39 183 39 183 91" />
++              <rect x="43" y="82" width="18" height="38" rx="9" />
++              <rect x="179" y="82" width="18" height="38" rx="9" />
++            </g>
++          )}
++
++          {visibleLevel >= 4 && (
++            <g className={styles.mascot__shoulderLights}>
++              <circle cx="62" cy="142" r="7" />
++              <circle cx="178" cy="142" r="7" />
++            </g>
++          )}
++
++          {visibleLevel >= 5 && (
++            <g className={styles.mascot__crown}>
++              <path d="M82 53 L91 29 L108 45 L120 20 L132 45 L149 29 L158 53 Z" />
++              <circle cx="120" cy="34" r="4" />
++            </g>
++          )}
++
+           <g className={styles.mascot__thinkingDots}>
+             <circle cx="194" cy="58" r="5" />
+             <circle cx="211" cy="43" r="7" />
+diff --git a/frontend/src/Components/UI/Mascot/Styles.module.scss b/frontend/src/Components/UI/Mascot/Styles.module.scss
+index f643a44..2ca3c1c 100644
+--- a/frontend/src/Components/UI/Mascot/Styles.module.scss
++++ b/frontend/src/Components/UI/Mascot/Styles.module.scss
+@@ -219,6 +219,74 @@
+   }
+   &__thinkingDots { opacity: 0; fill: var(--mascot-green); }
+ 
++  &__levelBadge {
++    circle {
++      fill: #fff4bd;
++      stroke: #c98e17;
++      stroke-width: 3;
++    }
++
++    text {
++      fill: #8c5c05;
++      font-family: Arial, sans-serif;
++      font-size: 17px;
++      font-weight: 900;
++    }
++  }
++
++  &__headphones {
++    path {
++      fill: none;
++      stroke: #2f5dff;
++      stroke-linecap: round;
++      stroke-width: 8;
++    }
++
++    rect {
++      fill: #7693ff;
++      stroke: #1f3ca6;
++      stroke-width: 3;
++    }
++  }
++
++  &__shoulderLights {
++    fill: #72d9ff;
++    stroke: #197eab;
++    stroke-width: 3;
++    filter: drop-shadow(0 0 5px #72d9ff);
++  }
++
++  &__crown {
++    fill: #ffd75b;
++    stroke: #b87a00;
++    stroke-linejoin: round;
++    stroke-width: 3;
++    filter: drop-shadow(0 3px 4px rgb(160 96 0 / 30%));
++
++    circle { fill: #ff6969; }
++  }
++
++  &_level_2 {
++    --mascot-green-light: #94ebff;
++  }
++
++  &_level_3 {
++    --mascot-green: #169b79;
++    --mascot-green-dark: #06634e;
++  }
++
++  &_level_4 {
++    --mascot-green: #247fbb;
++    --mascot-green-dark: #174d82;
++    --mascot-green-light: #8bdcff;
++  }
++
++  &_level_5 {
++    --mascot-green: #7657d5;
++    --mascot-green-dark: #493197;
++    --mascot-green-light: #cabaff;
++  }
++
+   &__confetti {
+     position: absolute;
+     z-index: 3;
+diff --git a/frontend/src/Components/UI/MascotGuide/MascotGuide.tsx b/frontend/src/Components/UI/MascotGuide/MascotGuide.tsx
+index 94599d3..92b3d1d 100644
+--- a/frontend/src/Components/UI/MascotGuide/MascotGuide.tsx
++++ b/frontend/src/Components/UI/MascotGuide/MascotGuide.tsx
+@@ -16,6 +16,7 @@ import { shouldShowMascotGuide } from "../../../Features/Mascot/mascotVisibility
+ import { useMascot } from "../../../Hooks/useMascot";
+ import { Mascot } from "../Mascot/Mascot";
+ import type { RootState } from "../../../Store/store";
++import type { MascotLevel } from "../../../Features/Mascot/mascot.types";
+ 
+ const viewportGap = 12;
+ const contentGap = 8;
+@@ -271,6 +272,9 @@ const MascotGuideComponent = () => {
+   const tutorialActive = useSelector(
+     (state: RootState) => state.tutorial.active,
+   );
++  const mascotLevel = useSelector(
++    (state: RootState) => state.auth.user?.experience.level ?? 1,
++  ) as MascotLevel;
+   const [position, setPosition] = useState<TPosition>({
+     x: viewportGap,
+     y: viewportGap,
+@@ -476,7 +480,7 @@ const MascotGuideComponent = () => {
+       ref={guideRef}
+       style={guideStyle}
+     >
+-      <Mascot placement="floating" size="small" />
++      <Mascot level={mascotLevel} placement="floating" size="small" />
+     </aside>
+   );
+ };
+diff --git a/frontend/src/Components/Widgets/AuthInitializer/AuthInitializer.tsx b/frontend/src/Components/Widgets/AuthInitializer/AuthInitializer.tsx
+index 0df5405..436a5f2 100644
+--- a/frontend/src/Components/Widgets/AuthInitializer/AuthInitializer.tsx
++++ b/frontend/src/Components/Widgets/AuthInitializer/AuthInitializer.tsx
+@@ -1,5 +1,5 @@
+ import axios from "axios";
+-import { useEffect, type ReactNode } from "react";
++import { useEffect, useRef, type ReactNode } from "react";
+ import { useQuery } from "@tanstack/react-query";
+ 
+ import { getMe } from "../../../Api/auth/auth";
+@@ -7,6 +7,7 @@ import { useAuthDispatch } from "../../../Hooks/useAuthDispatch";
+ import { logoutState, setUserState } from "../../../Store/authSlice";
+ import { Button } from "../../UI/Button/Button";
+ import { Loader } from "../../UI/Loader/Loader";
++import { useMascot } from "../../../Hooks/useMascot";
+ 
+ type AuthInitializerProps = {
+   children: ReactNode;
+@@ -14,16 +15,19 @@ type AuthInitializerProps = {
+ 
+ export const AuthInitializer = ({ children }: AuthInitializerProps) => {
+   const dispatch = useAuthDispatch();
++  const { reactTo } = useMascot();
++  const previousLevelRef = useRef<number | null>(null);
+ 
+   const {
+     data: user,
+     error,
+     isPending,
+-    isFetching,
+     refetch,
+   } = useQuery({
+     queryKey: ["auth", "me"],
+     queryFn: getMe,
++    refetchInterval: 30_000,
++    refetchIntervalInBackground: false,
+     retry: (failureCount, requestError) => {
+       if (
+         axios.isAxiosError(requestError) &&
+@@ -43,16 +47,23 @@ export const AuthInitializer = ({ children }: AuthInitializerProps) => {
+ 
+   useEffect(() => {
+     if (user) {
++      const previousLevel = previousLevelRef.current;
++      previousLevelRef.current = user.experience.level;
+       dispatch(setUserState(user));
++
++      if (previousLevel !== null && user.experience.level > previousLevel) {
++        reactTo("LEVEL_UP");
++      }
+       return;
+     }
+ 
+     if (status === 401) {
++      previousLevelRef.current = null;
+       dispatch(logoutState());
+     }
+-  }, [dispatch, status, user]);
++  }, [dispatch, reactTo, status, user]);
+ 
+-  if (isPending || isFetching) {
++  if (isPending) {
+     return (
+       <Loader
+         fullScreen
+diff --git a/frontend/src/Components/Widgets/MyChainsProcess/ExchangeDetails/ExchangeDetails.tsx b/frontend/src/Components/Widgets/MyChainsProcess/ExchangeDetails/ExchangeDetails.tsx
+index 1ffd157..9882711 100644
+--- a/frontend/src/Components/Widgets/MyChainsProcess/ExchangeDetails/ExchangeDetails.tsx
++++ b/frontend/src/Components/Widgets/MyChainsProcess/ExchangeDetails/ExchangeDetails.tsx
+@@ -199,7 +199,12 @@ const ExchangeDetailsComponent = () => {
+ 
+   const completeMutation = useMutation({
+     mutationFn: () => completeExchange(id),
+-    onSuccess: refreshExchange,
++    onSuccess: async () => {
++      await Promise.all([
++        refreshExchange(),
++        queryClient.invalidateQueries({ queryKey: ["auth", "me"] }),
++      ]);
++    },
+   });
+ 
+   if (isPending) {
+diff --git a/frontend/src/Features/Mascot/mascot.types.ts b/frontend/src/Features/Mascot/mascot.types.ts
+index 3ac8243..cdff0dd 100644
+--- a/frontend/src/Features/Mascot/mascot.types.ts
++++ b/frontend/src/Features/Mascot/mascot.types.ts
+@@ -24,6 +24,8 @@ export type MascotMovement =
+   | "scan"
+   | "kick";
+ 
++export type MascotLevel = 1 | 2 | 3 | 4 | 5;
++
+ export type MascotAnchor =
+   | "form-submit"
+   | "items-empty"
+@@ -50,6 +52,7 @@ export type MascotEvent =
+   | "NOTIFICATIONS_PREVIEW_OPENED"
+   | "NOTIFICATIONS_OPENED"
+   | "NEW_REVIEW"
++  | "LEVEL_UP"
+   | "BLOCKED_USER_HOVERED"
+   | "ERROR";
+ 
+diff --git a/frontend/src/Features/Mascot/mascotEvents.ts b/frontend/src/Features/Mascot/mascotEvents.ts
+index 983ac55..1660025 100644
+--- a/frontend/src/Features/Mascot/mascotEvents.ts
++++ b/frontend/src/Features/Mascot/mascotEvents.ts
+@@ -105,6 +105,14 @@ export const mascotReactions: Record<MascotEvent, MascotReaction> = {
+     anchor: "latest-review",
+     movement: "scan",
+   },
++  LEVEL_UP: {
++    mood: "celebrate",
++    mode: "dialog",
++    message: "Новый уровень! Уми стал ещё круче благодаря вашим обменам.",
++    durationMs: 6200,
++    anchor: null,
++    movement: "run",
++  },
+   BLOCKED_USER_HOVERED: {
+     mood: "angry",
+     mode: "attention",
+diff --git a/internal/user/dto/dto.go b/internal/user/dto/dto.go
+index da4e681..072cbd3 100644
+--- a/internal/user/dto/dto.go
++++ b/internal/user/dto/dto.go
+@@ -22,12 +22,13 @@ type UpdateUserRequest struct {
+ }
+ 
+ type UserResponse struct {
+-	ID             string  `json:"id"`
+-	Nickname       string  `json:"nickname"`
+-	PhotoURL       *string `json:"photo_url"`
+-	Description    string  `json:"description"`
+-	DealsCompleted int32   `json:"deals_completed"`
+-	DealsBroken    int32   `json:"deals_broken"`
++	ID             string             `json:"id"`
++	Nickname       string             `json:"nickname"`
++	PhotoURL       *string            `json:"photo_url"`
++	Description    string             `json:"description"`
++	DealsCompleted int32              `json:"deals_completed"`
++	DealsBroken    int32              `json:"deals_broken"`
++	Experience     ExperienceResponse `json:"experience"`
+ 	// null — оценок ещё нет, и это не ноль. Сколько их — в ratings_count.
+ 	Rating       *float64  `json:"rating" extensions:"x-nullable"`
+ 	RatingsCount int32     `json:"ratings_count"`
+@@ -35,6 +36,19 @@ type UserResponse struct {
+ 	UpdatedAt    time.Time `json:"updated_at"`
+ }
+ 
++// ExperienceResponse is calculated from deals_completed and therefore does
++// not require a separate database column or a backfill migration.
++type ExperienceResponse struct {
++	Level           int32 `json:"level"`
++	MaxLevel        int32 `json:"max_level"`
++	TotalXP         int64 `json:"total_xp"`
++	CurrentLevelXP  int32 `json:"current_level_xp"`
++	NextLevelXP     int32 `json:"next_level_xp"`
++	ProgressPercent int32 `json:"progress_percent"`
++	DealsToNext     int32 `json:"deals_to_next_level"`
++	IsMaxLevel      bool  `json:"is_max_level"`
++}
++
+ type ErrorResponse struct {
+ 	Error string `json:"error"`
+ }
+@@ -47,6 +61,8 @@ type BlockedUserResponse struct {
+ }
+ 
+ func FromModel(user usermodel.User) UserResponse {
++	experience := usermodel.ExperienceFromCompletedDeals(user.DealsCompleted)
++
+ 	return UserResponse{
+ 		ID:             user.ID.String(),
+ 		Nickname:       user.Nickname,
+@@ -54,10 +70,20 @@ func FromModel(user usermodel.User) UserResponse {
+ 		Description:    user.Description,
+ 		DealsCompleted: user.DealsCompleted,
+ 		DealsBroken:    user.DealsBroken,
+-		Rating:         user.Rating,
+-		RatingsCount:   user.RatingsCount,
+-		CreatedAt:      user.CreatedAt,
+-		UpdatedAt:      user.UpdatedAt,
++		Experience: ExperienceResponse{
++			Level:           experience.Level,
++			MaxLevel:        experience.MaxLevel,
++			TotalXP:         experience.TotalXP,
++			CurrentLevelXP:  experience.CurrentLevelXP,
++			NextLevelXP:     experience.NextLevelXP,
++			ProgressPercent: experience.ProgressPercent,
++			DealsToNext:     experience.DealsToNext,
++			IsMaxLevel:      experience.IsMaxLevel,
++		},
++		Rating:       user.Rating,
++		RatingsCount: user.RatingsCount,
++		CreatedAt:    user.CreatedAt,
++		UpdatedAt:    user.UpdatedAt,
+ 	}
+ }
+ 
+diff --git a/internal/user/dto/dto_test.go b/internal/user/dto/dto_test.go
+new file mode 100644
+index 0000000..f9bd0a7
+--- /dev/null
++++ b/internal/user/dto/dto_test.go
+@@ -0,0 +1,26 @@
++package dto
++
++import (
++	"testing"
++
++	"github.com/google/uuid"
++
++	usermodel "github.com/sweetlife999/chain-of-trades-avito/internal/user/model"
++)
++
++func TestFromModelIncludesExperience(t *testing.T) {
++	t.Parallel()
++
++	response := FromModel(usermodel.User{
++		ID:             uuid.New(),
++		Nickname:       "tester",
++		DealsCompleted: 4,
++	})
++
++	if response.Experience.Level != 3 || response.Experience.TotalXP != 400 {
++		t.Fatalf("experience = %+v, want level 3 and 400 XP", response.Experience)
++	}
++	if response.Experience.DealsToNext != 2 || response.Experience.ProgressPercent != 33 {
++		t.Fatalf("experience progress = %+v, want 2 deals and 33%%", response.Experience)
++	}
++}
+diff --git a/internal/user/model/experience.go b/internal/user/model/experience.go
+new file mode 100644
+index 0000000..f982310
+--- /dev/null
++++ b/internal/user/model/experience.go
+@@ -0,0 +1,68 @@
++package model
++
++const (
++	// ExperiencePerCompletedDeal keeps the progression tied to the only action
++	// that cannot be rolled back or farmed by accepting and cancelling a deal.
++	ExperiencePerCompletedDeal int32 = 100
++	MaxExperienceLevel               = 5
++)
++
++var experienceLevelDeals = [...]int32{0, 1, 3, 6, 10}
++
++// Experience describes a derived user progression. It is deliberately not
++// stored in the database: deals_completed remains the single source of truth,
++// so existing users are backfilled automatically and the values cannot drift.
++type Experience struct {
++	Level           int32
++	MaxLevel        int32
++	TotalXP         int64
++	CurrentLevelXP  int32
++	NextLevelXP     int32
++	ProgressPercent int32
++	DealsToNext     int32
++	IsMaxLevel      bool
++}
++
++// ExperienceFromCompletedDeals calculates a stable five-level progression.
++func ExperienceFromCompletedDeals(completedDeals int32) Experience {
++	if completedDeals < 0 {
++		completedDeals = 0
++	}
++
++	levelIndex := 0
++	for index, requiredDeals := range experienceLevelDeals {
++		if completedDeals < requiredDeals {
++			break
++		}
++		levelIndex = index
++	}
++
++	totalXP := int64(completedDeals) * int64(ExperiencePerCompletedDeal)
++	level := int32(levelIndex + 1)
++	isMaxLevel := levelIndex == len(experienceLevelDeals)-1
++	if isMaxLevel {
++		return Experience{
++			Level:           level,
++			MaxLevel:        MaxExperienceLevel,
++			TotalXP:         totalXP,
++			ProgressPercent: 100,
++			IsMaxLevel:      true,
++		}
++	}
++
++	currentLevelDeals := experienceLevelDeals[levelIndex]
++	nextLevelDeals := experienceLevelDeals[levelIndex+1]
++	completedWithinLevel := completedDeals - currentLevelDeals
++	dealsRequiredWithinLevel := nextLevelDeals - currentLevelDeals
++
++	return Experience{
++		Level:           level,
++		MaxLevel:        MaxExperienceLevel,
++		TotalXP:         totalXP,
++		CurrentLevelXP:  completedWithinLevel * ExperiencePerCompletedDeal,
++		NextLevelXP:     dealsRequiredWithinLevel * ExperiencePerCompletedDeal,
++		ProgressPercent: completedWithinLevel * 100 / dealsRequiredWithinLevel,
++		DealsToNext:     nextLevelDeals - completedDeals,
++		IsMaxLevel:      false,
++	}
++}
+diff --git a/internal/user/model/experience_test.go b/internal/user/model/experience_test.go
+new file mode 100644
+index 0000000..f8139ba
+--- /dev/null
++++ b/internal/user/model/experience_test.go
+@@ -0,0 +1,44 @@
++package model
++
++import "testing"
++
++func TestExperienceFromCompletedDeals(t *testing.T) {
++	t.Parallel()
++
++	tests := []struct {
++		name            string
++		completedDeals  int32
++		wantLevel       int32
++		wantTotalXP     int64
++		wantCurrentXP   int32
++		wantNextXP      int32
++		wantProgress    int32
++		wantDealsToNext int32
++		wantIsMaxLevel  bool
++	}{
++		{name: "negative value is safe", completedDeals: -1, wantLevel: 1, wantNextXP: 100, wantDealsToNext: 1},
++		{name: "new user", completedDeals: 0, wantLevel: 1, wantNextXP: 100, wantDealsToNext: 1},
++		{name: "second level", completedDeals: 1, wantLevel: 2, wantTotalXP: 100, wantNextXP: 200, wantDealsToNext: 2},
++		{name: "middle of third level", completedDeals: 4, wantLevel: 3, wantTotalXP: 400, wantCurrentXP: 100, wantNextXP: 300, wantProgress: 33, wantDealsToNext: 2},
++		{name: "fourth level boundary", completedDeals: 6, wantLevel: 4, wantTotalXP: 600, wantNextXP: 400, wantDealsToNext: 4},
++		{name: "maximum level", completedDeals: 10, wantLevel: 5, wantTotalXP: 1000, wantProgress: 100, wantIsMaxLevel: true},
++		{name: "experience continues after maximum", completedDeals: 14, wantLevel: 5, wantTotalXP: 1400, wantProgress: 100, wantIsMaxLevel: true},
++	}
++
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			t.Parallel()
++
++			got := ExperienceFromCompletedDeals(test.completedDeals)
++			if got.Level != test.wantLevel || got.MaxLevel != MaxExperienceLevel {
++				t.Fatalf("level = %d/%d, want %d/%d", got.Level, got.MaxLevel, test.wantLevel, MaxExperienceLevel)
++			}
++			if got.TotalXP != test.wantTotalXP || got.CurrentLevelXP != test.wantCurrentXP || got.NextLevelXP != test.wantNextXP {
++				t.Fatalf("xp = total:%d current:%d next:%d, want total:%d current:%d next:%d", got.TotalXP, got.CurrentLevelXP, got.NextLevelXP, test.wantTotalXP, test.wantCurrentXP, test.wantNextXP)
++			}
++			if got.ProgressPercent != test.wantProgress || got.DealsToNext != test.wantDealsToNext || got.IsMaxLevel != test.wantIsMaxLevel {
++				t.Fatalf("progress = %d%%, deals_to_next = %d, max = %t", got.ProgressPercent, got.DealsToNext, got.IsMaxLevel)
++			}
++		})
++	}
++}

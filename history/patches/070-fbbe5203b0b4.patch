@@ -1,0 +1,1937 @@
+From fbbe5203b0b40ebd4251ff9e4129aed84615c8e9 Mon Sep 17 00:00:00 2001
+From: tresfour707 <businessqq34@outlook.com>
+Date: Fri, 14 Aug 2026 00:19:59 +0900
+Subject: [PATCH] feat(search): add exchange search filters
+
+
+diff --git a/docs/exchange-search.md b/docs/exchange-search.md
+index 3242486..2fd1ef2 100644
+--- a/docs/exchange-search.md
++++ b/docs/exchange-search.md
+@@ -117,6 +117,9 @@ DFS — поиск в глубину. Алгоритм берёт одного 
+ Алгоритм соблюдает ограничения:
+ 
+ - в обмене от 2 до 5 участников;
++- каждое объявление задаёт собственную максимальную длину цепочки от 2 до 5 участников;
++- цикл сохраняется, только если его длина устраивает владельцев всех входящих в него
++  объявлений;
+ - одно объявление нельзя использовать дважды;
+ - один пользователь не может участвовать в одном обмене дважды;
+ - пользователи с блокировкой в любом направлении не попадают в один обмен;
+@@ -279,6 +282,34 @@ DFS обнаружил его одиннадцатым.
+ Если итоговые оценки равны, применяется стабильная сортировка по каноническому составу вещей:
+ одинаковая база всегда выдаёт одинаковый порядок.
+ 
++## Пользовательские фильтры поиска
++
++У каждого объявления есть настройки `search_filters`:
++
++- `max_chain_length` — максимальное количество участников от 2 до 5;
++- `min_participant_rating` — минимальный рейтинг остальных участников от 0 до 5;
++- `prefer_reliable_participants` — учитывать историю завершённых и сорванных сделок при
++  сортировке вариантов.
++
++Фильтры передаются при `POST /items`, возвращаются во всех ответах с объявлением и могут
++быть изменены через `PATCH /items/{id}`. Если блок не передан при создании, backend применяет
++настройки MVP: длина до 5, рейтинг от 0 и приоритет надёжных участников включён.
++
++Максимальная длина применяется прямо во время DFS, чтобы не обходить заведомо неподходящие
++ветки. Перед сохранением найденного цикла service дополнительно проверяет настройки всех его
++объявлений. Минимальный рейтинг относится к другим участникам: владелец не отфильтровывает
++самого себя. Для пользователя без отзывов применяется нейтральное значение `3.0` — то же,
++которое используется при ранжировании.
++
++Приоритет надёжности не исключает новых пользователей и не является жёстким фильтром. Он
++меняет порядок подходящих вариантов. Если хотя бы одному участнику важна надёжность, в
++оценке цикла учитывается соотношение завершённых и сорванных сделок. Если все отключили
++настройку, этот компонент оценки не влияет на порядок.
++
++Изменение любого поискового фильтра запускает новый асинхронный поиск. Как и категорию или
++желаемые категории, фильтры нельзя менять, пока объявление участвует в незавершённом обмене:
++API вернёт `409 Conflict`.
++
+ ## Разделение по слоям
+ 
+ ### Item service
+diff --git a/docs/swagger/docs.go b/docs/swagger/docs.go
+index 77be130..39fa084 100644
+--- a/docs/swagger/docs.go
++++ b/docs/swagger/docs.go
+@@ -4310,6 +4310,9 @@ const docTemplate = `{
+                         "/uploads/8db9f3e2-8a45-4a70-b3d1-167b4f97e121.jpg"
+                     ]
+                 },
++                "search_filters": {
++                    "$ref": "#/definitions/dto.SearchFiltersRequest"
++                },
+                 "title": {
+                     "type": "string",
+                     "example": "Велосипед"
+@@ -4537,6 +4540,9 @@ const docTemplate = `{
+                     ],
+                     "x-nullable": true
+                 },
++                "search_filters": {
++                    "$ref": "#/definitions/dto.SearchFiltersResponse"
++                },
+                 "status": {
+                     "type": "string"
+                 },
+@@ -4894,6 +4900,41 @@ const docTemplate = `{
+                 }
+             }
+         },
++        "dto.SearchFiltersRequest": {
++            "type": "object",
++            "properties": {
++                "max_chain_length": {
++                    "type": "integer",
++                    "maximum": 5,
++                    "minimum": 2,
++                    "example": 3
++                },
++                "min_participant_rating": {
++                    "type": "number",
++                    "maximum": 5,
++                    "minimum": 0,
++                    "example": 4
++                },
++                "prefer_reliable_participants": {
++                    "type": "boolean",
++                    "example": true
++                }
++            }
++        },
++        "dto.SearchFiltersResponse": {
++            "type": "object",
++            "properties": {
++                "max_chain_length": {
++                    "type": "integer"
++                },
++                "min_participant_rating": {
++                    "type": "number"
++                },
++                "prefer_reliable_participants": {
++                    "type": "boolean"
++                }
++            }
++        },
+         "dto.SetPickupPointRequest": {
+             "type": "object",
+             "properties": {
+@@ -4975,6 +5016,9 @@ const docTemplate = `{
+                         "/uploads/8db9f3e2-8a45-4a70-b3d1-167b4f97e121.jpg"
+                     ]
+                 },
++                "search_filters": {
++                    "$ref": "#/definitions/dto.SearchFiltersRequest"
++                },
+                 "title": {
+                     "type": "string",
+                     "example": "Велосипед городской"
+diff --git a/docs/swagger/swagger.json b/docs/swagger/swagger.json
+index 7fe2b74..66ba90a 100644
+--- a/docs/swagger/swagger.json
++++ b/docs/swagger/swagger.json
+@@ -4303,6 +4303,9 @@
+                         "/uploads/8db9f3e2-8a45-4a70-b3d1-167b4f97e121.jpg"
+                     ]
+                 },
++                "search_filters": {
++                    "$ref": "#/definitions/dto.SearchFiltersRequest"
++                },
+                 "title": {
+                     "type": "string",
+                     "example": "Велосипед"
+@@ -4530,6 +4533,9 @@
+                     ],
+                     "x-nullable": true
+                 },
++                "search_filters": {
++                    "$ref": "#/definitions/dto.SearchFiltersResponse"
++                },
+                 "status": {
+                     "type": "string"
+                 },
+@@ -4887,6 +4893,41 @@
+                 }
+             }
+         },
++        "dto.SearchFiltersRequest": {
++            "type": "object",
++            "properties": {
++                "max_chain_length": {
++                    "type": "integer",
++                    "maximum": 5,
++                    "minimum": 2,
++                    "example": 3
++                },
++                "min_participant_rating": {
++                    "type": "number",
++                    "maximum": 5,
++                    "minimum": 0,
++                    "example": 4
++                },
++                "prefer_reliable_participants": {
++                    "type": "boolean",
++                    "example": true
++                }
++            }
++        },
++        "dto.SearchFiltersResponse": {
++            "type": "object",
++            "properties": {
++                "max_chain_length": {
++                    "type": "integer"
++                },
++                "min_participant_rating": {
++                    "type": "number"
++                },
++                "prefer_reliable_participants": {
++                    "type": "boolean"
++                }
++            }
++        },
+         "dto.SetPickupPointRequest": {
+             "type": "object",
+             "properties": {
+@@ -4968,6 +5009,9 @@
+                         "/uploads/8db9f3e2-8a45-4a70-b3d1-167b4f97e121.jpg"
+                     ]
+                 },
++                "search_filters": {
++                    "$ref": "#/definitions/dto.SearchFiltersRequest"
++                },
+                 "title": {
+                     "type": "string",
+                     "example": "Велосипед городской"
+diff --git a/docs/swagger/swagger.yaml b/docs/swagger/swagger.yaml
+index f1318ba..5186367 100644
+--- a/docs/swagger/swagger.yaml
++++ b/docs/swagger/swagger.yaml
+@@ -158,6 +158,8 @@ definitions:
+         items:
+           type: string
+         type: array
++      search_filters:
++        $ref: '#/definitions/dto.SearchFiltersRequest'
+       title:
+         example: Велосипед
+         type: string
+@@ -308,6 +310,8 @@ definitions:
+         - $ref: '#/definitions/dto.ItemPickupPoint'
+         description: null — вещь дома у владельца.
+         x-nullable: true
++      search_filters:
++        $ref: '#/definitions/dto.SearchFiltersResponse'
+       status:
+         type: string
+       title:
+@@ -540,6 +544,31 @@ definitions:
+       status:
+         type: string
+     type: object
++  dto.SearchFiltersRequest:
++    properties:
++      max_chain_length:
++        example: 3
++        maximum: 5
++        minimum: 2
++        type: integer
++      min_participant_rating:
++        example: 4
++        maximum: 5
++        minimum: 0
++        type: number
++      prefer_reliable_participants:
++        example: true
++        type: boolean
++    type: object
++  dto.SearchFiltersResponse:
++    properties:
++      max_chain_length:
++        type: integer
++      min_participant_rating:
++        type: number
++      prefer_reliable_participants:
++        type: boolean
++    type: object
+   dto.SetPickupPointRequest:
+     properties:
+       pickup_point_id:
+@@ -594,6 +623,8 @@ definitions:
+         items:
+           type: string
+         type: array
++      search_filters:
++        $ref: '#/definitions/dto.SearchFiltersRequest'
+       title:
+         example: Велосипед городской
+         type: string
+diff --git a/frontend/src/Api/items/items.types.ts b/frontend/src/Api/items/items.types.ts
+index ad74d74..4dd8d00 100644
+--- a/frontend/src/Api/items/items.types.ts
++++ b/frontend/src/Api/items/items.types.ts
+@@ -16,12 +16,19 @@ export const CategorySchema = z.object({
+ 
+ export const CategoriesArraySchema = z.array(CategorySchema);
+ 
++export const SearchFiltersSchema = z.object({
++  max_chain_length: z.number().int().min(2).max(5),
++  min_participant_rating: z.number().min(0).max(5),
++  prefer_reliable_participants: z.boolean(),
++});
++
+ export const CreateItemRequestSchema = z.object({
+   category: z.string().min(1),
+   description: z.string(),
+   photo_urls: z.array(PhotoReferenceSchema).min(1),
+   title: z.string().min(1),
+   wants: z.array(z.string().min(1)).min(1),
++  search_filters: SearchFiltersSchema,
+ });
+ 
+ export const UpdateItemRequestSchema = CreateItemRequestSchema.partial().refine(
+@@ -51,6 +58,7 @@ export const ItemSchema = z.object({
+   photo_urls: z.array(z.string()),
+   pickup_point: ItemPickupPointSchema.nullable().optional().default(null),
+   wants: z.array(z.string()),
++  search_filters: SearchFiltersSchema,
+   status: ItemStatusSchema,
+   created_at: z.string(),
+   updated_at: z.string(),
+@@ -60,6 +68,7 @@ export const ItemsArraySchema = z.array(ItemSchema);
+ 
+ export type TItemStatus = z.infer<typeof ItemStatusSchema>;
+ export type TCategory = z.infer<typeof CategorySchema>;
++export type TSearchFilters = z.infer<typeof SearchFiltersSchema>;
+ export type TCategories = z.infer<typeof CategoriesArraySchema>;
+ export type TCreateItemRequest = z.infer<typeof CreateItemRequestSchema>;
+ export type TUpdateItemRequest = z.infer<typeof UpdateItemRequestSchema>;
+diff --git a/frontend/src/Components/Widgets/ItemEdit/ItemEdit.tsx b/frontend/src/Components/Widgets/ItemEdit/ItemEdit.tsx
+index f561f23..a708f74 100644
+--- a/frontend/src/Components/Widgets/ItemEdit/ItemEdit.tsx
++++ b/frontend/src/Components/Widgets/ItemEdit/ItemEdit.tsx
+@@ -68,6 +68,7 @@ const ItemEditForm = ({ item }: TFormProps) => {
+       description: item.description,
+       photo_urls: item.photo_urls,
+       wants: item.wants,
++      search_filters: item.search_filters,
+     },
+   });
+ 
+@@ -114,6 +115,16 @@ const ItemEditForm = ({ item }: TFormProps) => {
+     if (!sameUnordered(formData.wants, item.wants)) {
+       request.wants = formData.wants;
+     }
++    if (
++      formData.search_filters.max_chain_length !==
++        item.search_filters.max_chain_length ||
++      formData.search_filters.min_participant_rating !==
++        item.search_filters.min_participant_rating ||
++      formData.search_filters.prefer_reliable_participants !==
++        item.search_filters.prefer_reliable_participants
++    ) {
++      request.search_filters = formData.search_filters;
++    }
+ 
+     // Пустое тело API не примет, да и слать нечего — просто возвращаемся к карточке.
+     if (Object.keys(request).length === 0) {
+@@ -252,6 +263,64 @@ const ItemEditForm = ({ item }: TFormProps) => {
+                 </span>
+               )}
+             </fieldset>
++
++            <fieldset className={styles.editItem__wants}>
++              <legend className={styles.editItem__label}>
++                Настройки поиска
++              </legend>
++
++              <label className={styles.editItem__field}>
++                <span className={styles.editItem__label}>
++                  Максимальная длина цепочки
++                </span>
++                <select
++                  className={styles.editItem__select}
++                  disabled={updateMutation.isPending}
++                  {...register("search_filters.max_chain_length", {
++                    valueAsNumber: true,
++                  })}
++                >
++                  <option value={2}>2 участника</option>
++                  <option value={3}>До 3 участников</option>
++                  <option value={4}>До 4 участников</option>
++                  <option value={5}>До 5 участников</option>
++                </select>
++              </label>
++
++              <label className={styles.editItem__field}>
++                <span className={styles.editItem__label}>
++                  Минимальный рейтинг участников
++                </span>
++                <select
++                  className={styles.editItem__select}
++                  disabled={updateMutation.isPending}
++                  {...register("search_filters.min_participant_rating", {
++                    valueAsNumber: true,
++                  })}
++                >
++                  <option value={0}>Не учитывать рейтинг</option>
++                  <option value={3}>От 3.0</option>
++                  <option value={3.5}>От 3.5</option>
++                  <option value={4}>От 4.0</option>
++                  <option value={4.5}>От 4.5</option>
++                  <option value={5}>Только 5.0</option>
++                </select>
++              </label>
++
++              <label className={styles.editItem__category}>
++                <input
++                  className={styles.editItem__categoryInput}
++                  disabled={updateMutation.isPending}
++                  type="checkbox"
++                  {...register(
++                    "search_filters.prefer_reliable_participants",
++                  )}
++                />
++                <span className={styles.editItem__categoryLabel}>
++                  Сначала показывать обмены с надёжными участниками
++                </span>
++              </label>
++            </fieldset>
+           </div>
+         </div>
+ 
+diff --git a/frontend/src/Components/Widgets/MyChainsProcess/CreateChain/CreateChain.tsx b/frontend/src/Components/Widgets/MyChainsProcess/CreateChain/CreateChain.tsx
+index 06d391a..fdd341a 100644
+--- a/frontend/src/Components/Widgets/MyChainsProcess/CreateChain/CreateChain.tsx
++++ b/frontend/src/Components/Widgets/MyChainsProcess/CreateChain/CreateChain.tsx
+@@ -48,6 +48,11 @@ const CreateChainComponent = () => {
+       description: "",
+       photo_urls: [],
+       wants: [],
++      search_filters: {
++        max_chain_length: 5,
++        min_participant_rating: 0,
++        prefer_reliable_participants: true,
++      },
+     },
+   });
+ 
+@@ -77,6 +82,7 @@ const CreateChainComponent = () => {
+       description: formData.description.trim(),
+       photo_urls: formData.photo_urls,
+       wants: formData.wants,
++      search_filters: formData.search_filters,
+     });
+   };
+ 
+@@ -217,6 +223,64 @@ const CreateChainComponent = () => {
+                   </span>
+                 )}
+               </fieldset>
++
++              <fieldset className={styles.createChain__wants}>
++                <legend className={styles.createChain__label}>
++                  Настройки поиска
++                </legend>
++
++                <label className={styles.createChain__field}>
++                  <span className={styles.createChain__label}>
++                    Максимальная длина цепочки
++                  </span>
++                  <select
++                    className={styles.createChain__select}
++                    disabled={createItemMutation.isPending}
++                    {...register("search_filters.max_chain_length", {
++                      valueAsNumber: true,
++                    })}
++                  >
++                    <option value={2}>2 участника</option>
++                    <option value={3}>До 3 участников</option>
++                    <option value={4}>До 4 участников</option>
++                    <option value={5}>До 5 участников</option>
++                  </select>
++                </label>
++
++                <label className={styles.createChain__field}>
++                  <span className={styles.createChain__label}>
++                    Минимальный рейтинг участников
++                  </span>
++                  <select
++                    className={styles.createChain__select}
++                    disabled={createItemMutation.isPending}
++                    {...register("search_filters.min_participant_rating", {
++                      valueAsNumber: true,
++                    })}
++                  >
++                    <option value={0}>Не учитывать рейтинг</option>
++                    <option value={3}>От 3.0</option>
++                    <option value={3.5}>От 3.5</option>
++                    <option value={4}>От 4.0</option>
++                    <option value={4.5}>От 4.5</option>
++                    <option value={5}>Только 5.0</option>
++                  </select>
++                </label>
++
++                <label className={styles.createChain__category}>
++                  <input
++                    className={styles.createChain__categoryInput}
++                    disabled={createItemMutation.isPending}
++                    type="checkbox"
++                    {...register(
++                      "search_filters.prefer_reliable_participants",
++                    )}
++                  />
++                  <span className={styles.createChain__categoryLabel}>
++                    Сначала показывать обмены с надёжными участниками
++                  </span>
++                </label>
++              </fieldset>
+             </div>
+           </div>
+ 
+diff --git a/frontend/src/Components/Widgets/MyChainsProcess/CreateChain/shemaCreateChain.ts b/frontend/src/Components/Widgets/MyChainsProcess/CreateChain/shemaCreateChain.ts
+index 7ea0ede..910f40e 100644
+--- a/frontend/src/Components/Widgets/MyChainsProcess/CreateChain/shemaCreateChain.ts
++++ b/frontend/src/Components/Widgets/MyChainsProcess/CreateChain/shemaCreateChain.ts
+@@ -11,6 +11,11 @@ export const createChainFormSchema = z.object({
+     .min(1, "Добавьте хотя бы одну фотографию")
+     .max(10, "Можно добавить не больше 10 фотографий"),
+   wants: z.array(z.string()).min(1, "Выберите хотя бы одну желаемую категорию"),
++  search_filters: z.object({
++    max_chain_length: z.number().int().min(2).max(5),
++    min_participant_rating: z.number().min(0).max(5),
++    prefer_reliable_participants: z.boolean(),
++  }),
+ });
+ 
+ export type TCreateChainForm = z.infer<typeof createChainFormSchema>;
+diff --git a/internal/db/exchange_search.sql.go b/internal/db/exchange_search.sql.go
+index 14eaa0f..16c6895 100644
+--- a/internal/db/exchange_search.sql.go
++++ b/internal/db/exchange_search.sql.go
+@@ -14,7 +14,10 @@ import (
+ const findExchangeNeighbors = `-- name: FindExchangeNeighbors :many
+ SELECT
+     candidate.id,
+-    candidate.owner_id
++    candidate.owner_id,
++    candidate.max_chain_length,
++    candidate.min_participant_rating,
++    candidate.prefer_reliable_participants
+ FROM items AS current_item
+ JOIN item_wants AS wanted
+     ON wanted.item_id = current_item.id
+@@ -35,8 +38,11 @@ ORDER BY candidate.created_at, candidate.id
+ `
+ 
+ type FindExchangeNeighborsRow struct {
+-	ID      pgtype.UUID
+-	OwnerID pgtype.UUID
++	ID                         pgtype.UUID
++	OwnerID                    pgtype.UUID
++	MaxChainLength             int32
++	MinParticipantRating       float64
++	PreferReliableParticipants bool
+ }
+ 
+ // Рёбра графа не храним: для объявления A соседями считаются доступные объявления B,
+@@ -52,7 +58,13 @@ func (q *Queries) FindExchangeNeighbors(ctx context.Context, itemID pgtype.UUID)
+ 	var items []FindExchangeNeighborsRow
+ 	for rows.Next() {
+ 		var i FindExchangeNeighborsRow
+-		if err := rows.Scan(&i.ID, &i.OwnerID); err != nil {
++		if err := rows.Scan(
++			&i.ID,
++			&i.OwnerID,
++			&i.MaxChainLength,
++			&i.MinParticipantRating,
++			&i.PreferReliableParticipants,
++		); err != nil {
+ 			return nil, err
+ 		}
+ 		items = append(items, i)
+@@ -91,6 +103,51 @@ func (q *Queries) HasUserBlockConflict(ctx context.Context, arg HasUserBlockConf
+ 	return exists, err
+ }
+ 
++const listExchangeSearchItemFilters = `-- name: ListExchangeSearchItemFilters :many
++SELECT
++    id,
++    max_chain_length,
++    min_participant_rating,
++    prefer_reliable_participants
++FROM items
++WHERE id = ANY($1::uuid[])
++`
++
++type ListExchangeSearchItemFiltersRow struct {
++	ID                         pgtype.UUID
++	MaxChainLength             int32
++	MinParticipantRating       float64
++	PreferReliableParticipants bool
++}
++
++// Настройки читаются пачкой для всех вещей найденных циклов. Проверка выполняется
++// после DFS: так учитываются требования каждого участника, а не только объявления,
++// с которого конкретный worker начал обход.
++func (q *Queries) ListExchangeSearchItemFilters(ctx context.Context, itemIds []pgtype.UUID) ([]ListExchangeSearchItemFiltersRow, error) {
++	rows, err := q.db.Query(ctx, listExchangeSearchItemFilters, itemIds)
++	if err != nil {
++		return nil, err
++	}
++	defer rows.Close()
++	var items []ListExchangeSearchItemFiltersRow
++	for rows.Next() {
++		var i ListExchangeSearchItemFiltersRow
++		if err := rows.Scan(
++			&i.ID,
++			&i.MaxChainLength,
++			&i.MinParticipantRating,
++			&i.PreferReliableParticipants,
++		); err != nil {
++			return nil, err
++		}
++		items = append(items, i)
++	}
++	if err := rows.Err(); err != nil {
++		return nil, err
++	}
++	return items, nil
++}
++
+ const listExchangeSearchUserStats = `-- name: ListExchangeSearchUserStats :many
+ SELECT
+     id,
+diff --git a/internal/db/items.sql.go b/internal/db/items.sql.go
+index fbb35f1..f540079 100644
+--- a/internal/db/items.sql.go
++++ b/internal/db/items.sql.go
+@@ -35,7 +35,7 @@ func (q *Queries) DeleteItemWants(ctx context.Context, itemID pgtype.UUID) error
+ 
+ const getItemByID = `-- name: GetItemByID :one
+ SELECT
+-    i.id, i.owner_id, i.category_id, i.title, i.description, i.status, i.created_at, i.updated_at, i.photo_urls, i.pickup_point_id,
++    i.id, i.owner_id, i.category_id, i.title, i.description, i.status, i.created_at, i.updated_at, i.photo_urls, i.pickup_point_id, i.max_chain_length, i.min_participant_rating, i.prefer_reliable_participants,
+     c.slug AS category,
+     COALESCE(
+         (SELECT array_agg(want_category.slug ORDER BY want_category.slug)
+@@ -53,20 +53,23 @@ WHERE i.id = $1
+ `
+ 
+ type GetItemByIDRow struct {
+-	ID                 pgtype.UUID
+-	OwnerID            pgtype.UUID
+-	CategoryID         int16
+-	Title              string
+-	Description        string
+-	Status             ItemStatus
+-	CreatedAt          pgtype.Timestamptz
+-	UpdatedAt          pgtype.Timestamptz
+-	PhotoUrls          []string
+-	PickupPointID      pgtype.UUID
+-	Category           string
+-	Wants              []string
+-	PickupPointName    pgtype.Text
+-	PickupPointAddress pgtype.Text
++	ID                         pgtype.UUID
++	OwnerID                    pgtype.UUID
++	CategoryID                 int16
++	Title                      string
++	Description                string
++	Status                     ItemStatus
++	CreatedAt                  pgtype.Timestamptz
++	UpdatedAt                  pgtype.Timestamptz
++	PhotoUrls                  []string
++	PickupPointID              pgtype.UUID
++	MaxChainLength             int32
++	MinParticipantRating       float64
++	PreferReliableParticipants bool
++	Category                   string
++	Wants                      []string
++	PickupPointName            pgtype.Text
++	PickupPointAddress         pgtype.Text
+ }
+ 
+ // Пункт выдачи джойнится LEFT: у вещи дома его нет, и INNER молча выбросил бы её из
+@@ -85,6 +88,9 @@ func (q *Queries) GetItemByID(ctx context.Context, id pgtype.UUID) (GetItemByIDR
+ 		&i.UpdatedAt,
+ 		&i.PhotoUrls,
+ 		&i.PickupPointID,
++		&i.MaxChainLength,
++		&i.MinParticipantRating,
++		&i.PreferReliableParticipants,
+ 		&i.Category,
+ 		&i.Wants,
+ 		&i.PickupPointName,
+@@ -95,23 +101,38 @@ func (q *Queries) GetItemByID(ctx context.Context, id pgtype.UUID) (GetItemByIDR
+ 
+ const insertItem = `-- name: InsertItem :one
+ 
+-INSERT INTO items (owner_id, category_id, title, description, photo_urls)
++INSERT INTO items (
++    owner_id,
++    category_id,
++    title,
++    description,
++    photo_urls,
++    max_chain_length,
++    min_participant_rating,
++    prefer_reliable_participants
++)
+ VALUES (
+     $1,
+     (SELECT id FROM categories WHERE slug = $2),
+     $3,
+     $4,
+-    $5
++    $5,
++    $6,
++    $7,
++    $8
+ )
+ RETURNING id
+ `
+ 
+ type InsertItemParams struct {
+-	OwnerID     pgtype.UUID
+-	Category    string
+-	Title       string
+-	Description string
+-	PhotoUrls   []string
++	OwnerID                    pgtype.UUID
++	Category                   string
++	Title                      string
++	Description                string
++	PhotoUrls                  []string
++	MaxChainLength             int32
++	MinParticipantRating       float64
++	PreferReliableParticipants bool
+ }
+ 
+ // Категории приходят из API слагами, а не числовыми id: slug — стабильный публичный ключ.
+@@ -124,6 +145,9 @@ func (q *Queries) InsertItem(ctx context.Context, arg InsertItemParams) (pgtype.
+ 		arg.Title,
+ 		arg.Description,
+ 		arg.PhotoUrls,
++		arg.MaxChainLength,
++		arg.MinParticipantRating,
++		arg.PreferReliableParticipants,
+ 	)
+ 	var id pgtype.UUID
+ 	err := row.Scan(&id)
+@@ -169,7 +193,7 @@ func (q *Queries) ItemHasOpenExchange(ctx context.Context, itemID pgtype.UUID) (
+ 
+ const listItemsByOwner = `-- name: ListItemsByOwner :many
+ SELECT
+-    i.id, i.owner_id, i.category_id, i.title, i.description, i.status, i.created_at, i.updated_at, i.photo_urls, i.pickup_point_id,
++    i.id, i.owner_id, i.category_id, i.title, i.description, i.status, i.created_at, i.updated_at, i.photo_urls, i.pickup_point_id, i.max_chain_length, i.min_participant_rating, i.prefer_reliable_participants,
+     c.slug AS category,
+     COALESCE(
+         (SELECT array_agg(want_category.slug ORDER BY want_category.slug)
+@@ -188,20 +212,23 @@ ORDER BY i.created_at DESC, i.id
+ `
+ 
+ type ListItemsByOwnerRow struct {
+-	ID                 pgtype.UUID
+-	OwnerID            pgtype.UUID
+-	CategoryID         int16
+-	Title              string
+-	Description        string
+-	Status             ItemStatus
+-	CreatedAt          pgtype.Timestamptz
+-	UpdatedAt          pgtype.Timestamptz
+-	PhotoUrls          []string
+-	PickupPointID      pgtype.UUID
+-	Category           string
+-	Wants              []string
+-	PickupPointName    pgtype.Text
+-	PickupPointAddress pgtype.Text
++	ID                         pgtype.UUID
++	OwnerID                    pgtype.UUID
++	CategoryID                 int16
++	Title                      string
++	Description                string
++	Status                     ItemStatus
++	CreatedAt                  pgtype.Timestamptz
++	UpdatedAt                  pgtype.Timestamptz
++	PhotoUrls                  []string
++	PickupPointID              pgtype.UUID
++	MaxChainLength             int32
++	MinParticipantRating       float64
++	PreferReliableParticipants bool
++	Category                   string
++	Wants                      []string
++	PickupPointName            pgtype.Text
++	PickupPointAddress         pgtype.Text
+ }
+ 
+ // Колонки те же и в том же порядке, что у GetItemByID: sqlc генерит идентичную
+@@ -226,6 +253,9 @@ func (q *Queries) ListItemsByOwner(ctx context.Context, ownerID pgtype.UUID) ([]
+ 			&i.UpdatedAt,
+ 			&i.PhotoUrls,
+ 			&i.PickupPointID,
++			&i.MaxChainLength,
++			&i.MinParticipantRating,
++			&i.PreferReliableParticipants,
+ 			&i.Category,
+ 			&i.Wants,
+ 			&i.PickupPointName,
+@@ -246,19 +276,28 @@ UPDATE items SET
+     title       = COALESCE($1, title),
+     description = COALESCE($2, description),
+     photo_urls  = COALESCE($3::text[], photo_urls),
++    max_chain_length = COALESCE($4, max_chain_length),
++    min_participant_rating = COALESCE($5, min_participant_rating),
++    prefer_reliable_participants = COALESCE(
++        $6,
++        prefer_reliable_participants
++    ),
+     category_id = CASE
+-        WHEN $4::text IS NULL THEN items.category_id
+-        ELSE (SELECT c.id FROM categories c WHERE c.slug = $4)
++        WHEN $7::text IS NULL THEN items.category_id
++        ELSE (SELECT c.id FROM categories c WHERE c.slug = $7)
+     END
+-WHERE items.id = $5
++WHERE items.id = $8
+ `
+ 
+ type UpdateItemParams struct {
+-	Title       pgtype.Text
+-	Description pgtype.Text
+-	PhotoUrls   []string
+-	Category    pgtype.Text
+-	ID          pgtype.UUID
++	Title                      pgtype.Text
++	Description                pgtype.Text
++	PhotoUrls                  []string
++	MaxChainLength             pgtype.Int4
++	MinParticipantRating       pgtype.Float8
++	PreferReliableParticipants pgtype.Bool
++	Category                   pgtype.Text
++	ID                         pgtype.UUID
+ }
+ 
+ // NULL в аргументе означает «не менять поле» — тот же приём, что в UpdateUserProfile.
+@@ -269,6 +308,9 @@ func (q *Queries) UpdateItem(ctx context.Context, arg UpdateItemParams) error {
+ 		arg.Title,
+ 		arg.Description,
+ 		arg.PhotoUrls,
++		arg.MaxChainLength,
++		arg.MinParticipantRating,
++		arg.PreferReliableParticipants,
+ 		arg.Category,
+ 		arg.ID,
+ 	)
+diff --git a/internal/db/models.go b/internal/db/models.go
+index 0cb92d2..c4c6667 100644
+--- a/internal/db/models.go
++++ b/internal/db/models.go
+@@ -530,16 +530,19 @@ type ChainRating struct {
+ }
+ 
+ type Item struct {
+-	ID            pgtype.UUID
+-	OwnerID       pgtype.UUID
+-	CategoryID    int16
+-	Title         string
+-	Description   string
+-	Status        ItemStatus
+-	CreatedAt     pgtype.Timestamptz
+-	UpdatedAt     pgtype.Timestamptz
+-	PhotoUrls     []string
+-	PickupPointID pgtype.UUID
++	ID                         pgtype.UUID
++	OwnerID                    pgtype.UUID
++	CategoryID                 int16
++	Title                      string
++	Description                string
++	Status                     ItemStatus
++	CreatedAt                  pgtype.Timestamptz
++	UpdatedAt                  pgtype.Timestamptz
++	PhotoUrls                  []string
++	PickupPointID              pgtype.UUID
++	MaxChainLength             int32
++	MinParticipantRating       float64
++	PreferReliableParticipants bool
+ }
+ 
+ type ItemRefusal struct {
+diff --git a/internal/exchange/model/exchange.go b/internal/exchange/model/exchange.go
+index 52a605d..b4e85d7 100644
+--- a/internal/exchange/model/exchange.go
++++ b/internal/exchange/model/exchange.go
+@@ -28,6 +28,13 @@ type SearchUserStats struct {
+ 	Rating         float64
+ }
+ 
++type SearchItemFilters struct {
++	ItemID                     uuid.UUID
++	MaxChainLength             int32
++	MinParticipantRating       float64
++	PreferReliableParticipants bool
++}
++
+ type Participant struct {
+ 	UserID         uuid.UUID
+ 	GivesItemID    uuid.UUID
+diff --git a/internal/exchange/model/node.go b/internal/exchange/model/node.go
+index 8e926cc..d3d58ee 100644
+--- a/internal/exchange/model/node.go
++++ b/internal/exchange/model/node.go
+@@ -5,6 +5,9 @@ import "github.com/google/uuid"
+ // Node — минимальное представление объявления, нужное алгоритму поиска обмена.
+ // Остальные данные объявления DFS не использует.
+ type Node struct {
+-	ItemID  uuid.UUID
+-	OwnerID uuid.UUID
++	ItemID                     uuid.UUID
++	OwnerID                    uuid.UUID
++	MaxChainLength             int32
++	MinParticipantRating       float64
++	PreferReliableParticipants bool
+ }
+diff --git a/internal/exchange/repository/repository.go b/internal/exchange/repository/repository.go
+index c5e7696..8255455 100644
+--- a/internal/exchange/repository/repository.go
++++ b/internal/exchange/repository/repository.go
+@@ -23,6 +23,7 @@ type neighborQueries interface {
+ 	FindExchangeNeighbors(context.Context, pgtype.UUID) ([]db.FindExchangeNeighborsRow, error)
+ 	HasUserBlockConflict(context.Context, db.HasUserBlockConflictParams) (bool, error)
+ 	ListExchangeSearchUserStats(context.Context, []pgtype.UUID) ([]db.ListExchangeSearchUserStatsRow, error)
++	ListExchangeSearchItemFilters(context.Context, []pgtype.UUID) ([]db.ListExchangeSearchItemFiltersRow, error)
+ }
+ 
+ type Repository struct {
+@@ -66,8 +67,11 @@ func (r *Repository) FindNeighbors(ctx context.Context, itemID uuid.UUID) ([]exc
+ 	neighbors := make([]exchangemodel.Node, 0, len(rows))
+ 	for _, row := range rows {
+ 		neighbors = append(neighbors, exchangemodel.Node{
+-			ItemID:  uuid.UUID(row.ID.Bytes),
+-			OwnerID: uuid.UUID(row.OwnerID.Bytes),
++			ItemID:                     uuid.UUID(row.ID.Bytes),
++			OwnerID:                    uuid.UUID(row.OwnerID.Bytes),
++			MaxChainLength:             row.MaxChainLength,
++			MinParticipantRating:       row.MinParticipantRating,
++			PreferReliableParticipants: row.PreferReliableParticipants,
+ 		})
+ 	}
+ 
+@@ -123,6 +127,31 @@ func (r *Repository) GetSearchUserStats(
+ 	return stats, nil
+ }
+ 
++func (r *Repository) GetSearchItemFilters(
++	ctx context.Context,
++	itemIDs []uuid.UUID,
++) (map[uuid.UUID]exchangemodel.SearchItemFilters, error) {
++	queryIDs := make([]pgtype.UUID, len(itemIDs))
++	for index, id := range itemIDs {
++		queryIDs[index] = pgUUID(id)
++	}
++	rows, err := r.queries.ListExchangeSearchItemFilters(ctx, queryIDs)
++	if err != nil {
++		return nil, fmt.Errorf("list exchange search item filters: %w", err)
++	}
++	filters := make(map[uuid.UUID]exchangemodel.SearchItemFilters, len(rows))
++	for _, row := range rows {
++		itemID := uuid.UUID(row.ID.Bytes)
++		filters[itemID] = exchangemodel.SearchItemFilters{
++			ItemID:                     itemID,
++			MaxChainLength:             row.MaxChainLength,
++			MinParticipantRating:       row.MinParticipantRating,
++			PreferReliableParticipants: row.PreferReliableParticipants,
++		}
++	}
++	return filters, nil
++}
++
+ func (r *Repository) SaveExchange(
+ 	ctx context.Context,
+ 	exchange exchangemodel.Exchange,
+diff --git a/internal/exchange/repository/repository_test.go b/internal/exchange/repository/repository_test.go
+index 90fb465..4e36c83 100644
+--- a/internal/exchange/repository/repository_test.go
++++ b/internal/exchange/repository/repository_test.go
+@@ -418,6 +418,8 @@ type fakeNeighborQueries struct {
+ 	statsRows           []db.ListExchangeSearchUserStatsRow
+ 	statsUserIDs        []pgtype.UUID
+ 	statsErr            error
++	filterRows          []db.ListExchangeSearchItemFiltersRow
++	filterErr           error
+ }
+ 
+ type fakeExchangeWriteQueries struct {
+@@ -818,3 +820,10 @@ func (f *fakeNeighborQueries) ListExchangeSearchUserStats(
+ 	f.statsUserIDs = userIDs
+ 	return f.statsRows, f.statsErr
+ }
++
++func (f *fakeNeighborQueries) ListExchangeSearchItemFilters(
++	_ context.Context,
++	_ []pgtype.UUID,
++) ([]db.ListExchangeSearchItemFiltersRow, error) {
++	return f.filterRows, f.filterErr
++}
+diff --git a/internal/exchange/search/ranking.go b/internal/exchange/search/ranking.go
+index d7b1c85..4ad6e95 100644
+--- a/internal/exchange/search/ranking.go
++++ b/internal/exchange/search/ranking.go
+@@ -35,13 +35,21 @@ type rankedCycle struct {
+ func RankCycles(
+ 	cycles [][]exchangemodel.Node,
+ 	stats map[uuid.UUID]exchangemodel.SearchUserStats,
++) [][]exchangemodel.Node {
++	return RankCyclesWithFilters(cycles, stats, nil)
++}
++
++func RankCyclesWithFilters(
++	cycles [][]exchangemodel.Node,
++	stats map[uuid.UUID]exchangemodel.SearchUserStats,
++	filters map[uuid.UUID]exchangemodel.SearchItemFilters,
+ ) [][]exchangemodel.Node {
+ 	ranked := make([]rankedCycle, len(cycles))
+ 	for index, cycle := range cycles {
+ 		cycleCopy := append([]exchangemodel.Node(nil), cycle...)
+ 		ranked[index] = rankedCycle{
+ 			nodes: cycleCopy,
+-			score: cycleScore(cycleCopy, stats),
++			score: cycleScore(cycleCopy, stats, prefersReliable(cycleCopy, filters)),
+ 			key:   cycleCompositionKey(cycleCopy),
+ 		}
+ 	}
+@@ -66,6 +74,7 @@ func RankCycles(
+ func cycleScore(
+ 	cycle []exchangemodel.Node,
+ 	stats map[uuid.UUID]exchangemodel.SearchUserStats,
++	preferReliable bool,
+ ) float64 {
+ 	if len(cycle) == 0 {
+ 		return 0
+@@ -96,12 +105,32 @@ func cycleScore(
+ 		(maximumParticipants-minimumParticipants)
+ 	compactness = clamp(compactness, 0, 1)
+ 
++	reliabilityScore := 0.0
++	if preferReliable {
++		reliabilityScore = reliability * reliabilityWeight
++	}
+ 	return rating*ratingWeight +
+-		reliability*reliabilityWeight +
++		reliabilityScore +
+ 		experience*experienceWeight +
+ 		compactness*compactnessWeight
+ }
+ 
++func prefersReliable(
++	cycle []exchangemodel.Node,
++	filters map[uuid.UUID]exchangemodel.SearchItemFilters,
++) bool {
++	if filters == nil {
++		return true
++	}
++	for _, node := range cycle {
++		filter, found := filters[node.ItemID]
++		if !found || filter.PreferReliableParticipants {
++			return true
++		}
++	}
++	return false
++}
++
+ func cycleCompositionKey(cycle []exchangemodel.Node) string {
+ 	itemIDs := make([]string, len(cycle))
+ 	for index, node := range cycle {
+diff --git a/internal/exchange/search/ranking_test.go b/internal/exchange/search/ranking_test.go
+index abe5f3a..e2fda9e 100644
+--- a/internal/exchange/search/ranking_test.go
++++ b/internal/exchange/search/ranking_test.go
+@@ -39,6 +39,32 @@ func TestRankCyclesPrefersReliableParticipants(t *testing.T) {
+ 	assertFirstCycleContains(t, ranked, reliable.ItemID)
+ }
+ 
++func TestRankCyclesCanDisableReliabilityPreference(t *testing.T) {
++	t.Parallel()
++	unreliable := rankingNode(1)
++	reliable := rankingNode(2)
++	first := []exchangemodel.Node{unreliable, rankingNode(3)}
++	second := []exchangemodel.Node{reliable, rankingNode(4)}
++	stats := neutralStats([][]exchangemodel.Node{first, second})
++	stats[unreliable.OwnerID] = searchStats(unreliable.OwnerID, 2, 8, neutralRating)
++	stats[reliable.OwnerID] = searchStats(reliable.OwnerID, 8, 2, neutralRating)
++	filters := map[uuid.UUID]exchangemodel.SearchItemFilters{}
++	for _, cycle := range [][]exchangemodel.Node{first, second} {
++		for _, node := range cycle {
++			filters[node.ItemID] = exchangemodel.SearchItemFilters{ItemID: node.ItemID}
++		}
++	}
++
++	ranked := RankCyclesWithFilters([][]exchangemodel.Node{first, second}, stats, filters)
++	wantFirst := first
++	if cycleCompositionKey(second) < cycleCompositionKey(first) {
++		wantFirst = second
++	}
++	if cycleCompositionKey(ranked[0]) != cycleCompositionKey(wantFirst) {
++		t.Fatalf("reliability affected disabled preference: first = %q, want %q", cycleCompositionKey(ranked[0]), cycleCompositionKey(wantFirst))
++	}
++}
++
+ func TestRankCyclesPrefersShorterCycleWhenUsersAreEqual(t *testing.T) {
+ 	t.Parallel()
+ 
+@@ -60,8 +86,8 @@ func TestRankCyclesTreatsMissingStatsAsNeutral(t *testing.T) {
+ 	explicitNeutralCycle := []exchangemodel.Node{rankingNode(3), rankingNode(4)}
+ 	stats := neutralStats([][]exchangemodel.Node{explicitNeutralCycle})
+ 
+-	missingScore := cycleScore(missingStatsCycle, stats)
+-	neutralScore := cycleScore(explicitNeutralCycle, stats)
++	missingScore := cycleScore(missingStatsCycle, stats, true)
++	neutralScore := cycleScore(explicitNeutralCycle, stats, true)
+ 	if missingScore != neutralScore {
+ 		t.Fatalf("missing stats score = %f, explicit neutral score = %f", missingScore, neutralScore)
+ 	}
+diff --git a/internal/exchange/service/service.go b/internal/exchange/service/service.go
+index 22aee35..a5366ea 100644
+--- a/internal/exchange/service/service.go
++++ b/internal/exchange/service/service.go
+@@ -40,6 +40,7 @@ type Repository interface {
+ 	FindNeighbors(context.Context, uuid.UUID) ([]exchangemodel.Node, error)
+ 	HasUserBlockConflict(context.Context, uuid.UUID, []uuid.UUID) (bool, error)
+ 	GetSearchUserStats(context.Context, []uuid.UUID) (map[uuid.UUID]exchangemodel.SearchUserStats, error)
++	GetSearchItemFilters(context.Context, []uuid.UUID) (map[uuid.UUID]exchangemodel.SearchItemFilters, error)
+ 	SaveExchange(context.Context, exchangemodel.Exchange) (uuid.UUID, error)
+ 	ListByUser(context.Context, uuid.UUID) ([]exchangemodel.Details, error)
+ 	GetByID(context.Context, uuid.UUID, uuid.UUID) (exchangemodel.Details, error)
+@@ -133,7 +134,7 @@ func (s *Service) findCycles(
+ 		for _, next := range neighbors {
+ 			// На глубине 5 ещё можно замкнуть путь, но нельзя добавить шестого участника.
+ 			if next.ItemID == start.ItemID {
+-				if len(path) >= 2 {
++				if len(path) >= 2 && cycleLengthAllowed(path) {
+ 					candidate := append([]exchangemodel.Node(nil), path...)
+ 					composition := compositionKey(candidate)
+ 					if _, excluded := excludedCompositions[composition]; excluded {
+@@ -153,7 +154,10 @@ func (s *Service) findCycles(
+ 				continue
+ 			}
+ 
+-			if len(path) >= maxParticipants {
++			if len(path) >= maxParticipants || len(path)+1 > normalizedMaxChainLength(next) {
++				continue
++			}
++			if len(path)+1 > pathMaxChainLength(path) {
+ 				continue
+ 			}
+ 
+@@ -317,8 +321,14 @@ func (s *Service) findAndSave(
+ 		if err != nil {
+ 			return exchangeIDs, fmt.Errorf("load exchange ranking stats: %w", err)
+ 		}
++		candidateCount := len(cycles)
++		filters, err := s.repository.GetSearchItemFilters(ctx, cycleItemIDs(cycles))
++		if err != nil {
++			return exchangeIDs, fmt.Errorf("load exchange search filters: %w", err)
++		}
++		cycles = filterCycles(cycles, stats, filters)
+ 
+-		for _, cycle := range exchangesearch.RankCycles(cycles, stats) {
++		for _, cycle := range exchangesearch.RankCyclesWithFilters(cycles, stats, filters) {
+ 			exchangeID, err := s.SaveCycle(ctx, cycle)
+ 			if errors.Is(err, ErrDuplicateExchange) || errors.Is(err, ErrStaleSearchResult) {
+ 				continue
+@@ -336,7 +346,7 @@ func (s *Service) findAndSave(
+ 		// A partially filled pool means every start node was exhausted. A full
+ 		// pool may have more candidates, so another batch is useful when some
+ 		// ranked candidates became duplicate or stale before persistence.
+-		if len(cycles) < candidateLimit {
++		if candidateCount < candidateLimit {
+ 			break
+ 		}
+ 	}
+@@ -369,6 +379,82 @@ func (s *Service) findCandidateCycles(
+ 	return cycles, nil
+ }
+ 
++func normalizedMaxChainLength(node exchangemodel.Node) int {
++	if node.MaxChainLength < 2 || node.MaxChainLength > maxParticipants {
++		return maxParticipants
++	}
++	return int(node.MaxChainLength)
++}
++
++func pathMaxChainLength(path []exchangemodel.Node) int {
++	maximum := maxParticipants
++	for _, node := range path {
++		maximum = min(maximum, normalizedMaxChainLength(node))
++	}
++	return maximum
++}
++
++func cycleLengthAllowed(cycle []exchangemodel.Node) bool {
++	return len(cycle) <= pathMaxChainLength(cycle)
++}
++
++func cycleItemIDs(cycles [][]exchangemodel.Node) []uuid.UUID {
++	unique := make(map[uuid.UUID]struct{})
++	for _, cycle := range cycles {
++		for _, node := range cycle {
++			unique[node.ItemID] = struct{}{}
++		}
++	}
++	result := make([]uuid.UUID, 0, len(unique))
++	for id := range unique {
++		result = append(result, id)
++	}
++	return result
++}
++
++func filterCycles(
++	cycles [][]exchangemodel.Node,
++	stats map[uuid.UUID]exchangemodel.SearchUserStats,
++	filters map[uuid.UUID]exchangemodel.SearchItemFilters,
++) [][]exchangemodel.Node {
++	result := make([][]exchangemodel.Node, 0, len(cycles))
++	for _, cycle := range cycles {
++		if cycleMatchesFilters(cycle, stats, filters) {
++			result = append(result, cycle)
++		}
++	}
++	return result
++}
++
++func cycleMatchesFilters(
++	cycle []exchangemodel.Node,
++	stats map[uuid.UUID]exchangemodel.SearchUserStats,
++	filters map[uuid.UUID]exchangemodel.SearchItemFilters,
++) bool {
++	for _, requester := range cycle {
++		filter, found := filters[requester.ItemID]
++		if !found {
++			filter.MaxChainLength = maxParticipants
++		}
++		if filter.MaxChainLength >= 2 && len(cycle) > int(filter.MaxChainLength) {
++			return false
++		}
++		for _, participant := range cycle {
++			if participant.OwnerID == requester.OwnerID {
++				continue
++			}
++			rating := 3.0
++			if participantStats, exists := stats[participant.OwnerID]; exists {
++				rating = participantStats.Rating
++			}
++			if rating < filter.MinParticipantRating {
++				return false
++			}
++		}
++	}
++	return true
++}
++
+ func cycleOwnerIDs(cycles [][]exchangemodel.Node) []uuid.UUID {
+ 	unique := make(map[uuid.UUID]struct{})
+ 	for _, cycle := range cycles {
+diff --git a/internal/exchange/service/service_test.go b/internal/exchange/service/service_test.go
+index 3d27f9f..3a72379 100644
+--- a/internal/exchange/service/service_test.go
++++ b/internal/exchange/service/service_test.go
+@@ -625,6 +625,49 @@ func TestFindAndSaveAllRanksCandidatesBeforeSaving(t *testing.T) {
+ 	}
+ }
+ 
++func TestFindCyclesRespectsMaximumLengthOfEveryItem(t *testing.T) {
++	t.Parallel()
++	start := testNode(1)
++	second := testNode(2)
++	third := testNode(3)
++	second.MaxChainLength = 2
++	repository := &fakeRepository{neighbors: map[uuid.UUID][]exchangemodel.Node{
++		start.ItemID:  {second},
++		second.ItemID: {third},
++		third.ItemID:  {start},
++	}}
++
++	cycles, err := New(repository).FindCycles(context.Background(), start, 10)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(cycles) != 0 {
++		t.Fatalf("cycles = %v, want none because an item allows at most 2 participants", cycles)
++	}
++}
++
++func TestCycleMatchesMinimumRatingOfEveryParticipant(t *testing.T) {
++	t.Parallel()
++	first := testNode(1)
++	second := testNode(2)
++	filters := map[uuid.UUID]exchangemodel.SearchItemFilters{
++		first.ItemID:  {ItemID: first.ItemID, MaxChainLength: 5, MinParticipantRating: 4},
++		second.ItemID: {ItemID: second.ItemID, MaxChainLength: 5},
++	}
++	stats := map[uuid.UUID]exchangemodel.SearchUserStats{
++		first.OwnerID:  {UserID: first.OwnerID, Rating: 5},
++		second.OwnerID: {UserID: second.OwnerID, Rating: 3.9},
++	}
++
++	if cycleMatchesFilters([]exchangemodel.Node{first, second}, stats, filters) {
++		t.Fatal("cycle with participant below requested rating was accepted")
++	}
++	stats[second.OwnerID] = exchangemodel.SearchUserStats{UserID: second.OwnerID, Rating: 4}
++	if !cycleMatchesFilters([]exchangemodel.Node{first, second}, stats, filters) {
++		t.Fatal("cycle meeting the exact rating boundary was rejected")
++	}
++}
++
+ func TestFindAndSaveAllRanksBeyondResultLimit(t *testing.T) {
+ 	t.Parallel()
+ 
+@@ -1364,6 +1407,8 @@ type fakeRepository struct {
+ 	searchStats         map[uuid.UUID]exchangemodel.SearchUserStats
+ 	searchStatsError    error
+ 	searchStatsUserIDs  []uuid.UUID
++	searchFilters       map[uuid.UUID]exchangemodel.SearchItemFilters
++	searchFiltersError  error
+ 	completedExchangeID uuid.UUID
+ 	completedUserID     uuid.UUID
+ 	completeErr         error
+@@ -1478,6 +1523,20 @@ func (f *fakeRepository) GetSearchUserStats(
+ 	return f.searchStats, f.searchStatsError
+ }
+ 
++func (f *fakeRepository) GetSearchItemFilters(
++	_ context.Context,
++	itemIDs []uuid.UUID,
++) (map[uuid.UUID]exchangemodel.SearchItemFilters, error) {
++	if f.searchFilters != nil {
++		return f.searchFilters, f.searchFiltersError
++	}
++	filters := make(map[uuid.UUID]exchangemodel.SearchItemFilters, len(itemIDs))
++	for _, itemID := range itemIDs {
++		filters[itemID] = exchangemodel.SearchItemFilters{ItemID: itemID, MaxChainLength: maxParticipants, PreferReliableParticipants: true}
++	}
++	return filters, f.searchFiltersError
++}
++
+ func (f *fakeRepository) SaveExchange(
+ 	_ context.Context,
+ 	exchange exchangemodel.Exchange,
+diff --git a/internal/item/dto/dto.go b/internal/item/dto/dto.go
+index 3de4fa5..03957a2 100644
+--- a/internal/item/dto/dto.go
++++ b/internal/item/dto/dto.go
+@@ -9,22 +9,30 @@ import (
+ // Фотография — это ссылка, которую вернул POST /uploads. Внешние http(s)-адреса тоже
+ // принимаются: с ними живут объявления, созданные до загрузки файлов.
+ type CreateItemRequest struct {
+-	Category    string   `json:"category"    example:"bikes"`
+-	Title       string   `json:"title"       example:"Велосипед"`
+-	Description string   `json:"description" example:"Почти новый, катался год"`
+-	PhotoURLs   []string `json:"photo_urls"  example:"/uploads/8db9f3e2-8a45-4a70-b3d1-167b4f97e121.jpg"`
+-	Wants       []string `json:"wants"       example:"consoles,phones"`
++	Category      string                `json:"category"    example:"bikes"`
++	Title         string                `json:"title"       example:"Велосипед"`
++	Description   string                `json:"description" example:"Почти новый, катался год"`
++	PhotoURLs     []string              `json:"photo_urls"  example:"/uploads/8db9f3e2-8a45-4a70-b3d1-167b4f97e121.jpg"`
++	Wants         []string              `json:"wants"       example:"consoles,phones"`
++	SearchFilters *SearchFiltersRequest `json:"search_filters"`
++}
++
++type SearchFiltersRequest struct {
++	MaxChainLength             int32   `json:"max_chain_length"              minimum:"2" maximum:"5" example:"3"`
++	MinParticipantRating       float64 `json:"min_participant_rating"        minimum:"0" maximum:"5" example:"4"`
++	PreferReliableParticipants bool    `json:"prefer_reliable_participants" example:"true"`
+ }
+ 
+ // Пропущенный в JSON список приходит как nil, а переданный пустым — как пустой срез.
+ // На этой разнице держится запрет «удалить все фотографии»: `[]` доедет до сервиса
+ // и получит 400, а не будет принят за «поле не трогали».
+ type UpdateItemRequest struct {
+-	Category    *string  `json:"category"    example:"bikes"`
+-	Title       *string  `json:"title"       example:"Велосипед городской"`
+-	Description *string  `json:"description" example:"Добавил фото рамы"`
+-	PhotoURLs   []string `json:"photo_urls"  example:"/uploads/8db9f3e2-8a45-4a70-b3d1-167b4f97e121.jpg"`
+-	Wants       []string `json:"wants"       example:"consoles"`
++	Category      *string               `json:"category"    example:"bikes"`
++	Title         *string               `json:"title"       example:"Велосипед городской"`
++	Description   *string               `json:"description" example:"Добавил фото рамы"`
++	PhotoURLs     []string              `json:"photo_urls"  example:"/uploads/8db9f3e2-8a45-4a70-b3d1-167b4f97e121.jpg"`
++	Wants         []string              `json:"wants"       example:"consoles"`
++	SearchFilters *SearchFiltersRequest `json:"search_filters"`
+ }
+ 
+ type SetPickupPointRequest struct {
+@@ -40,20 +48,27 @@ type ItemPickupPoint struct {
+ }
+ 
+ type ItemResponse struct {
+-	ID          string   `json:"id"`
+-	OwnerID     string   `json:"owner_id"`
+-	Category    string   `json:"category"`
+-	Title       string   `json:"title"`
+-	Description string   `json:"description"`
+-	PhotoURLs   []string `json:"photo_urls"`
+-	Wants       []string `json:"wants"`
+-	Status      string   `json:"status"`
++	ID            string                `json:"id"`
++	OwnerID       string                `json:"owner_id"`
++	Category      string                `json:"category"`
++	Title         string                `json:"title"`
++	Description   string                `json:"description"`
++	PhotoURLs     []string              `json:"photo_urls"`
++	Wants         []string              `json:"wants"`
++	SearchFilters SearchFiltersResponse `json:"search_filters"`
++	Status        string                `json:"status"`
+ 	// null — вещь дома у владельца.
+ 	PickupPoint *ItemPickupPoint `json:"pickup_point" extensions:"x-nullable"`
+ 	CreatedAt   time.Time        `json:"created_at"`
+ 	UpdatedAt   time.Time        `json:"updated_at"`
+ }
+ 
++type SearchFiltersResponse struct {
++	MaxChainLength             int32   `json:"max_chain_length"`
++	MinParticipantRating       float64 `json:"min_participant_rating"`
++	PreferReliableParticipants bool    `json:"prefer_reliable_participants"`
++}
++
+ type CategoryResponse struct {
+ 	Slug string `json:"slug" example:"bikes"`
+ 	Name string `json:"name" example:"Велосипеды и транспорт"`
+@@ -74,6 +89,11 @@ func FromModel(item itemmodel.Item) ItemResponse {
+ 		Description: item.Description,
+ 		PhotoURLs:   item.PhotoURLs,
+ 		Wants:       item.Wants,
++		SearchFilters: SearchFiltersResponse{
++			MaxChainLength:             item.SearchFilters.MaxChainLength,
++			MinParticipantRating:       item.SearchFilters.MinParticipantRating,
++			PreferReliableParticipants: item.SearchFilters.PreferReliableParticipants,
++		},
+ 		Status:      item.Status,
+ 		PickupPoint: pickupPointFromModel(item.PickupPoint),
+ 		CreatedAt:   item.CreatedAt,
+diff --git a/internal/item/handler/handler.go b/internal/item/handler/handler.go
+index cf0c73c..386a6f2 100644
+--- a/internal/item/handler/handler.go
++++ b/internal/item/handler/handler.go
+@@ -79,12 +79,13 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 
+ 	item, err := h.service.Create(r.Context(), itemservice.CreateInput{
+-		OwnerID:     ownerID,
+-		Category:    request.Category,
+-		Title:       request.Title,
+-		Description: request.Description,
+-		PhotoURLs:   request.PhotoURLs,
+-		Wants:       request.Wants,
++		OwnerID:       ownerID,
++		Category:      request.Category,
++		Title:         request.Title,
++		Description:   request.Description,
++		PhotoURLs:     request.PhotoURLs,
++		Wants:         request.Wants,
++		SearchFilters: searchFiltersFromRequest(request.SearchFilters),
+ 	})
+ 	if err != nil {
+ 		handleServiceError(w, err)
+@@ -182,11 +183,12 @@ func (h *Handler) update(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 
+ 	item, err := h.service.Update(r.Context(), id, userID, itemservice.UpdateInput{
+-		Category:    request.Category,
+-		Title:       request.Title,
+-		Description: request.Description,
+-		PhotoURLs:   request.PhotoURLs,
+-		Wants:       request.Wants,
++		Category:      request.Category,
++		Title:         request.Title,
++		Description:   request.Description,
++		PhotoURLs:     request.PhotoURLs,
++		Wants:         request.Wants,
++		SearchFilters: searchFiltersFromRequest(request.SearchFilters),
+ 	})
+ 	if err != nil {
+ 		handleServiceError(w, err)
+@@ -196,6 +198,18 @@ func (h *Handler) update(w http.ResponseWriter, r *http.Request) {
+ 	writeJSON(w, http.StatusOK, itemdto.FromModel(item))
+ }
+ 
++func searchFiltersFromRequest(request *itemdto.SearchFiltersRequest) *itemmodel.SearchFilters {
++	if request == nil {
++		return nil
++	}
++
++	return &itemmodel.SearchFilters{
++		MaxChainLength:             request.MaxChainLength,
++		MinParticipantRating:       request.MinParticipantRating,
++		PreferReliableParticipants: request.PreferReliableParticipants,
++	}
++}
++
+ // @Summary     Удалить своё объявление
+ // @Description Требует cookie `access_token`, удалять можно только свои объявления. Вещь, уже занятую
+ // @Description в незавершённом обмене, удалить нельзя: иначе участник остался бы без обещанного предмета.
+diff --git a/internal/item/model/item.go b/internal/item/model/item.go
+index 06d59c8..0f17ebf 100644
+--- a/internal/item/model/item.go
++++ b/internal/item/model/item.go
+@@ -7,20 +7,27 @@ import (
+ )
+ 
+ type Item struct {
+-	ID          uuid.UUID
+-	OwnerID     uuid.UUID
+-	Category    string
+-	Title       string
+-	Description string
+-	PhotoURLs   []string
+-	Wants       []string
+-	Status      string
++	ID            uuid.UUID
++	OwnerID       uuid.UUID
++	Category      string
++	Title         string
++	Description   string
++	PhotoURLs     []string
++	Wants         []string
++	SearchFilters SearchFilters
++	Status        string
+ 	// nil — вещь дома у владельца.
+ 	PickupPoint *PickupPoint
+ 	CreatedAt   time.Time
+ 	UpdatedAt   time.Time
+ }
+ 
++type SearchFilters struct {
++	MaxChainLength             int32
++	MinParticipantRating       float64
++	PreferReliableParticipants bool
++}
++
+ // PickupPoint — пункт, в котором лежит вещь. Отдельный тип, а не pickuppoint/model:
+ // в карточке вещи нужны три поля, а даты жизни самого пункта к ней отношения не имеют.
+ type PickupPoint struct {
+@@ -30,22 +37,24 @@ type PickupPoint struct {
+ }
+ 
+ type NewItem struct {
+-	OwnerID     uuid.UUID
+-	Category    string
+-	Title       string
+-	Description string
+-	PhotoURLs   []string
+-	Wants       []string
++	OwnerID       uuid.UUID
++	Category      string
++	Title         string
++	Description   string
++	PhotoURLs     []string
++	Wants         []string
++	SearchFilters SearchFilters
+ }
+ 
+ // Указатель или nil-срез означают «поле не меняем»: для списков это одно и то же,
+ // потому что пустой список запрещён и в API, и CHECK-ом в БД.
+ type Changes struct {
+-	Category    *string
+-	Title       *string
+-	Description *string
+-	PhotoURLs   []string
+-	Wants       []string
++	Category      *string
++	Title         *string
++	Description   *string
++	PhotoURLs     []string
++	Wants         []string
++	SearchFilters *SearchFilters
+ }
+ 
+ type Category struct {
+diff --git a/internal/item/repository/repository.go b/internal/item/repository/repository.go
+index dacc784..f09092d 100644
+--- a/internal/item/repository/repository.go
++++ b/internal/item/repository/repository.go
+@@ -49,11 +49,14 @@ func (r *Repository) Create(ctx context.Context, item itemmodel.NewItem) (itemmo
+ 	queries := r.queries.WithTx(transaction)
+ 
+ 	id, err := queries.InsertItem(ctx, db.InsertItemParams{
+-		OwnerID:     pgUUID(item.OwnerID),
+-		Category:    item.Category,
+-		Title:       item.Title,
+-		Description: item.Description,
+-		PhotoUrls:   item.PhotoURLs,
++		OwnerID:                    pgUUID(item.OwnerID),
++		Category:                   item.Category,
++		Title:                      item.Title,
++		Description:                item.Description,
++		PhotoUrls:                  item.PhotoURLs,
++		MaxChainLength:             item.SearchFilters.MaxChainLength,
++		MinParticipantRating:       item.SearchFilters.MinParticipantRating,
++		PreferReliableParticipants: item.SearchFilters.PreferReliableParticipants,
+ 	})
+ 	if err != nil {
+ 		return itemmodel.Item{}, fmt.Errorf("insert item: %w", translateError(err))
+@@ -110,11 +113,14 @@ func (r *Repository) Update(ctx context.Context, id uuid.UUID, changes itemmodel
+ 	queries := r.queries.WithTx(transaction)
+ 
+ 	if err := queries.UpdateItem(ctx, db.UpdateItemParams{
+-		Title:       optionalText(changes.Title),
+-		Description: optionalText(changes.Description),
+-		Category:    optionalText(changes.Category),
+-		PhotoUrls:   changes.PhotoURLs,
+-		ID:          pgUUID(id),
++		Title:                      optionalText(changes.Title),
++		Description:                optionalText(changes.Description),
++		Category:                   optionalText(changes.Category),
++		PhotoUrls:                  changes.PhotoURLs,
++		ID:                         pgUUID(id),
++		MaxChainLength:             optionalInt4(searchFilterMaxLength(changes.SearchFilters)),
++		MinParticipantRating:       optionalFloat8(searchFilterMinRating(changes.SearchFilters)),
++		PreferReliableParticipants: optionalBool(searchFilterReliability(changes.SearchFilters)),
+ 	}); err != nil {
+ 		return itemmodel.Item{}, fmt.Errorf("update item: %w", translateError(err))
+ 	}
+@@ -206,6 +212,48 @@ func optionalText(value *string) pgtype.Text {
+ 	return pgtype.Text{String: *value, Valid: true}
+ }
+ 
++func optionalInt4(value *int32) pgtype.Int4 {
++	if value == nil {
++		return pgtype.Int4{}
++	}
++	return pgtype.Int4{Int32: *value, Valid: true}
++}
++
++func optionalFloat8(value *float64) pgtype.Float8 {
++	if value == nil {
++		return pgtype.Float8{}
++	}
++	return pgtype.Float8{Float64: *value, Valid: true}
++}
++
++func optionalBool(value *bool) pgtype.Bool {
++	if value == nil {
++		return pgtype.Bool{}
++	}
++	return pgtype.Bool{Bool: *value, Valid: true}
++}
++
++func searchFilterMaxLength(filters *itemmodel.SearchFilters) *int32 {
++	if filters == nil {
++		return nil
++	}
++	return &filters.MaxChainLength
++}
++
++func searchFilterMinRating(filters *itemmodel.SearchFilters) *float64 {
++	if filters == nil {
++		return nil
++	}
++	return &filters.MinParticipantRating
++}
++
++func searchFilterReliability(filters *itemmodel.SearchFilters) *bool {
++	if filters == nil {
++		return nil
++	}
++	return &filters.PreferReliableParticipants
++}
++
+ func pgUUID(id uuid.UUID) pgtype.UUID {
+ 	return pgtype.UUID{Bytes: [16]byte(id), Valid: true}
+ }
+@@ -219,6 +267,11 @@ func toModel(item db.GetItemByIDRow) itemmodel.Item {
+ 		Description: item.Description,
+ 		PhotoURLs:   item.PhotoUrls,
+ 		Wants:       item.Wants,
++		SearchFilters: itemmodel.SearchFilters{
++			MaxChainLength:             item.MaxChainLength,
++			MinParticipantRating:       item.MinParticipantRating,
++			PreferReliableParticipants: item.PreferReliableParticipants,
++		},
+ 		Status:      string(item.Status),
+ 		PickupPoint: toPickupPoint(item),
+ 		CreatedAt:   item.CreatedAt.Time,
+diff --git a/internal/item/service/service.go b/internal/item/service/service.go
+index a807dcc..24663e4 100644
+--- a/internal/item/service/service.go
++++ b/internal/item/service/service.go
+@@ -23,6 +23,9 @@ const (
+ 	maxTitleLength = 120
+ 	maxPhotos      = 10
+ 	maxWants       = 10
++	minChainLength = 2
++	maxChainLength = 5
++	maxRating      = 5.0
+ )
+ 
+ var (
+@@ -71,22 +74,24 @@ type Service struct {
+ }
+ 
+ type CreateInput struct {
+-	OwnerID     uuid.UUID
+-	Category    string
+-	Title       string
+-	Description string
+-	PhotoURLs   []string
+-	Wants       []string
++	OwnerID       uuid.UUID
++	Category      string
++	Title         string
++	Description   string
++	PhotoURLs     []string
++	Wants         []string
++	SearchFilters *itemmodel.SearchFilters
+ }
+ 
+ // Списки различают nil («поле не передали») и пустой срез («передали пустым»):
+ // второе — ошибка, иначе объявление осталось бы без фото или без желаний.
+ type UpdateInput struct {
+-	Category    *string
+-	Title       *string
+-	Description *string
+-	PhotoURLs   []string
+-	Wants       []string
++	Category      *string
++	Title         *string
++	Description   *string
++	PhotoURLs     []string
++	Wants         []string
++	SearchFilters *itemmodel.SearchFilters
+ }
+ 
+ type ValidationError struct {
+@@ -142,14 +147,19 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (itemmodel.Item
+ 	if err != nil {
+ 		return itemmodel.Item{}, err
+ 	}
++	filters, err := cleanSearchFilters(input.SearchFilters)
++	if err != nil {
++		return itemmodel.Item{}, err
++	}
+ 
+ 	created, err := s.repository.Create(ctx, itemmodel.NewItem{
+-		OwnerID:     input.OwnerID,
+-		Category:    category,
+-		Title:       title,
+-		Description: strings.TrimSpace(input.Description),
+-		PhotoURLs:   photoURLs,
+-		Wants:       wants,
++		OwnerID:       input.OwnerID,
++		Category:      category,
++		Title:         title,
++		Description:   strings.TrimSpace(input.Description),
++		PhotoURLs:     photoURLs,
++		Wants:         wants,
++		SearchFilters: filters,
+ 	})
+ 	if err != nil {
+ 		return itemmodel.Item{}, err
+@@ -174,7 +184,7 @@ func (s *Service) Update(
+ 	input UpdateInput,
+ ) (itemmodel.Item, error) {
+ 	if input.Category == nil && input.Title == nil && input.Description == nil &&
+-		input.PhotoURLs == nil && input.Wants == nil {
++		input.PhotoURLs == nil && input.Wants == nil && input.SearchFilters == nil {
+ 		return itemmodel.Item{}, validationError("at least one field must be provided")
+ 	}
+ 
+@@ -221,11 +231,19 @@ func (s *Service) Update(
+ 		}
+ 		changes.Wants = wants
+ 	}
++	if input.SearchFilters != nil {
++		filters, err := cleanSearchFilters(input.SearchFilters)
++		if err != nil {
++			return itemmodel.Item{}, err
++		}
++		changes.SearchFilters = &filters
++	}
+ 
+ 	// Именно изменение значения, а не наличие поля в теле: клиент присылает объявление
+ 	// целиком, и правка одного заголовка иначе выглядела бы как смена условий обмена.
+ 	compatibilityChanged := (changes.Category != nil && *changes.Category != current.Category) ||
+-		(changes.Wants != nil && !sameWants(changes.Wants, current.Wants))
++		(changes.Wants != nil && !sameWants(changes.Wants, current.Wants)) ||
++		(changes.SearchFilters != nil && *changes.SearchFilters != current.SearchFilters)
+ 	if compatibilityChanged {
+ 		hasOpenExchange, err := s.repository.HasOpenExchange(ctx, id)
+ 		if err != nil {
+@@ -349,10 +367,17 @@ func sameWants(a []string, b []string) bool {
+ }
+ 
+ func (s *Service) findExchange(ctx context.Context, item itemmodel.Item) {
+-	s.scheduleSearch(ctx, exchangemodel.Node{
+-		ItemID:  item.ID,
+-		OwnerID: item.OwnerID,
+-	})
++	s.scheduleSearch(ctx, searchNode(item))
++}
++
++func searchNode(item itemmodel.Item) exchangemodel.Node {
++	return exchangemodel.Node{
++		ItemID:                     item.ID,
++		OwnerID:                    item.OwnerID,
++		MaxChainLength:             item.SearchFilters.MaxChainLength,
++		MinParticipantRating:       item.SearchFilters.MinParticipantRating,
++		PreferReliableParticipants: item.SearchFilters.PreferReliableParticipants,
++	}
+ }
+ 
+ func (s *Service) scheduleSearch(ctx context.Context, node exchangemodel.Node) {
+@@ -436,6 +461,23 @@ func cleanWants(wants []string) ([]string, error) {
+ 	return cleaned, nil
+ }
+ 
++func cleanSearchFilters(filters *itemmodel.SearchFilters) (itemmodel.SearchFilters, error) {
++	if filters == nil {
++		return itemmodel.SearchFilters{
++			MaxChainLength:             maxChainLength,
++			PreferReliableParticipants: true,
++		}, nil
++	}
++	if filters.MaxChainLength < minChainLength || filters.MaxChainLength > maxChainLength {
++		return itemmodel.SearchFilters{}, validationError("max chain length must be between 2 and 5")
++	}
++	if filters.MinParticipantRating < 0 || filters.MinParticipantRating > maxRating {
++		return itemmodel.SearchFilters{}, validationError("minimum participant rating must be between 0 and 5")
++	}
++
++	return *filters, nil
++}
++
+ func validationError(message string) error {
+ 	return &ValidationError{message: message}
+ }
+diff --git a/internal/item/service/service_test.go b/internal/item/service/service_test.go
+index 172a1f3..cc530ef 100644
+--- a/internal/item/service/service_test.go
++++ b/internal/item/service/service_test.go
+@@ -203,6 +203,27 @@ func TestCreateValidation(t *testing.T) {
+ 	}
+ }
+ 
++func TestSearchFilterValidation(t *testing.T) {
++	t.Parallel()
++	for _, filters := range []*itemmodel.SearchFilters{
++		{MaxChainLength: 1},
++		{MaxChainLength: 6},
++		{MaxChainLength: 5, MinParticipantRating: -0.1},
++		{MaxChainLength: 5, MinParticipantRating: 5.1},
++	} {
++		if _, err := cleanSearchFilters(filters); !errors.Is(err, ErrValidation) {
++			t.Fatalf("cleanSearchFilters(%+v) error = %v, want validation", filters, err)
++		}
++	}
++	defaults, err := cleanSearchFilters(nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if defaults.MaxChainLength != 5 || !defaults.PreferReliableParticipants {
++		t.Fatalf("defaults = %+v", defaults)
++	}
++}
++
+ func TestCreateAcceptsTenPhotosAndWants(t *testing.T) {
+ 	t.Parallel()
+ 
+diff --git a/migrations/00025_item_search_filters.sql b/migrations/00025_item_search_filters.sql
+new file mode 100644
+index 0000000..4bc6a64
+--- /dev/null
++++ b/migrations/00025_item_search_filters.sql
+@@ -0,0 +1,16 @@
++-- +goose Up
++
++ALTER TABLE items
++    ADD COLUMN max_chain_length integer NOT NULL DEFAULT 5
++        CHECK (max_chain_length BETWEEN 2 AND 5),
++    ADD COLUMN min_participant_rating double precision NOT NULL DEFAULT 0
++        CHECK (min_participant_rating BETWEEN 0 AND 5),
++    -- true сохраняет существующее ранжирование для старых объявлений.
++    ADD COLUMN prefer_reliable_participants boolean NOT NULL DEFAULT true;
++
++-- +goose Down
++
++ALTER TABLE items
++    DROP COLUMN prefer_reliable_participants,
++    DROP COLUMN min_participant_rating,
++    DROP COLUMN max_chain_length;
+diff --git a/queries/exchange_search.sql b/queries/exchange_search.sql
+index ec9d1e5..9c8bce0 100644
+--- a/queries/exchange_search.sql
++++ b/queries/exchange_search.sql
+@@ -5,7 +5,10 @@
+ -- name: FindExchangeNeighbors :many
+ SELECT
+     candidate.id,
+-    candidate.owner_id
++    candidate.owner_id,
++    candidate.max_chain_length,
++    candidate.min_participant_rating,
++    candidate.prefer_reliable_participants
+ FROM items AS current_item
+ JOIN item_wants AS wanted
+     ON wanted.item_id = current_item.id
+@@ -50,3 +53,15 @@ SELECT
+     COALESCE(rating::double precision, 3.0)::double precision AS rating
+ FROM users
+ WHERE id = ANY(sqlc.arg(user_ids)::uuid[]);
++
++-- Настройки читаются пачкой для всех вещей найденных циклов. Проверка выполняется
++-- после DFS: так учитываются требования каждого участника, а не только объявления,
++-- с которого конкретный worker начал обход.
++-- name: ListExchangeSearchItemFilters :many
++SELECT
++    id,
++    max_chain_length,
++    min_participant_rating,
++    prefer_reliable_participants
++FROM items
++WHERE id = ANY(sqlc.arg(item_ids)::uuid[]);
+diff --git a/queries/items.sql b/queries/items.sql
+index 34b3571..f57e192 100644
+--- a/queries/items.sql
++++ b/queries/items.sql
+@@ -3,13 +3,25 @@
+ -- ловит NOT NULL на колонке. Так «такой категории нет» — ошибка БД, а не тихая подстановка.
+ 
+ -- name: InsertItem :one
+-INSERT INTO items (owner_id, category_id, title, description, photo_urls)
++INSERT INTO items (
++    owner_id,
++    category_id,
++    title,
++    description,
++    photo_urls,
++    max_chain_length,
++    min_participant_rating,
++    prefer_reliable_participants
++)
+ VALUES (
+     sqlc.arg(owner_id),
+     (SELECT id FROM categories WHERE slug = sqlc.arg(category)),
+     sqlc.arg(title),
+     sqlc.arg(description),
+-    sqlc.arg(photo_urls)
++    sqlc.arg(photo_urls),
++    sqlc.arg(max_chain_length),
++    sqlc.arg(min_participant_rating),
++    sqlc.arg(prefer_reliable_participants)
+ )
+ RETURNING id;
+ 
+@@ -83,6 +95,12 @@ UPDATE items SET
+     title       = COALESCE(sqlc.narg(title), title),
+     description = COALESCE(sqlc.narg(description), description),
+     photo_urls  = COALESCE(sqlc.narg(photo_urls)::text[], photo_urls),
++    max_chain_length = COALESCE(sqlc.narg(max_chain_length), max_chain_length),
++    min_participant_rating = COALESCE(sqlc.narg(min_participant_rating), min_participant_rating),
++    prefer_reliable_participants = COALESCE(
++        sqlc.narg(prefer_reliable_participants),
++        prefer_reliable_participants
++    ),
+     category_id = CASE
+         WHEN sqlc.narg(category)::text IS NULL THEN items.category_id
+         ELSE (SELECT c.id FROM categories c WHERE c.slug = sqlc.narg(category))

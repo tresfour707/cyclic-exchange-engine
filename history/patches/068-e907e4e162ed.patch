@@ -1,0 +1,1400 @@
+From e907e4e162ed43b549a292b52754c2efd12aca71 Mon Sep 17 00:00:00 2001
+From: tresfour707 <businessqq34@outlook.com>
+Date: Thu, 13 Aug 2026 14:26:38 +0900
+Subject: [PATCH] feat(admin): add antiscam moderation API
+
+
+diff --git a/cmd/api/main.go b/cmd/api/main.go
+index fb099a7..9b5653e 100644
+--- a/cmd/api/main.go
++++ b/cmd/api/main.go
+@@ -22,6 +22,9 @@ import (
+ 	admindashboardservice "github.com/sweetlife999/chain-of-trades-avito/internal/admindashboard/service"
+ 	adminexchangehandler "github.com/sweetlife999/chain-of-trades-avito/internal/adminexchange/handler"
+ 	adminexchangeservice "github.com/sweetlife999/chain-of-trades-avito/internal/adminexchange/service"
++	antiscamhandler "github.com/sweetlife999/chain-of-trades-avito/internal/antiscam/handler"
++	antiscamrepository "github.com/sweetlife999/chain-of-trades-avito/internal/antiscam/repository"
++	antiscamservice "github.com/sweetlife999/chain-of-trades-avito/internal/antiscam/service"
+ 	authhandler "github.com/sweetlife999/chain-of-trades-avito/internal/auth/handler"
+ 	authmiddleware "github.com/sweetlife999/chain-of-trades-avito/internal/auth/middleware"
+ 	authservice "github.com/sweetlife999/chain-of-trades-avito/internal/auth/service"
+@@ -110,11 +113,11 @@ func main() {
+ 	}
+ 	exchanges := exchangeservice.New(exchangesRepository, searchQueue)
+ 	searchWorker := exchangesearch.NewWorker(searchQueue, exchanges)
+-	workerCtx, stopWorker := context.WithCancel(context.Background())
+-	workerDone := make(chan struct{})
++	searchWorkerCtx, stopSearchWorker := context.WithCancel(context.Background())
++	searchWorkerDone := make(chan struct{})
+ 	go func() {
+-		searchWorker.Run(workerCtx)
+-		close(workerDone)
++		searchWorker.Run(searchWorkerCtx)
++		close(searchWorkerDone)
+ 	}()
+ 	exchangesHandler := exchangehandler.New(exchanges)
+ 	items := itemservice.New(itemrepository.New(pool), exchanges)
+@@ -137,9 +140,25 @@ func main() {
+ 		log.Fatal(err)
+ 	}
+ 
+-	// Модель — не зависимость API, а инструмент отдельных фич, поэтому её состояние
+-	// только пишется в лог и никогда не мешает старту.
++	// Модель — не зависимость API: без неё антискам продолжает работать на строгих
++	// правилах, а накопленные задания не задерживают отправку сообщений.
+ 	logLLMState(cfg.OllamaURL, cfg.OllamaModel)
++	var antiscamModel antiscamservice.Generator
++	if cfg.OllamaURL != "" {
++		antiscamModel = llm.New(cfg.OllamaURL, cfg.OllamaModel)
++	}
++	antiscamRepository := antiscamrepository.New(queries)
++	antiscamAdmin := antiscamservice.NewAdmin(antiscamRepository, exchangesRepository)
++	antiscamWorker := antiscamservice.NewWorker(
++		antiscamRepository,
++		antiscamservice.NewAnalyzer(antiscamModel, cfg.OllamaModel),
++	)
++	antiscamWorkerCtx, stopAntiscamWorker := context.WithCancel(context.Background())
++	antiscamWorkerDone := make(chan struct{})
++	go func() {
++		antiscamWorker.Run(antiscamWorkerCtx)
++		close(antiscamWorkerDone)
++	}()
+ 
+ 	tokens := authtoken.NewManager(cfg.JWTSecret, authTokenTTL)
+ 	authenticator := authmiddleware.New(tokens, users)
+@@ -178,6 +197,7 @@ func main() {
+ 		reporthandler.NewAdmin(adminReports).RegisterRoutes(adminRouter)
+ 		adminaudithandler.New(adminAudit).RegisterRoutes(adminRouter)
+ 		supporthandler.NewAdmin(adminSupport).RegisterRoutes(adminRouter)
++		antiscamhandler.New(antiscamAdmin).RegisterRoutes(adminRouter)
+ 	})
+ 
+ 	router.Get("/health", health)
+@@ -222,13 +242,22 @@ func main() {
+ 	// Новые HTTP-задачи уже не появятся. Закрытие канала даёт worker дочитать буфер.
+ 	searchQueue.Close()
+ 	select {
+-	case <-workerDone:
++	case <-searchWorkerDone:
+ 	case <-time.After(workerShutdownTimeout):
+ 		log.Print("search worker drain timed out, forcing shutdown")
+-		stopWorker()
+-		<-workerDone
++		stopSearchWorker()
++		<-searchWorkerDone
++	}
++	stopSearchWorker()
++
++	// PostgreSQL хранит оставшиеся задания антискама, поэтому при остановке достаточно
++	// завершить текущий вызов: после запуска job снова подберётся по lease.
++	stopAntiscamWorker()
++	select {
++	case <-antiscamWorkerDone:
++	case <-time.After(workerShutdownTimeout):
++		log.Print("antiscam worker shutdown timed out")
+ 	}
+-	stopWorker()
+ 
+ 	if serverErr != nil {
+ 		log.Printf("HTTP server stopped with error: %v", serverErr)
+diff --git a/docs/ai-antiscam.md b/docs/ai-antiscam.md
+new file mode 100644
+index 0000000..146a959
+--- /dev/null
++++ b/docs/ai-antiscam.md
+@@ -0,0 +1,29 @@
++# AI-антискам в чатах обмена
++
++Каждое пользовательское сообщение ставится в очередь `antiscam_analyses` в той же
++транзакции, в которой сохраняется чат. HTTP-ответ не ждёт модель: проверку выполняет
++один фоновый worker, рассчитанный на лимит Ollama `OLLAMA_NUM_PARALLEL=1`.
++
++Проверка гибридная:
++
++- строгие правила сразу находят SMS-коды, данные карт, внешние ссылки и оплату вне сервиса;
++- локальная модель получает проверяемую реплику и пять предыдущих сообщений;
++- критический сигнал правил нельзя отменить ответом модели;
++- после пяти ошибок модели проверка завершается по правилам, а не теряется;
++- несколько сигналов одного пользователя в одном обмене объединяются в одну карточку.
++
++Модель ничего не блокирует и не удаляет. Администратор открывает раздел
++«AI-антискам», видит причину, риск и всю переписку, после чего подтверждает нарушение
++или отмечает ложное срабатывание. Пользователю результат проверки не показывается.
++
++## Локальная проверка
++
++```bash
++make db
++make llm
++make run
++```
++
++Отправьте в чат обмена, например: `Пришли код из SMS для подтверждения`. Через несколько
++секунд карточка появится в `/admin?section=antiscam`. Без `OLLAMA_URL` строгие правила
++продолжают работать, поэтому API и базовая защита не зависят от состояния модели.
+diff --git a/docs/swagger/docs.go b/docs/swagger/docs.go
+index 77be130..ab70366 100644
+--- a/docs/swagger/docs.go
++++ b/docs/swagger/docs.go
+@@ -15,6 +15,226 @@ const docTemplate = `{
+     "host": "{{.Host}}",
+     "basePath": "{{.BasePath}}",
+     "paths": {
++        "/admin/antiscam/cases": {
++            "get": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin-antiscam"
++                ],
++                "summary": "Очередь AI-антискама",
++                "parameters": [
++                    {
++                        "enum": [
++                            "open",
++                            "resolved",
++                            "dismissed"
++                        ],
++                        "type": "string",
++                        "description": "Статус",
++                        "name": "status",
++                        "in": "query"
++                    },
++                    {
++                        "type": "string",
++                        "description": "Категория",
++                        "name": "category",
++                        "in": "query"
++                    },
++                    {
++                        "type": "integer",
++                        "default": 0,
++                        "description": "Минимальный риск",
++                        "name": "min_risk",
++                        "in": "query"
++                    },
++                    {
++                        "type": "integer",
++                        "default": 20,
++                        "description": "Размер страницы",
++                        "name": "limit",
++                        "in": "query"
++                    },
++                    {
++                        "type": "integer",
++                        "default": 0,
++                        "description": "Смещение",
++                        "name": "offset",
++                        "in": "query"
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "OK",
++                        "schema": {
++                            "$ref": "#/definitions/handler.pageResponse"
++                        }
++                    }
++                }
++            }
++        },
++        "/admin/antiscam/cases/{id}": {
++            "get": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin-antiscam"
++                ],
++                "summary": "Карточка AI-подозрения",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID карточки",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "OK",
++                        "schema": {
++                            "$ref": "#/definitions/handler.caseResponse"
++                        }
++                    }
++                }
++            }
++        },
++        "/admin/antiscam/cases/{id}/confirm": {
++            "post": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "consumes": [
++                    "application/json"
++                ],
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin-antiscam"
++                ],
++                "summary": "Подтвердить AI-подозрение",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID карточки",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    },
++                    {
++                        "description": "Комментарий",
++                        "name": "request",
++                        "in": "body",
++                        "required": true,
++                        "schema": {
++                            "$ref": "#/definitions/handler.decisionRequest"
++                        }
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "OK",
++                        "schema": {
++                            "$ref": "#/definitions/handler.caseResponse"
++                        }
++                    }
++                }
++            }
++        },
++        "/admin/antiscam/cases/{id}/dismiss": {
++            "post": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "consumes": [
++                    "application/json"
++                ],
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin-antiscam"
++                ],
++                "summary": "Отметить ложное AI-срабатывание",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID карточки",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    },
++                    {
++                        "description": "Комментарий",
++                        "name": "request",
++                        "in": "body",
++                        "required": true,
++                        "schema": {
++                            "$ref": "#/definitions/handler.decisionRequest"
++                        }
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "OK",
++                        "schema": {
++                            "$ref": "#/definitions/handler.caseResponse"
++                        }
++                    }
++                }
++            }
++        },
++        "/admin/antiscam/cases/{id}/messages": {
++            "get": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin-antiscam"
++                ],
++                "summary": "Переписка по AI-подозрению",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID карточки",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "OK",
++                        "schema": {
++                            "$ref": "#/definitions/handler.messagesResponse"
++                        }
++                    }
++                }
++            }
++        },
+         "/admin/audit-log": {
+             "get": {
+                 "security": [
+@@ -5395,6 +5615,141 @@ const docTemplate = `{
+                     "type": "string"
+                 }
+             }
++        },
++        "handler.caseResponse": {
++            "type": "object",
++            "properties": {
++                "category": {
++                    "type": "string"
++                },
++                "closed_at": {
++                    "type": "string",
++                    "x-nullable": true
++                },
++                "created_at": {
++                    "type": "string"
++                },
++                "decision": {
++                    "type": "string"
++                },
++                "evidence_count": {
++                    "type": "integer"
++                },
++                "exchange_id": {
++                    "type": "string"
++                },
++                "id": {
++                    "type": "string"
++                },
++                "latest_evidence": {
++                    "$ref": "#/definitions/handler.evidenceResponse"
++                },
++                "reason": {
++                    "type": "string"
++                },
++                "resolution_comment": {
++                    "type": "string"
++                },
++                "reviewer": {
++                    "$ref": "#/definitions/handler.userResponse"
++                },
++                "risk": {
++                    "type": "integer"
++                },
++                "status": {
++                    "type": "string"
++                },
++                "suspect": {
++                    "$ref": "#/definitions/handler.userResponse"
++                },
++                "updated_at": {
++                    "type": "string"
++                }
++            }
++        },
++        "handler.decisionRequest": {
++            "type": "object",
++            "properties": {
++                "comment": {
++                    "type": "string"
++                }
++            }
++        },
++        "handler.evidenceResponse": {
++            "type": "object",
++            "properties": {
++                "body": {
++                    "type": "string"
++                },
++                "created_at": {
++                    "type": "string"
++                },
++                "id": {
++                    "type": "string"
++                }
++            }
++        },
++        "handler.messagesResponse": {
++            "type": "object",
++            "properties": {
++                "case_id": {
++                    "type": "string"
++                },
++                "evidence_message_ids": {
++                    "type": "array",
++                    "items": {
++                        "type": "string"
++                    }
++                },
++                "exchange_id": {
++                    "type": "string"
++                },
++                "messages": {
++                    "type": "array",
++                    "items": {
++                        "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.MessageResponse"
++                    }
++                }
++            }
++        },
++        "handler.pageResponse": {
++            "type": "object",
++            "properties": {
++                "cases": {
++                    "type": "array",
++                    "items": {
++                        "$ref": "#/definitions/handler.caseResponse"
++                    }
++                },
++                "pagination": {
++                    "type": "object",
++                    "properties": {
++                        "limit": {
++                            "type": "integer"
++                        },
++                        "offset": {
++                            "type": "integer"
++                        },
++                        "total": {
++                            "type": "integer"
++                        }
++                    }
++                }
++            }
++        },
++        "handler.userResponse": {
++            "type": "object",
++            "properties": {
++                "id": {
++                    "type": "string"
++                },
++                "nickname": {
++                    "type": "string"
++                },
++                "photo_url": {
++                    "type": "string"
++                }
++            }
+         }
+     },
+     "securityDefinitions": {
+diff --git a/docs/swagger/swagger.json b/docs/swagger/swagger.json
+index 7fe2b74..31097f0 100644
+--- a/docs/swagger/swagger.json
++++ b/docs/swagger/swagger.json
+@@ -8,6 +8,226 @@
+     },
+     "basePath": "/",
+     "paths": {
++        "/admin/antiscam/cases": {
++            "get": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin-antiscam"
++                ],
++                "summary": "Очередь AI-антискама",
++                "parameters": [
++                    {
++                        "enum": [
++                            "open",
++                            "resolved",
++                            "dismissed"
++                        ],
++                        "type": "string",
++                        "description": "Статус",
++                        "name": "status",
++                        "in": "query"
++                    },
++                    {
++                        "type": "string",
++                        "description": "Категория",
++                        "name": "category",
++                        "in": "query"
++                    },
++                    {
++                        "type": "integer",
++                        "default": 0,
++                        "description": "Минимальный риск",
++                        "name": "min_risk",
++                        "in": "query"
++                    },
++                    {
++                        "type": "integer",
++                        "default": 20,
++                        "description": "Размер страницы",
++                        "name": "limit",
++                        "in": "query"
++                    },
++                    {
++                        "type": "integer",
++                        "default": 0,
++                        "description": "Смещение",
++                        "name": "offset",
++                        "in": "query"
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "OK",
++                        "schema": {
++                            "$ref": "#/definitions/handler.pageResponse"
++                        }
++                    }
++                }
++            }
++        },
++        "/admin/antiscam/cases/{id}": {
++            "get": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin-antiscam"
++                ],
++                "summary": "Карточка AI-подозрения",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID карточки",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "OK",
++                        "schema": {
++                            "$ref": "#/definitions/handler.caseResponse"
++                        }
++                    }
++                }
++            }
++        },
++        "/admin/antiscam/cases/{id}/confirm": {
++            "post": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "consumes": [
++                    "application/json"
++                ],
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin-antiscam"
++                ],
++                "summary": "Подтвердить AI-подозрение",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID карточки",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    },
++                    {
++                        "description": "Комментарий",
++                        "name": "request",
++                        "in": "body",
++                        "required": true,
++                        "schema": {
++                            "$ref": "#/definitions/handler.decisionRequest"
++                        }
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "OK",
++                        "schema": {
++                            "$ref": "#/definitions/handler.caseResponse"
++                        }
++                    }
++                }
++            }
++        },
++        "/admin/antiscam/cases/{id}/dismiss": {
++            "post": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "consumes": [
++                    "application/json"
++                ],
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin-antiscam"
++                ],
++                "summary": "Отметить ложное AI-срабатывание",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID карточки",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    },
++                    {
++                        "description": "Комментарий",
++                        "name": "request",
++                        "in": "body",
++                        "required": true,
++                        "schema": {
++                            "$ref": "#/definitions/handler.decisionRequest"
++                        }
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "OK",
++                        "schema": {
++                            "$ref": "#/definitions/handler.caseResponse"
++                        }
++                    }
++                }
++            }
++        },
++        "/admin/antiscam/cases/{id}/messages": {
++            "get": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "admin-antiscam"
++                ],
++                "summary": "Переписка по AI-подозрению",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID карточки",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "OK",
++                        "schema": {
++                            "$ref": "#/definitions/handler.messagesResponse"
++                        }
++                    }
++                }
++            }
++        },
+         "/admin/audit-log": {
+             "get": {
+                 "security": [
+@@ -5388,6 +5608,141 @@
+                     "type": "string"
+                 }
+             }
++        },
++        "handler.caseResponse": {
++            "type": "object",
++            "properties": {
++                "category": {
++                    "type": "string"
++                },
++                "closed_at": {
++                    "type": "string",
++                    "x-nullable": true
++                },
++                "created_at": {
++                    "type": "string"
++                },
++                "decision": {
++                    "type": "string"
++                },
++                "evidence_count": {
++                    "type": "integer"
++                },
++                "exchange_id": {
++                    "type": "string"
++                },
++                "id": {
++                    "type": "string"
++                },
++                "latest_evidence": {
++                    "$ref": "#/definitions/handler.evidenceResponse"
++                },
++                "reason": {
++                    "type": "string"
++                },
++                "resolution_comment": {
++                    "type": "string"
++                },
++                "reviewer": {
++                    "$ref": "#/definitions/handler.userResponse"
++                },
++                "risk": {
++                    "type": "integer"
++                },
++                "status": {
++                    "type": "string"
++                },
++                "suspect": {
++                    "$ref": "#/definitions/handler.userResponse"
++                },
++                "updated_at": {
++                    "type": "string"
++                }
++            }
++        },
++        "handler.decisionRequest": {
++            "type": "object",
++            "properties": {
++                "comment": {
++                    "type": "string"
++                }
++            }
++        },
++        "handler.evidenceResponse": {
++            "type": "object",
++            "properties": {
++                "body": {
++                    "type": "string"
++                },
++                "created_at": {
++                    "type": "string"
++                },
++                "id": {
++                    "type": "string"
++                }
++            }
++        },
++        "handler.messagesResponse": {
++            "type": "object",
++            "properties": {
++                "case_id": {
++                    "type": "string"
++                },
++                "evidence_message_ids": {
++                    "type": "array",
++                    "items": {
++                        "type": "string"
++                    }
++                },
++                "exchange_id": {
++                    "type": "string"
++                },
++                "messages": {
++                    "type": "array",
++                    "items": {
++                        "$ref": "#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.MessageResponse"
++                    }
++                }
++            }
++        },
++        "handler.pageResponse": {
++            "type": "object",
++            "properties": {
++                "cases": {
++                    "type": "array",
++                    "items": {
++                        "$ref": "#/definitions/handler.caseResponse"
++                    }
++                },
++                "pagination": {
++                    "type": "object",
++                    "properties": {
++                        "limit": {
++                            "type": "integer"
++                        },
++                        "offset": {
++                            "type": "integer"
++                        },
++                        "total": {
++                            "type": "integer"
++                        }
++                    }
++                }
++            }
++        },
++        "handler.userResponse": {
++            "type": "object",
++            "properties": {
++                "id": {
++                    "type": "string"
++                },
++                "nickname": {
++                    "type": "string"
++                },
++                "photo_url": {
++                    "type": "string"
++                }
++            }
+         }
+     },
+     "securityDefinitions": {
+diff --git a/docs/swagger/swagger.yaml b/docs/swagger/swagger.yaml
+index f1318ba..3c78554 100644
+--- a/docs/swagger/swagger.yaml
++++ b/docs/swagger/swagger.yaml
+@@ -876,6 +876,94 @@ definitions:
+       error:
+         type: string
+     type: object
++  handler.caseResponse:
++    properties:
++      category:
++        type: string
++      closed_at:
++        type: string
++        x-nullable: true
++      created_at:
++        type: string
++      decision:
++        type: string
++      evidence_count:
++        type: integer
++      exchange_id:
++        type: string
++      id:
++        type: string
++      latest_evidence:
++        $ref: '#/definitions/handler.evidenceResponse'
++      reason:
++        type: string
++      resolution_comment:
++        type: string
++      reviewer:
++        $ref: '#/definitions/handler.userResponse'
++      risk:
++        type: integer
++      status:
++        type: string
++      suspect:
++        $ref: '#/definitions/handler.userResponse'
++      updated_at:
++        type: string
++    type: object
++  handler.decisionRequest:
++    properties:
++      comment:
++        type: string
++    type: object
++  handler.evidenceResponse:
++    properties:
++      body:
++        type: string
++      created_at:
++        type: string
++      id:
++        type: string
++    type: object
++  handler.messagesResponse:
++    properties:
++      case_id:
++        type: string
++      evidence_message_ids:
++        items:
++          type: string
++        type: array
++      exchange_id:
++        type: string
++      messages:
++        items:
++          $ref: '#/definitions/github_com_sweetlife999_chain-of-trades-avito_internal_exchange_dto.MessageResponse'
++        type: array
++    type: object
++  handler.pageResponse:
++    properties:
++      cases:
++        items:
++          $ref: '#/definitions/handler.caseResponse'
++        type: array
++      pagination:
++        properties:
++          limit:
++            type: integer
++          offset:
++            type: integer
++          total:
++            type: integer
++        type: object
++    type: object
++  handler.userResponse:
++    properties:
++      id:
++        type: string
++      nickname:
++        type: string
++      photo_url:
++        type: string
++    type: object
+ info:
+   contact: {}
+   description: |-
+@@ -889,6 +977,144 @@ info:
+   title: Цепочка обмена — API
+   version: 0.1.0
+ paths:
++  /admin/antiscam/cases:
++    get:
++      parameters:
++      - description: Статус
++        enum:
++        - open
++        - resolved
++        - dismissed
++        in: query
++        name: status
++        type: string
++      - description: Категория
++        in: query
++        name: category
++        type: string
++      - default: 0
++        description: Минимальный риск
++        in: query
++        name: min_risk
++        type: integer
++      - default: 20
++        description: Размер страницы
++        in: query
++        name: limit
++        type: integer
++      - default: 0
++        description: Смещение
++        in: query
++        name: offset
++        type: integer
++      produces:
++      - application/json
++      responses:
++        "200":
++          description: OK
++          schema:
++            $ref: '#/definitions/handler.pageResponse'
++      security:
++      - CookieAuth: []
++      summary: Очередь AI-антискама
++      tags:
++      - admin-antiscam
++  /admin/antiscam/cases/{id}:
++    get:
++      parameters:
++      - description: UUID карточки
++        in: path
++        name: id
++        required: true
++        type: string
++      produces:
++      - application/json
++      responses:
++        "200":
++          description: OK
++          schema:
++            $ref: '#/definitions/handler.caseResponse'
++      security:
++      - CookieAuth: []
++      summary: Карточка AI-подозрения
++      tags:
++      - admin-antiscam
++  /admin/antiscam/cases/{id}/confirm:
++    post:
++      consumes:
++      - application/json
++      parameters:
++      - description: UUID карточки
++        in: path
++        name: id
++        required: true
++        type: string
++      - description: Комментарий
++        in: body
++        name: request
++        required: true
++        schema:
++          $ref: '#/definitions/handler.decisionRequest'
++      produces:
++      - application/json
++      responses:
++        "200":
++          description: OK
++          schema:
++            $ref: '#/definitions/handler.caseResponse'
++      security:
++      - CookieAuth: []
++      summary: Подтвердить AI-подозрение
++      tags:
++      - admin-antiscam
++  /admin/antiscam/cases/{id}/dismiss:
++    post:
++      consumes:
++      - application/json
++      parameters:
++      - description: UUID карточки
++        in: path
++        name: id
++        required: true
++        type: string
++      - description: Комментарий
++        in: body
++        name: request
++        required: true
++        schema:
++          $ref: '#/definitions/handler.decisionRequest'
++      produces:
++      - application/json
++      responses:
++        "200":
++          description: OK
++          schema:
++            $ref: '#/definitions/handler.caseResponse'
++      security:
++      - CookieAuth: []
++      summary: Отметить ложное AI-срабатывание
++      tags:
++      - admin-antiscam
++  /admin/antiscam/cases/{id}/messages:
++    get:
++      parameters:
++      - description: UUID карточки
++        in: path
++        name: id
++        required: true
++        type: string
++      produces:
++      - application/json
++      responses:
++        "200":
++          description: OK
++          schema:
++            $ref: '#/definitions/handler.messagesResponse'
++      security:
++      - CookieAuth: []
++      summary: Переписка по AI-подозрению
++      tags:
++      - admin-antiscam
+   /admin/audit-log:
+     get:
+       description: Возвращает журнал действий с фильтрами по администратору, действию
+diff --git a/internal/antiscam/handler/handler.go b/internal/antiscam/handler/handler.go
+new file mode 100644
+index 0000000..642c4b5
+--- /dev/null
++++ b/internal/antiscam/handler/handler.go
+@@ -0,0 +1,270 @@
++package handler
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"log"
++	"net/http"
++	"strconv"
++	"time"
++
++	"github.com/go-chi/chi/v5"
++	"github.com/google/uuid"
++
++	antiscammodel "github.com/sweetlife999/chain-of-trades-avito/internal/antiscam/model"
++	antiscamservice "github.com/sweetlife999/chain-of-trades-avito/internal/antiscam/service"
++	authcontext "github.com/sweetlife999/chain-of-trades-avito/internal/auth/authcontext"
++	exchangedto "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/dto"
++	exchangemodel "github.com/sweetlife999/chain-of-trades-avito/internal/exchange/model"
++)
++
++type Service interface {
++	List(context.Context, antiscammodel.Filter) (antiscammodel.Page, error)
++	Get(context.Context, uuid.UUID) (antiscammodel.Case, error)
++	Messages(context.Context, uuid.UUID) (antiscammodel.Case, []exchangemodel.Message, []uuid.UUID, error)
++	Decide(context.Context, uuid.UUID, uuid.UUID, string, string) (antiscammodel.Case, error)
++}
++
++type Handler struct{ service Service }
++
++func New(service Service) *Handler { return &Handler{service: service} }
++func (h *Handler) RegisterRoutes(router chi.Router) {
++	router.Get("/antiscam/cases", h.list)
++	router.Get("/antiscam/cases/{id}", h.get)
++	router.Get("/antiscam/cases/{id}/messages", h.messages)
++	router.Post("/antiscam/cases/{id}/confirm", h.confirm)
++	router.Post("/antiscam/cases/{id}/dismiss", h.dismiss)
++}
++
++type userResponse struct {
++	ID       string  `json:"id"`
++	Nickname string  `json:"nickname"`
++	PhotoURL *string `json:"photo_url"`
++}
++type evidenceResponse struct {
++	ID        string    `json:"id"`
++	Body      string    `json:"body"`
++	CreatedAt time.Time `json:"created_at"`
++}
++type caseResponse struct {
++	ID                string           `json:"id"`
++	ExchangeID        string           `json:"exchange_id"`
++	Suspect           userResponse     `json:"suspect"`
++	Status            string           `json:"status"`
++	Risk              int32            `json:"risk"`
++	Category          string           `json:"category"`
++	Reason            string           `json:"reason"`
++	Reviewer          *userResponse    `json:"reviewer"`
++	Decision          *string          `json:"decision"`
++	ResolutionComment string           `json:"resolution_comment"`
++	LatestEvidence    evidenceResponse `json:"latest_evidence"`
++	EvidenceCount     int64            `json:"evidence_count"`
++	CreatedAt         time.Time        `json:"created_at"`
++	UpdatedAt         time.Time        `json:"updated_at"`
++	ClosedAt          *time.Time       `json:"closed_at" extensions:"x-nullable"`
++}
++type pageResponse struct {
++	Cases      []caseResponse `json:"cases"`
++	Pagination struct {
++		Limit  int32 `json:"limit"`
++		Offset int32 `json:"offset"`
++		Total  int64 `json:"total"`
++	} `json:"pagination"`
++}
++type messagesResponse struct {
++	CaseID             string                        `json:"case_id"`
++	ExchangeID         string                        `json:"exchange_id"`
++	EvidenceMessageIDs []string                      `json:"evidence_message_ids"`
++	Messages           []exchangedto.MessageResponse `json:"messages"`
++}
++type decisionRequest struct {
++	Comment string `json:"comment"`
++}
++type errorResponse struct {
++	Error string `json:"error"`
++}
++
++// @Summary Очередь AI-антискама
++// @Tags admin-antiscam
++// @Produce json
++// @Param status query string false "Статус" Enums(open,resolved,dismissed)
++// @Param category query string false "Категория"
++// @Param min_risk query int false "Минимальный риск" default(0)
++// @Param limit query int false "Размер страницы" default(20)
++// @Param offset query int false "Смещение" default(0)
++// @Success 200 {object} pageResponse
++// @Security CookieAuth
++// @Router /admin/antiscam/cases [get]
++func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
++	query := r.URL.Query()
++	limit, err := int32Value(query.Get("limit"), antiscamservice.DefaultAdminLimit)
++	if err != nil {
++		writeError(w, 400, "invalid limit")
++		return
++	}
++	offset, err := int32Value(query.Get("offset"), 0)
++	if err != nil {
++		writeError(w, 400, "invalid offset")
++		return
++	}
++	minRisk, err := int32Value(query.Get("min_risk"), 0)
++	if err != nil {
++		writeError(w, 400, "invalid min_risk")
++		return
++	}
++	page, err := h.service.List(r.Context(), antiscammodel.Filter{Status: query.Get("status"), Category: query.Get("category"), MinRisk: minRisk, Limit: limit, Offset: offset})
++	if err != nil {
++		handleError(w, err)
++		return
++	}
++	response := pageResponse{Cases: make([]caseResponse, len(page.Cases))}
++	response.Pagination.Limit = page.Limit
++	response.Pagination.Offset = page.Offset
++	response.Pagination.Total = page.Total
++	for index, item := range page.Cases {
++		response.Cases[index] = fromModel(item)
++	}
++	writeJSON(w, 200, response)
++}
++
++// @Summary Карточка AI-подозрения
++// @Tags admin-antiscam
++// @Produce json
++// @Param id path string true "UUID карточки"
++// @Success 200 {object} caseResponse
++// @Security CookieAuth
++// @Router /admin/antiscam/cases/{id} [get]
++func (h *Handler) get(w http.ResponseWriter, r *http.Request) {
++	id, ok := caseID(w, r)
++	if !ok {
++		return
++	}
++	item, err := h.service.Get(r.Context(), id)
++	if err != nil {
++		handleError(w, err)
++		return
++	}
++	writeJSON(w, 200, fromModel(item))
++}
++
++// @Summary Переписка по AI-подозрению
++// @Tags admin-antiscam
++// @Produce json
++// @Param id path string true "UUID карточки"
++// @Success 200 {object} messagesResponse
++// @Security CookieAuth
++// @Router /admin/antiscam/cases/{id}/messages [get]
++func (h *Handler) messages(w http.ResponseWriter, r *http.Request) {
++	id, ok := caseID(w, r)
++	if !ok {
++		return
++	}
++	item, messages, evidence, err := h.service.Messages(r.Context(), id)
++	if err != nil {
++		handleError(w, err)
++		return
++	}
++	evidenceStrings := make([]string, len(evidence))
++	for i, value := range evidence {
++		evidenceStrings[i] = value.String()
++	}
++	writeJSON(w, 200, messagesResponse{CaseID: id.String(), ExchangeID: item.ExchangeID.String(), EvidenceMessageIDs: evidenceStrings, Messages: exchangedto.MessagesFromModels(messages)})
++}
++
++// @Summary Подтвердить AI-подозрение
++// @Tags admin-antiscam
++// @Accept json
++// @Produce json
++// @Param id path string true "UUID карточки"
++// @Param request body decisionRequest true "Комментарий"
++// @Success 200 {object} caseResponse
++// @Security CookieAuth
++// @Router /admin/antiscam/cases/{id}/confirm [post]
++func (h *Handler) confirm(w http.ResponseWriter, r *http.Request) {
++	h.decide(w, r, antiscammodel.DecisionConfirmed)
++}
++
++// @Summary Отметить ложное AI-срабатывание
++// @Tags admin-antiscam
++// @Accept json
++// @Produce json
++// @Param id path string true "UUID карточки"
++// @Param request body decisionRequest true "Комментарий"
++// @Success 200 {object} caseResponse
++// @Security CookieAuth
++// @Router /admin/antiscam/cases/{id}/dismiss [post]
++func (h *Handler) dismiss(w http.ResponseWriter, r *http.Request) {
++	h.decide(w, r, antiscammodel.DecisionFalsePositive)
++}
++
++func (h *Handler) decide(w http.ResponseWriter, r *http.Request, decision string) {
++	id, ok := caseID(w, r)
++	if !ok {
++		return
++	}
++	adminID, ok := authcontext.UserID(r.Context())
++	if !ok {
++		writeError(w, 401, "unauthorized")
++		return
++	}
++	var request decisionRequest
++	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
++	decoder.DisallowUnknownFields()
++	if err := decoder.Decode(&request); err != nil {
++		writeError(w, 400, "invalid request body")
++		return
++	}
++	item, err := h.service.Decide(r.Context(), id, adminID, decision, request.Comment)
++	if err != nil {
++		handleError(w, err)
++		return
++	}
++	writeJSON(w, 200, fromModel(item))
++}
++
++func fromModel(item antiscammodel.Case) caseResponse {
++	response := caseResponse{ID: item.ID.String(), ExchangeID: item.ExchangeID.String(), Suspect: userResponse{ID: item.Suspect.ID.String(), Nickname: item.Suspect.Nickname, PhotoURL: item.Suspect.PhotoURL}, Status: item.Status, Risk: item.Risk, Category: item.Category, Reason: item.Reason, Decision: item.Decision, ResolutionComment: item.ResolutionComment, LatestEvidence: evidenceResponse{ID: item.LatestEvidence.ID.String(), Body: item.LatestEvidence.Body, CreatedAt: item.LatestEvidence.CreatedAt}, EvidenceCount: item.EvidenceCount, CreatedAt: item.CreatedAt, UpdatedAt: item.UpdatedAt, ClosedAt: item.ClosedAt}
++	if item.Reviewer != nil {
++		response.Reviewer = &userResponse{ID: item.Reviewer.ID.String(), Nickname: item.Reviewer.Nickname, PhotoURL: item.Reviewer.PhotoURL}
++	}
++	return response
++}
++func caseID(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
++	id, err := uuid.Parse(chi.URLParam(r, "id"))
++	if err != nil {
++		writeError(w, 400, "invalid case id")
++		return uuid.Nil, false
++	}
++	return id, true
++}
++func int32Value(value string, fallback int32) (int32, error) {
++	if value == "" {
++		return fallback, nil
++	}
++	parsed, err := strconv.ParseInt(value, 10, 32)
++	return int32(parsed), err
++}
++func handleError(w http.ResponseWriter, err error) {
++	switch {
++	case errors.Is(err, antiscamservice.ErrValidation):
++		writeError(w, 400, err.Error())
++	case errors.Is(err, antiscamservice.ErrNotFound):
++		writeError(w, 404, "antiscam case not found")
++	case errors.Is(err, antiscamservice.ErrAlreadyReviewed):
++		writeError(w, 409, "antiscam case is already reviewed")
++	default:
++		log.Printf("antiscam handler: %v", err)
++		writeError(w, 500, "internal server error")
++	}
++}
++func writeError(w http.ResponseWriter, status int, message string) {
++	writeJSON(w, status, errorResponse{Error: message})
++}
++func writeJSON(w http.ResponseWriter, status int, value any) {
++	w.Header().Set("Content-Type", "application/json")
++	w.WriteHeader(status)
++	if err := json.NewEncoder(w).Encode(value); err != nil {
++		log.Printf("encode antiscam response: %v", err)
++	}
++}

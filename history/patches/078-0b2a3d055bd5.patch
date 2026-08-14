@@ -1,0 +1,639 @@
+From 0b2a3d055bd51f3e3beb7b8d4e0184ae896a740c Mon Sep 17 00:00:00 2001
+From: tresfour707 <businessqq34@outlook.com>
+Date: Fri, 14 Aug 2026 02:20:33 +0900
+Subject: [PATCH] docs(ai): document item assistant API
+
+
+diff --git a/docs/llm.md b/docs/llm.md
+index c762ea9..d35c438 100644
+--- a/docs/llm.md
++++ b/docs/llm.md
+@@ -2,16 +2,18 @@
+ 
+ Рядом с API поднимается Ollama с маленькой языковой моделью.
+ 
+-Задач под неё две, и обе сводятся к одному и тому же действию — короткой
+-классификации с ответом по JSON-схеме:
++Задач под неё три. Две сводятся к короткой классификации, третья — к небольшому
++структурированному тексту по JSON-схеме:
+ 
+ - **маршрутизация обращений в поддержку** — определить тему вопроса и ответить
+   заранее написанным текстом. Сделано, см. «Автоответчик поддержки»;
+ - **антискам в чате обмена** — поймать увод сделки за пределы площадки («давайте
+-  спишемся в другом месте», «зачем ПВЗ, привезу сам»). Не сделано.
++  спишемся в другом месте», «зачем ПВЗ, привезу сам»);
++- **помощник объявления** — по рассказу пользователя предложить название, описание и
++  одну категорию из актуального справочника БД.
+ 
+-Ни та, ни другая не генерирует свободный текст. Это не случайность, а следствие
+-железа — см. «Почему такая маленькая модель».
++Помощник генерирует только черновик, который пользователь видит до применения и может
++исправить. Он не сохраняет объявление и не меняет заполненные поля без подтверждения.
+ 
+ ## Почему локальная, а не облачный API
+ 
+@@ -56,8 +58,8 @@
+ - в прод-оверлее у сервиса стоит `cpus: "0.5"` — инференс становится вдвое медленнее
+   и перестаёт душить API. Это единственное место в проекте с resource limits, и
+   здесь они не страховка от масштаба, а условие работоспособности;
+-- генерация текста отпадает: 0.5B пишет по-русски плохо, а модель, которая пишет
+-  прилично, ни в память, ни в это ядро не помещается.
++- длинная свободная генерация отпадает: 0.5B пишет по-русски нестабильно, а модель,
++  которая пишет большие тексты прилично, ни в память, ни в это ядро не помещается.
+ 
+ Отклонённые варианты:
+ 
+@@ -75,7 +77,8 @@
+ | Метод | Что делает |
+ |---|---|
+ | `Available(ctx)` | `GET /api/tags`: сервер поднят и нужная модель скачана |
+-| `Generate(ctx, system, user, format)` | `POST /api/chat`, один вопрос, один ответ |
++| `Generate(ctx, system, user, format)` | `POST /api/chat`, классификация до 32 токенов |
++| `GenerateDetailed(ctx, system, user, format)` | тот же вызов, структурированный черновик до 256 токенов |
+ 
+ `Available` намеренно **не запускает инференс**: греть веса ради проверки живости
+ значило бы занять единственное ядро в момент старта API. Отсутствие сервера и
+@@ -92,7 +95,7 @@
+ | Параметр | Значение | Почему |
+ |---|---|---|
+ | `temperature` | 0 | тот же текст даёт тот же ответ |
+-| `num_predict` | 32 | замерено: ответ классификатора 7–9 токенов |
++| `num_predict` | 32 / 256 | классификатору хватает 32, черновику объявления нужен небольшой запас |
+ | `num_ctx` | 1024 | вызывающий обрезает вход, больше не нужно |
+ | `num_thread` | 1 | в контейнере `nproc` показывает ядра хоста, а не квоту cgroup |
+ 
+@@ -117,6 +120,34 @@ Ollama будет перезагружать веса на каждом пере
+ Библиотеки под Ollama нет намеренно: это один GET и один POST на `net/http`, а
+ зависимость пришлось бы обновлять и объяснять.
+ 
++Все клиенты внутри процесса проходят через общий семафор инференса. Поэтому поддержка,
++антискам и помощник объявления не запускают три вычисления одновременно на одном ядре.
++Ожидающий запрос при этом уважает свой `context` и не зависает в очереди навсегда.
++
++## Помощник объявления
++
++`POST /items/ai-suggestions` принимает 10–1200 символов, создаёт задачу в памяти и
++сразу отвечает `202`. Единственный воркер читает очередь, а фронт опрашивает
++`GET /items/ai-suggestions/{id}`. Задачи принадлежат создавшему их пользователю и
++удаляются через 30 минут; после перезапуска незавершённый черновик нужно запросить заново.
++
++Категории модель не придумывает: перед каждым заданием сервис читает справочник БД.
++Явные названия товара сначала проходят небольшой детерминированный словарь, а
++неоднозначные — короткую LLM-классификацию, зажатую enum актуальных слагов. Такой
++guardrail появился после живого замера: числовые индексы 0.5B перепутала в 5 случаях
++из 5, а гибридная версия верно прошла тот же набор 5 из 5. Название и описание
++дополнительно проверяются по длине и нормализуются; транслитный заголовок заменяется
++первой русской фразой пользователя, а подозрительно разросшееся описание — исходными
++фактами без генерации. Пользователь получает
++превью с предупреждением и сам нажимает «Применить к объявлению» — только после этого
++три поля формы меняются. Создание и редактирование объявления продолжают работать при
++выключенной модели; помощник в таком случае отвечает `503`, не блокируя основную форму.
++
++Пользовательский текст упаковывается в JSON как значение `item_text`, а промпт прямо
++объявляет его данными, не инструкцией. Ответ зажат схемой из трёх полей, категория —
++диапазоном существующих значений, поэтому prompt injection не может вызвать действие
++на сервере или подставить произвольную категорию.
++
+ ## Автоответчик поддержки
+ 
+ Новое обращение попадает в фоновую очередь, модель определяет его тему из пяти, и в тред
+diff --git a/docs/swagger/docs.go b/docs/swagger/docs.go
+index 0952610..cbcd081 100644
+--- a/docs/swagger/docs.go
++++ b/docs/swagger/docs.go
+@@ -2759,6 +2759,121 @@ const docTemplate = `{
+                 }
+             }
+         },
++        "/items/ai-suggestions": {
++            "post": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Принимает рассказ пользователя, ставит генерацию в фоновую очередь и сразу возвращает ID задачи.\nРезультат не применяется автоматически: пользователь должен проверить и принять подсказку на фронте.",
++                "consumes": [
++                    "application/json"
++                ],
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "items"
++                ],
++                "summary": "Запустить ИИ-помощника объявления",
++                "parameters": [
++                    {
++                        "description": "Описание вещи своими словами",
++                        "name": "request",
++                        "in": "body",
++                        "required": true,
++                        "schema": {
++                            "$ref": "#/definitions/handler.SubmitRequest"
++                        }
++                    }
++                ],
++                "responses": {
++                    "202": {
++                        "description": "Accepted",
++                        "schema": {
++                            "$ref": "#/definitions/handler.JobResponse"
++                        }
++                    },
++                    "400": {
++                        "description": "Текст короче 10 или длиннее 1200 символов",
++                        "schema": {
++                            "$ref": "#/definitions/handler.ErrorResponse"
++                        }
++                    },
++                    "401": {
++                        "description": "Нет или истекла cookie access_token",
++                        "schema": {
++                            "$ref": "#/definitions/handler.ErrorResponse"
++                        }
++                    },
++                    "429": {
++                        "description": "Очередь модели заполнена",
++                        "schema": {
++                            "$ref": "#/definitions/handler.ErrorResponse"
++                        }
++                    }
++                }
++            }
++        },
++        "/items/ai-suggestions/{id}": {
++            "get": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Задача доступна только создавшему её пользователю и хранится 30 минут.",
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "items"
++                ],
++                "summary": "Получить результат ИИ-помощника",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID задачи",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "OK",
++                        "schema": {
++                            "$ref": "#/definitions/handler.JobResponse"
++                        }
++                    },
++                    "400": {
++                        "description": "Некорректный UUID",
++                        "schema": {
++                            "$ref": "#/definitions/handler.ErrorResponse"
++                        }
++                    },
++                    "401": {
++                        "description": "Нет или истекла cookie access_token",
++                        "schema": {
++                            "$ref": "#/definitions/handler.ErrorResponse"
++                        }
++                    },
++                    "403": {
++                        "description": "Чужая задача",
++                        "schema": {
++                            "$ref": "#/definitions/handler.ErrorResponse"
++                        }
++                    },
++                    "404": {
++                        "description": "Задача не найдена или истекла",
++                        "schema": {
++                            "$ref": "#/definitions/handler.ErrorResponse"
++                        }
++                    }
++                }
++            }
++        },
+         "/items/{id}": {
+             "get": {
+                 "description": "Публичная карточка вещи: фотографии, желаемые категории и статус. Аутентификация не нужна.",
+@@ -5706,6 +5821,73 @@ const docTemplate = `{
+                 }
+             }
+         },
++        "handler.ErrorResponse": {
++            "type": "object",
++            "properties": {
++                "error": {
++                    "type": "string"
++                }
++            }
++        },
++        "handler.JobResponse": {
++            "type": "object",
++            "properties": {
++                "created_at": {
++                    "type": "string"
++                },
++                "error": {
++                    "type": "string"
++                },
++                "id": {
++                    "type": "string"
++                },
++                "status": {
++                    "type": "string",
++                    "enum": [
++                        "pending",
++                        "processing",
++                        "completed",
++                        "failed"
++                    ]
++                },
++                "suggestion": {
++                    "$ref": "#/definitions/handler.SuggestionResponse"
++                },
++                "updated_at": {
++                    "type": "string"
++                }
++            }
++        },
++        "handler.SubmitRequest": {
++            "type": "object",
++            "properties": {
++                "input": {
++                    "type": "string",
++                    "example": "старый пленочный фотоаппарат, рабочий, есть чехол"
++                }
++            }
++        },
++        "handler.SuggestionResponse": {
++            "type": "object",
++            "properties": {
++                "category_name": {
++                    "type": "string",
++                    "example": "Электроника"
++                },
++                "category_slug": {
++                    "type": "string",
++                    "example": "electronics"
++                },
++                "description": {
++                    "type": "string",
++                    "example": "Рабочий плёночный фотоаппарат. В комплекте чехол."
++                },
++                "title": {
++                    "type": "string",
++                    "example": "Плёночный фотоаппарат с чехлом"
++                }
++            }
++        },
+         "handler.caseResponse": {
+             "type": "object",
+             "properties": {
+diff --git a/docs/swagger/swagger.json b/docs/swagger/swagger.json
+index 77a007e..bfaba3f 100644
+--- a/docs/swagger/swagger.json
++++ b/docs/swagger/swagger.json
+@@ -2752,6 +2752,121 @@
+                 }
+             }
+         },
++        "/items/ai-suggestions": {
++            "post": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Принимает рассказ пользователя, ставит генерацию в фоновую очередь и сразу возвращает ID задачи.\nРезультат не применяется автоматически: пользователь должен проверить и принять подсказку на фронте.",
++                "consumes": [
++                    "application/json"
++                ],
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "items"
++                ],
++                "summary": "Запустить ИИ-помощника объявления",
++                "parameters": [
++                    {
++                        "description": "Описание вещи своими словами",
++                        "name": "request",
++                        "in": "body",
++                        "required": true,
++                        "schema": {
++                            "$ref": "#/definitions/handler.SubmitRequest"
++                        }
++                    }
++                ],
++                "responses": {
++                    "202": {
++                        "description": "Accepted",
++                        "schema": {
++                            "$ref": "#/definitions/handler.JobResponse"
++                        }
++                    },
++                    "400": {
++                        "description": "Текст короче 10 или длиннее 1200 символов",
++                        "schema": {
++                            "$ref": "#/definitions/handler.ErrorResponse"
++                        }
++                    },
++                    "401": {
++                        "description": "Нет или истекла cookie access_token",
++                        "schema": {
++                            "$ref": "#/definitions/handler.ErrorResponse"
++                        }
++                    },
++                    "429": {
++                        "description": "Очередь модели заполнена",
++                        "schema": {
++                            "$ref": "#/definitions/handler.ErrorResponse"
++                        }
++                    }
++                }
++            }
++        },
++        "/items/ai-suggestions/{id}": {
++            "get": {
++                "security": [
++                    {
++                        "CookieAuth": []
++                    }
++                ],
++                "description": "Задача доступна только создавшему её пользователю и хранится 30 минут.",
++                "produces": [
++                    "application/json"
++                ],
++                "tags": [
++                    "items"
++                ],
++                "summary": "Получить результат ИИ-помощника",
++                "parameters": [
++                    {
++                        "type": "string",
++                        "description": "UUID задачи",
++                        "name": "id",
++                        "in": "path",
++                        "required": true
++                    }
++                ],
++                "responses": {
++                    "200": {
++                        "description": "OK",
++                        "schema": {
++                            "$ref": "#/definitions/handler.JobResponse"
++                        }
++                    },
++                    "400": {
++                        "description": "Некорректный UUID",
++                        "schema": {
++                            "$ref": "#/definitions/handler.ErrorResponse"
++                        }
++                    },
++                    "401": {
++                        "description": "Нет или истекла cookie access_token",
++                        "schema": {
++                            "$ref": "#/definitions/handler.ErrorResponse"
++                        }
++                    },
++                    "403": {
++                        "description": "Чужая задача",
++                        "schema": {
++                            "$ref": "#/definitions/handler.ErrorResponse"
++                        }
++                    },
++                    "404": {
++                        "description": "Задача не найдена или истекла",
++                        "schema": {
++                            "$ref": "#/definitions/handler.ErrorResponse"
++                        }
++                    }
++                }
++            }
++        },
+         "/items/{id}": {
+             "get": {
+                 "description": "Публичная карточка вещи: фотографии, желаемые категории и статус. Аутентификация не нужна.",
+@@ -5699,6 +5814,73 @@
+                 }
+             }
+         },
++        "handler.ErrorResponse": {
++            "type": "object",
++            "properties": {
++                "error": {
++                    "type": "string"
++                }
++            }
++        },
++        "handler.JobResponse": {
++            "type": "object",
++            "properties": {
++                "created_at": {
++                    "type": "string"
++                },
++                "error": {
++                    "type": "string"
++                },
++                "id": {
++                    "type": "string"
++                },
++                "status": {
++                    "type": "string",
++                    "enum": [
++                        "pending",
++                        "processing",
++                        "completed",
++                        "failed"
++                    ]
++                },
++                "suggestion": {
++                    "$ref": "#/definitions/handler.SuggestionResponse"
++                },
++                "updated_at": {
++                    "type": "string"
++                }
++            }
++        },
++        "handler.SubmitRequest": {
++            "type": "object",
++            "properties": {
++                "input": {
++                    "type": "string",
++                    "example": "старый пленочный фотоаппарат, рабочий, есть чехол"
++                }
++            }
++        },
++        "handler.SuggestionResponse": {
++            "type": "object",
++            "properties": {
++                "category_name": {
++                    "type": "string",
++                    "example": "Электроника"
++                },
++                "category_slug": {
++                    "type": "string",
++                    "example": "electronics"
++                },
++                "description": {
++                    "type": "string",
++                    "example": "Рабочий плёночный фотоаппарат. В комплекте чехол."
++                },
++                "title": {
++                    "type": "string",
++                    "example": "Плёночный фотоаппарат с чехлом"
++                }
++            }
++        },
+         "handler.caseResponse": {
+             "type": "object",
+             "properties": {
+diff --git a/docs/swagger/swagger.yaml b/docs/swagger/swagger.yaml
+index f831d35..94976f0 100644
+--- a/docs/swagger/swagger.yaml
++++ b/docs/swagger/swagger.yaml
+@@ -935,6 +935,52 @@ definitions:
+       error:
+         type: string
+     type: object
++  handler.ErrorResponse:
++    properties:
++      error:
++        type: string
++    type: object
++  handler.JobResponse:
++    properties:
++      created_at:
++        type: string
++      error:
++        type: string
++      id:
++        type: string
++      status:
++        enum:
++        - pending
++        - processing
++        - completed
++        - failed
++        type: string
++      suggestion:
++        $ref: '#/definitions/handler.SuggestionResponse'
++      updated_at:
++        type: string
++    type: object
++  handler.SubmitRequest:
++    properties:
++      input:
++        example: старый пленочный фотоаппарат, рабочий, есть чехол
++        type: string
++    type: object
++  handler.SuggestionResponse:
++    properties:
++      category_name:
++        example: Электроника
++        type: string
++      category_slug:
++        example: electronics
++        type: string
++      description:
++        example: Рабочий плёночный фотоаппарат. В комплекте чехол.
++        type: string
++      title:
++        example: Плёночный фотоаппарат с чехлом
++        type: string
++    type: object
+   handler.caseResponse:
+     properties:
+       category:
+@@ -3181,6 +3227,82 @@ paths:
+       summary: Вернуть объявление в поиск
+       tags:
+       - items
++  /items/ai-suggestions:
++    post:
++      consumes:
++      - application/json
++      description: |-
++        Принимает рассказ пользователя, ставит генерацию в фоновую очередь и сразу возвращает ID задачи.
++        Результат не применяется автоматически: пользователь должен проверить и принять подсказку на фронте.
++      parameters:
++      - description: Описание вещи своими словами
++        in: body
++        name: request
++        required: true
++        schema:
++          $ref: '#/definitions/handler.SubmitRequest'
++      produces:
++      - application/json
++      responses:
++        "202":
++          description: Accepted
++          schema:
++            $ref: '#/definitions/handler.JobResponse'
++        "400":
++          description: Текст короче 10 или длиннее 1200 символов
++          schema:
++            $ref: '#/definitions/handler.ErrorResponse'
++        "401":
++          description: Нет или истекла cookie access_token
++          schema:
++            $ref: '#/definitions/handler.ErrorResponse'
++        "429":
++          description: Очередь модели заполнена
++          schema:
++            $ref: '#/definitions/handler.ErrorResponse'
++      security:
++      - CookieAuth: []
++      summary: Запустить ИИ-помощника объявления
++      tags:
++      - items
++  /items/ai-suggestions/{id}:
++    get:
++      description: Задача доступна только создавшему её пользователю и хранится 30
++        минут.
++      parameters:
++      - description: UUID задачи
++        in: path
++        name: id
++        required: true
++        type: string
++      produces:
++      - application/json
++      responses:
++        "200":
++          description: OK
++          schema:
++            $ref: '#/definitions/handler.JobResponse'
++        "400":
++          description: Некорректный UUID
++          schema:
++            $ref: '#/definitions/handler.ErrorResponse'
++        "401":
++          description: Нет или истекла cookie access_token
++          schema:
++            $ref: '#/definitions/handler.ErrorResponse'
++        "403":
++          description: Чужая задача
++          schema:
++            $ref: '#/definitions/handler.ErrorResponse'
++        "404":
++          description: Задача не найдена или истекла
++          schema:
++            $ref: '#/definitions/handler.ErrorResponse'
++      security:
++      - CookieAuth: []
++      summary: Получить результат ИИ-помощника
++      tags:
++      - items
+   /notifications:
+     get:
+       description: Возвращает уведомления текущего пользователя, число всех непрочитанных

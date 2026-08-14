@@ -1,0 +1,10 @@
+From dd8b074c0a1df68dacf619d8d55b39fc587bc055 Mon Sep 17 00:00:00 2001
+From: tresfour707 <businessqq34@outlook.com>
+Date: Fri, 14 Aug 2026 00:39:45 +0900
+Subject: [PATCH] fix(migrations): reserve filter schema version
+
+
+diff --git a/migrations/00025_item_search_filters.sql b/migrations/00027_item_search_filters.sql
+similarity index 100%
+rename from migrations/00025_item_search_filters.sql
+rename to migrations/00027_item_search_filters.sql
